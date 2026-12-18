@@ -1,0 +1,53 @@
+---
+name: coordinator-handoff
+description: >-
+  Use at clean turn boundaries inside a `portula coord` session
+  (`PORTULA_COORD_MANAGED=1`) to check host credit with `portula handoff --check`
+  and, when the active host runs low, hand the single coordinator baton to
+  another host with `portula handoff --auto` or `--to`, or release it with
+  `--release` when the workstream is finished. Post full state on the owning
+  tickets first and pass only a short successor prompt.
+---
+
+# Coordinator handoff
+
+Running `claude`, `codex`, or `agy` directly keeps manual handoffs unchanged.
+Automatic cross-host coordinator handoff is opt-in and applies only inside a
+single-baton `portula coord` session (`PORTULA_COORD_MANAGED=1`). The session-start
+hook names the managed workstream, generation, and host.
+
+1. **Check only at clean turn boundaries:** between tasks or completed steps
+   (never mid-edit or mid-tool sequence), run `portula handoff --check --json`.
+   This evaluates active host headroom, hysteresis (`low_headroom_pct` and
+   `min_target_headroom_pct`), and cooldown (`cooldown_seconds`) without
+   changing state.
+2. **Respect owner gates and unsafe session-bound work:** never hand off
+   automatically while waiting on an unsettled product or policy ruling or a
+   per-operation live approval, or while a session-bound command that is unsafe
+   to cut off midway (such as a package upload or data migration) is running.
+   Resolve the gate or operation first; hand off manually only if the owner asks.
+3. **Detach external work and transfer the single baton:** when
+   `should_handoff` is `true` and no gate blocks the handoff:
+   - inventory in-flight work and post full state on every owning ticket so
+     external jobs keep running and the successor continues from the ticket
+     comments alone (if the optional agrein handoff skill is installed, follow
+     its **detach** mode);
+   - write only a short successor prompt (pointing to those ticket comments,
+     the immediate next checks, and the governing rules) and run
+     `portula handoff --auto --prompt-file <path> --reason "<summary>"` (adding
+     `--pre-create` when pre-warming a supported target session);
+   - if `--auto` reports `no_eligible_target` or `cooldown_active`, the active
+     baton is kept: continue working, or tell the owner every host is low,
+     without releasing it.
+4. **Report the new holder and exit cleanly:** state which host and baton
+   generation now hold the workstream, then exit the outgoing TUI cleanly
+   (`/exit` or `Ctrl+D`) so the `portula coord` tmux pane launches the successor
+   host in place. An `/exit` without a handoff closes the session; `portula
+   attach` resumes it later.
+5. **Release when the workstream is done:** run `portula handoff --release
+   --reason "<summary>"` and exit; the pane closes instead of relaunching.
+
+`portula handoff --to <host>` transfers the baton to a named host without
+consulting quota. See [automatic low-credit handoff](references/automatic-handoff.md)
+for the baton lifecycle, host launch and exit mechanics, and a worked
+cross-host example.

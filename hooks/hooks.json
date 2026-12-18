@@ -1,0 +1,16 @@
+{
+  "description": "Tell a Claude Code or Codex session its portula coordinator role and baton state at session start",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "portula hook session-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

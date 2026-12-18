@@ -1,0 +1,24 @@
+# portula
+
+portula keeps one agent coordinator going across Codex, Claude Code, and
+Antigravity. It runs the coordinator TUI in an isolated tmux server, holds a single
+baton per workstream so only one coordinator is active, and hands off to another
+host by relaunching it in the same pane with a short successor prompt. With the
+optional agroute router installed, it picks the host from the router's quota
+snapshot and can hand off automatically when the active host runs low.
+
+portula is a stdlib-only Python 3.11+ package with SQLite state, a session-start
+hook, and one skill, packaged as a plugin for all three hosts. It needs Linux and
+`tmux`. It works on its own; agrein's workflow skills and the agroute router are
+optional companions.
+
+```{toctree}
+:maxdepth: 2
+
+quickstart
+cli
+contributing
+changelog
+```
+
+Source and license: [xu-hao/portula](https://github.com/xu-hao/portula).

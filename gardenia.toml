@@ -1,0 +1,8 @@
+# Tracked repository profile managed by gardenia.
+gate = "bash scripts/check"
+tools = ["agrein", "agroute", "agcoord"]
+claude_symlink = true
+
+[params.gardenia]
+changelog = true
+docs_exemption = true
