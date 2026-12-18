@@ -164,6 +164,22 @@ sys.exit(1 if "has-session" in args or "display-message" in args else 0)
 
 
 @pytest.fixture(autouse=True)
+def private_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point HOME and XDG_* at a per-test directory so run_cli and stubs never see the real home."""
+    home = tmp_path / "_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name, sub in (
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ):
+        monkeypatch.setenv(name, str(home / sub))
+    return home
+
+
+@pytest.fixture(autouse=True)
 def fake_tmux_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Prepend a logging fake ``tmux`` and no-op host shims so in-process tests stay hermetic."""
     bin_dir = tmp_path / "_fake_tmux_bin"
