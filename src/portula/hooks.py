@@ -277,8 +277,13 @@ def _handle_session_start(
             # Delegated roles are never promoted or reactivated on resume.
             session = existing
         else:
+            # A coordinator whose baton left it stays released unless it was handed the baton again.
             session = store.register_session(
-                host=host, session_id=sid, role="workstream-coordinator", now=now
+                host=host,
+                session_id=sid,
+                role="workstream-coordinator",
+                unless_baton_superseded=True,
+                now=now,
             )
     else:
         should_init = (

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- `portula hook session-start` no longer reactivates a coordinator session on resume
+  after its baton left it (`portula handoff --to`, `portula handoff --release`, or a
+  `portula coord --force-new` override), even once later coordinators have used the
+  workstream. Previously a resumed coordinator session always became active again, and
+  the next `portula coord` had overwritten the only trace of the earlier holder, so
+  several coordinators could be active at once. The baton leaving a coordinator now
+  marks its session row (internal `sessions.baton_released_at`), and a session handed
+  the baton back still reactivates. A state database from before the mark is migrated in
+  place on its first write, with every released coordinator row marked (#2).
+
 ### Added
 
 - First version of portula: the coordinator-continuity runtime from agrein 0.8.0
