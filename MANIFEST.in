@@ -1,0 +1,14 @@
+include CLAUDE.md AGENTS.md README.md CHANGELOG.md LICENSE pyproject.toml .howhard-description
+include .readthedocs.yaml
+include agcoord.toml gardenia.toml
+include plugin.json hooks.json
+recursive-include .agents *
+recursive-include .claude-plugin *
+recursive-include .antigravity-plugin *
+recursive-include hooks *
+recursive-include skills *
+recursive-include docs *
+prune docs/_build
+recursive-include scripts *
+recursive-include tests *
+global-exclude __pycache__ *.py[cod]

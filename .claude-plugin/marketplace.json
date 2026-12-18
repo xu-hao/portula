@@ -1,0 +1,14 @@
+{
+  "name": "portula",
+  "description": "Keep one agent coordinator going across Codex, Claude Code, and Antigravity: a single baton per workstream, an isolated tmux pane, and quota-aware handoff.",
+  "owner": {
+    "name": "portula contributors"
+  },
+  "plugins": [
+    {
+      "name": "portula",
+      "source": "./",
+      "description": "Keep one agent coordinator going across Codex, Claude Code, and Antigravity: a single baton per workstream, an isolated tmux pane, and quota-aware handoff."
+    }
+  ]
+}

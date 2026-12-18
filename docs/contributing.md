@@ -1,0 +1,44 @@
+# Contributing
+
+Keep contributions self-contained to `xu-hao/portula`. Read the repository's
+[contributor instructions](https://github.com/xu-hao/portula/blob/main/AGENTS.md)
+before changing tracked content.
+
+## Track and isolate work
+
+Open a GitHub issue before implementation and develop in a dedicated worktree from
+`origin/main`, keeping the primary checkout read-only. Replace `N` with the issue
+number:
+
+```sh
+git fetch origin
+git worktree add /var/tmp/portula-N -b issue-N-short-description origin/main
+python3 -m venv /var/tmp/portula-N-venv
+. /var/tmp/portula-N-venv/bin/activate
+cd /var/tmp/portula-N
+python -m pip install -e '.[test,docs]'
+```
+
+For bugs, reproduce with a failing behavioral test before changing production code.
+
+## Run the gate
+
+`tmux`, `claude`, and `agy` must be on `PATH`. The checks validate local files; they
+do not install the plugin or call a live agent. Run:
+
+```sh
+bash scripts/check
+```
+
+The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
+`python scripts/check-plugins.py`, and
+`python -m sphinx -W --keep-going -b html docs docs/_build/html`. Tests drive the
+`portula` CLI with stub hosts, a stub quota command, and a private tmux server per
+test, and stop everything they start. The wheel check installs the built wheel in a
+clean stdlib-only virtual environment and smoke-tests the CLI; the plugin check runs
+the Claude Code and Antigravity validators without installing anything.
+
+## Land
+
+Review the diff, keep build output untracked, and open a pull request containing
+`Closes #N`. Releases and PyPI uploads need explicit owner approval.

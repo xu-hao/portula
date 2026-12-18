@@ -1,0 +1,18 @@
+{
+  "portula-coord": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "portula hook session-start --host agy",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "portula hook pre-invocation --host agy",
+        "timeout": 10
+      }
+    ]
+  }
+}

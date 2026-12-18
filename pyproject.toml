@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portula"
+dynamic = ["version"]
+description = "Keep one agent coordinator going across Codex, Claude Code, and Antigravity: a single baton, an isolated tmux pane, and quota-aware handoff."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+keywords = [
+  "coding-agents",
+  "claude-code",
+  "codex",
+  "antigravity",
+  "tmux",
+  "handoff",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
+]
+
+[project.scripts]
+portula = "portula.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/xu-hao/portula"
+Repository = "https://github.com/xu-hao/portula"
+Issues = "https://github.com/xu-hao/portula/issues"
+Changelog = "https://github.com/xu-hao/portula/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+test = ["pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "setuptools>=77"]
+docs = ["sphinx>=8", "myst-parser>=4", "furo"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "PyYAML>=6",
+  "markdown-it-py>=3",
+  "build>=1.2",
+  "setuptools>=77",
+  "sphinx>=8",
+  "myst-parser>=4",
+  "furo",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "portula.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+portula = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "--strict-config --strict-markers"
