@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     status TEXT NOT NULL CHECK (status IN ('active', 'released')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    baton_released_at TEXT,
     PRIMARY KEY (host, session_id)
 );
 
@@ -83,6 +84,48 @@ class BatonSnapshot:
             if row["host"] == host and row["session_id"] == session_id:
                 return row
         return None
+
+
+def _migrate_session_columns(conn: sqlite3.Connection) -> None:
+    """Add ``sessions.baton_released_at`` to a database that an older release created.
+
+    Only a baton leaving a coordinator session ever released its row, so an already released
+    coordinator row was left by its baton, and its last update is when.
+    """
+    present = {str(row["name"]) for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "baton_released_at" in present:
+        return
+    conn.execute("ALTER TABLE sessions ADD COLUMN baton_released_at TEXT")
+    conn.execute(
+        """
+        UPDATE sessions SET baton_released_at = updated_at
+        WHERE role = 'workstream-coordinator' AND status = 'released'
+        """
+    )
+
+
+def _baton_left_session_in_tx(conn: sqlite3.Connection, *, host: str, session_id: str) -> bool:
+    """Whether a baton left this coordinator session and it holds no open baton now.
+
+    Handing the baton on, releasing it, and overriding it each mark the outgoing session row
+    (``baton_released_at``), so coordinators that later reuse the workstream cannot erase the
+    fact. A session handed the baton back holds it again and is not superseded.
+    """
+    holder = conn.execute(
+        """
+        SELECT 1 FROM coordinator_baton
+        WHERE status != 'released' AND host = ? AND session_id = ?
+        LIMIT 1
+        """,
+        (host, session_id),
+    ).fetchone()
+    if holder is not None:
+        return False
+    marked = conn.execute(
+        "SELECT 1 FROM sessions WHERE host = ? AND session_id = ? AND baton_released_at IS NOT NULL",
+        (host, session_id),
+    ).fetchone()
+    return marked is not None
 
 
 def _check_db_symlinks(db_path: Path) -> None:
@@ -216,6 +259,7 @@ class BatonStore:
                 for statement in _SCHEMA_SQL.strip().split(";"):
                     if statement.strip():
                         conn.execute(statement)
+                _migrate_session_columns(conn)
                 yield conn
                 conn.commit()
             except sqlite3.Error as exc:
@@ -250,15 +294,30 @@ class BatonStore:
         host: str,
         session_id: str,
         role: str,
+        unless_baton_superseded: bool = False,
         now: str | None = None,
     ) -> dict[str, object]:
-        """Record a host session with *role* as active, keeping its first ``created_at``."""
+        """Record a host session with *role* as active, keeping its first ``created_at``.
+
+        With *unless_baton_superseded*, an existing coordinator row that a baton has left, and
+        that holds no open baton, is returned unchanged. The check shares the write transaction,
+        so a concurrent handoff cannot slip between it and the update.
+        """
         norm_host = normalize_host(host)
         norm_sid = normalize_identifier(session_id, field="session_id")
         norm_role = normalize_role(role)
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
+            if unless_baton_superseded:
+                current = conn.execute(
+                    "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
+                    (norm_host, norm_sid),
+                ).fetchone()
+                if current is not None and _baton_left_session_in_tx(
+                    conn, host=norm_host, session_id=norm_sid
+                ):
+                    return _session_dict(current)
             conn.execute(
                 """
                 INSERT INTO sessions (host, session_id, role, status, created_at, updated_at)
@@ -403,6 +462,13 @@ class BatonStore:
             if sid is None or sid in seen:
                 continue
             seen.add(sid)
+            conn.execute(
+                """
+                UPDATE sessions SET baton_released_at = ?
+                WHERE host = ? AND session_id = ? AND role = 'workstream-coordinator'
+                """,
+                (timestamp, host, sid),
+            )
             cur = conn.execute(
                 """
                 UPDATE sessions SET status = 'released', updated_at = later_timestamp(updated_at, ?)

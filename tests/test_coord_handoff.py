@@ -2067,3 +2067,229 @@ def test_agy_resume_with_precreate_ls_address_validation_subdir_quota_cooldown_a
     assert "generation conflict" in err
 
 
+# ---------------------------------------------------------------------------
+# A coordinator that gave up the baton stays released when its session resumes
+# ---------------------------------------------------------------------------
+
+
+def _coordinator_host_stub(src_dir: Path, log_file: Path) -> str:
+    """A host TUI that runs the real SessionStart hook and then one optional `portula` command."""
+    return f"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+host = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if "--session-id" in args:
+    session_id, source = args[args.index("--session-id") + 1], "startup"
+elif "--resume" in args:
+    session_id, source = args[args.index("--resume") + 1], "resume"
+else:
+    session_id, source = os.environ["STUB_SESSION_ID"], "startup"
+env = {{**os.environ, "PYTHONPATH": {str(src_dir)!r}}}
+if host == "codex":
+    env["CODEX_THREAD_ID"] = session_id
+payload = {{"session_id": session_id, "source": source, "cwd": os.getcwd()}}
+hook = subprocess.run(
+    [sys.executable, "-m", "portula", "hook", "session-start", "--host", host],
+    input=json.dumps(payload), env=env, text=True, check=True, capture_output=True,
+)
+assert json.loads(hook.stdout), "session-start hook failed open"
+with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"host": host, "session_id": session_id, "source": source}}) + "\\n")
+if os.environ.get("STUB_ACTION"):
+    subprocess.run(
+        [sys.executable, "-m", "portula", *json.loads(os.environ["STUB_ACTION"])],
+        env=env, check=True, capture_output=True,
+    )
+"""
+
+
+class CoordinatorHosts:
+    """Drive the baton the way production does, through `coord` and `_coord-run` with stub hosts.
+
+    `portula coord` claims the baton with no session; `_coord-run` then activates it with the
+    session ID it mints for Claude, and the stub host runs the real hook and CLI inside it.
+    """
+
+    def __init__(self, tmp_path: Path, repo: Path) -> None:
+        self.repo = repo
+        self.bin_dir = tmp_path / "coordinator_hosts_bin"
+        self.log_file = tmp_path / "coordinator_hosts.jsonl"
+        body = _coordinator_host_stub(Path(__file__).resolve().parents[1] / "src", self.log_file)
+        for host in ("claude", "codex"):
+            write_executable(self.bin_dir / host, body)
+
+    def _env(self, **extra: str) -> dict[str, str]:
+        return {"PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", **extra}
+
+    def claim(self, *, host: str = "claude", force_new: bool = False) -> None:
+        argv = ["coord", "--host", host, "--no-attach"] + (["--force-new"] if force_new else [])
+        code, _, err = run_cli(argv, cwd=self.repo, env=self._env())
+        assert code == 0, err
+
+    def launch(self, *action: str, session_id: str = "stub-thread") -> str:
+        """Run the baton holder once (no loop); it runs `portula *action` and returns its session ID."""
+        env = self._env(STUB_SESSION_ID=session_id, STUB_ACTION=json.dumps(action) if action else "")
+        code, _, err = run_cli(["_coord-run", "--no-loop"], cwd=self.repo, env=env)
+        assert code == 0, err
+        lines = self.log_file.read_text(encoding="utf-8").splitlines()
+        return str(json.loads(lines[-1])["session_id"])
+
+    def start(self, *action: str) -> str:
+        """Claim a Claude baton on the default workstream and run its coordinator."""
+        self.claim()
+        return self.launch(*action)
+
+
+def resume_session(repo: Path, host: str, session_id: str) -> None:
+    """Deliver the host's SessionStart hook for a resumed session."""
+    code, out, err = run_cli(
+        ["hook", "session-start", "--host", host],
+        cwd=repo,
+        stdin_text=json.dumps({"session_id": session_id, "source": "resume", "cwd": str(repo)}),
+    )
+    assert code == 0, err
+    assert json.loads(out), "session-start hook failed open"
+
+
+def status_json(repo: Path) -> dict[str, object]:
+    code, out, err = run_cli(["status", "--json"], cwd=repo)
+    assert code == 0, err
+    return json.loads(out)
+
+
+def recorded_sessions(repo: Path) -> dict[tuple[str, str], str]:
+    status = status_json(repo)
+    rows = [*status["active_sessions"], *status["historical_sessions"]]
+    return {(str(r["host"]), str(r["session_id"])): str(r["status"]) for r in rows}
+
+
+def active_sessions(repo: Path) -> set[tuple[str, str]]:
+    return {key for key, status in recorded_sessions(repo).items() if status == "active"}
+
+
+def test_resume_keeps_a_coordinator_released_after_the_next_coordinator_hands_off(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    hosts = CoordinatorHosts(tmp_path, repo)
+    first = hosts.start("handoff", "--release")
+    assert recorded_sessions(repo) == {("claude", first): "released"}
+
+    # A second coordinator reuses the workstream and hands the baton to another host.
+    second = hosts.start("handoff", "--to", "codex")
+    assert second != first
+    assert recorded_sessions(repo) == {("claude", first): "released", ("claude", second): "released"}
+
+    resume_session(repo, "claude", first)
+
+    assert recorded_sessions(repo) == {("claude", first): "released", ("claude", second): "released"}
+
+
+def test_resume_keeps_every_earlier_coordinator_released_while_the_latest_holds_the_baton(
+    tmp_path: Path,
+) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    hosts = CoordinatorHosts(tmp_path, repo)
+    first = hosts.start("handoff", "--release")
+    second = hosts.start("handoff", "--release")
+    third = hosts.start()
+    assert active_sessions(repo) == {("claude", third)}
+
+    resume_session(repo, "claude", first)
+    resume_session(repo, "claude", second)
+
+    assert recorded_sessions(repo) == {
+        ("claude", first): "released",
+        ("claude", second): "released",
+        ("claude", third): "active",
+    }
+
+
+@pytest.mark.parametrize("how", ["release", "handoff", "force-new"])
+def test_resume_keeps_a_coordinator_released_after_its_baton_left(tmp_path: Path, how: str) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    hosts = CoordinatorHosts(tmp_path, repo)
+    action = {"release": ("handoff", "--release"), "handoff": ("handoff", "--to", "codex")}.get(how, ())
+    session = hosts.start(*action)
+    if how == "force-new":
+        assert active_sessions(repo) == {("claude", session)}
+        hosts.claim(force_new=True)
+    assert recorded_sessions(repo) == {("claude", session): "released"}
+
+    resume_session(repo, "claude", session)
+
+    assert recorded_sessions(repo) == {("claude", session): "released"}
+
+
+@pytest.mark.parametrize("baton_status", ["pending_launch", "active"])
+def test_resume_reactivates_a_coordinator_that_was_handed_the_baton_back(
+    tmp_path: Path, baton_status: str
+) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    hosts = CoordinatorHosts(tmp_path, repo)
+    first = hosts.start("handoff", "--to", "codex")
+    assert recorded_sessions(repo) == {("claude", first): "released"}
+
+    # The Codex coordinator hands the baton back to the first Claude session.
+    codex = hosts.launch("handoff", "--to", "claude", "--resume-session-id", first, session_id="thread-1")
+    assert codex == "thread-1"
+    assert recorded_sessions(repo) == {("claude", first): "released", ("codex", "thread-1"): "released"}
+    if baton_status == "active":
+        assert hosts.launch() == first
+    else:
+        resume_session(repo, "claude", first)
+
+    assert recorded_sessions(repo) == {("claude", first): "active", ("codex", "thread-1"): "released"}
+
+
+def _session_columns(repo: Path) -> list[str]:
+    database = load_config(start_dir=repo, env={}).roots.database_path
+    conn = sqlite3.connect(database)
+    try:
+        return [str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")]
+    finally:
+        conn.close()
+
+
+def _make_state_pre_migration(repo: Path) -> None:
+    """Remove the session column that this change adds, leaving the rows an older release wrote."""
+    database = load_config(start_dir=repo, env={}).roots.database_path
+    if "baton_released_at" in _session_columns(repo):
+        conn = sqlite3.connect(database)
+        try:
+            conn.execute("ALTER TABLE sessions DROP COLUMN baton_released_at")
+            conn.commit()
+        finally:
+            conn.close()
+    assert "baton_released_at" not in _session_columns(repo)
+
+
+def test_a_state_database_from_before_the_migration_keeps_released_coordinators_released(
+    tmp_path: Path,
+) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    hosts = CoordinatorHosts(tmp_path, repo)
+    first = hosts.start("handoff", "--release")
+    second = hosts.start("handoff", "--to", "codex")
+    # The baton and the handoff log no longer name the first coordinator; only its own row does.
+    before = status_json(repo)
+    assert first not in json.dumps([before["coordinator_batons"], before["handoffs"]])
+    _make_state_pre_migration(repo)
+
+    # Reading never migrates the database.
+    assert status_json(repo) == before
+    assert "baton_released_at" not in _session_columns(repo)
+
+    # The first write migrates it in place, keeps every row, and keeps the coordinator released.
+    resume_session(repo, "claude", first)
+    assert recorded_sessions(repo) == {("claude", first): "released", ("claude", second): "released"}
+    assert "baton_released_at" in _session_columns(repo)
+    assert status_json(repo) == before
+
+    # The migrated database keeps working for the next coordinators and resumes.
+    assert hosts.launch("handoff", "--release", session_id="thread-1") == "thread-1"
+    third = hosts.start("handoff", "--release")
+    fourth = hosts.start()
+    for host, earlier in (("claude", first), ("claude", second), ("codex", "thread-1"), ("claude", third)):
+        resume_session(repo, host, earlier)
+    assert active_sessions(repo) == {("claude", fourth)}

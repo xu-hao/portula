@@ -30,7 +30,11 @@ The store holds three tables:
   `low-credit`, and `attach-override` transition.
 - `sessions`: host sessions recorded by the `session-start` hook (`host`,
   `session_id`, `role`, `status`), used to check who may hand off or release a baton
-  and to release the outgoing coordinator's row on handoff.
+  and to release the outgoing coordinator's row on handoff. A baton leaving a
+  coordinator session (handoff, release, or `--force-new` override) also records when
+  in an internal `baton_released_at` column, which `portula status` does not show. A
+  database from an older release gains the column in place on its first write, with
+  every already released coordinator row marked.
 
 ### State from agrein
 
@@ -221,8 +225,10 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
   workstream=<ws> generation=<N> host=<host>` (also shown to Claude Code users as a
   visible message). For Claude Code and Codex it appends `PORTULA_SESSION_ID` and
   `PORTULA_ROLE` to `CLAUDE_ENV_FILE` when the host provides one. A resumed
-  coordinator session is marked active again; recorded delegated roles are never
-  promoted.
+  coordinator session is marked active again, unless its baton has left it (it handed
+  off, released, or was overridden) and it has not been handed the baton again: it then
+  stays released, even after later coordinators have used the workstream. Recorded
+  delegated roles are never promoted.
 - **`pre-invocation`** (Antigravity only) re-injects the same context on the first
   invocation of a turn for known sessions, at most once per change, tracking what it
   sent in `<artifact-dir>/scratch/.portula_hook_state.json`.
