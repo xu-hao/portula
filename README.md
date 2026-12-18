@@ -18,7 +18,7 @@ snapshot and can hand off automatically when the active host runs low.
 ## Quick start
 
 ```sh
-python3 -m pip install .            # not yet on PyPI
+python3 -m pip install portula
 portula coord --host claude --prompt "Coordinate the open release tickets."
 # inside the coordinator, when it is time to switch hosts:
 portula handoff --to codex --prompt "Continue from the latest ticket comment."

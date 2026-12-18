@@ -2,10 +2,10 @@
 
 ## Install
 
-portula has not been released to PyPI yet. Install the CLI from a checkout:
+Install the CLI from PyPI:
 
 ```sh
-python3 -m pip install .
+python3 -m pip install portula
 portula --version
 ```
 
@@ -13,23 +13,24 @@ portula --version
 
 Optionally install the plugin so sessions learn their coordinator role and baton
 state at session start, and so the coordinator has the `coordinator-handoff` skill.
-Register the checkout path with the host's own plugin commands, for example:
+Register the GitHub repository (or a checkout path) with the host's own plugin
+commands, for example:
 
 ```sh
 # Codex
-codex plugin marketplace add /path/to/portula
+codex plugin marketplace add xu-hao/portula
 codex plugin add portula@portula
 ```
 
 ```sh
 # Claude Code
-claude plugin marketplace add /path/to/portula
+claude plugin marketplace add xu-hao/portula
 claude plugin install portula@portula
 ```
 
 ```sh
 # Antigravity
-agy plugin install /path/to/portula
+agy plugin install https://github.com/xu-hao/portula
 ```
 
 Install only into a host you are authorized to configure; the plugin never copies

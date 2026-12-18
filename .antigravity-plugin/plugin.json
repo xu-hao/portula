@@ -1,7 +1,7 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "portula",
-  "version": "0.1.0.dev0",
+  "version": "0.1.0",
   "description": "Keep one agent coordinator going across Codex, Claude Code, and Antigravity: a single baton per workstream, an isolated tmux pane, and quota-aware handoff.",
   "author": {
     "name": "portula contributors"
