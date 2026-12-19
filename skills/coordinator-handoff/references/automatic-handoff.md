@@ -86,7 +86,7 @@ only at a clean turn boundary.
 | Host | Launch in the pane | Optional `--pre-create` | Clean exit from outgoing TUI |
 | --- | --- | --- | --- |
 | `claude` | `claude --session-id <uuid> -n "portula coord (<ws> · gen <N>)" [prompt]` / `claude --resume <uuid> -n ...` | None needed (`pre_created = false`); the pane launches Claude directly | `/exit` or `Ctrl+D` |
-| `codex` | `codex [prompt]` / `codex resume <session_id> [prompt]` | `codex queue --thread <id> --message <prompt> --resume` when `--resume-session-id` is given | `/exit` or `Ctrl+D` |
+| `codex` | `codex --no-daemon [prompt]` / `codex resume --no-daemon <session_id> [prompt]` | None (`pre_created = false`); the pane delivers the prompt. Only a Codex without `--no-daemon` uses `codex queue --thread <id> --message <prompt> --resume` when `--resume-session-id` is given | `/exit` or `Ctrl+D` |
 | `agy` | `agy -i=<prompt>` / `agy -r <session_id>` | `ConversationService.CreateConversation` when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set | `/exit` or `Ctrl+D` |
 
 When the native TUI exits, the coordinator loop in the tmux pane re-reads

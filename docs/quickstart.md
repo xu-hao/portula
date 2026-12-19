@@ -22,6 +22,9 @@ codex plugin marketplace add xu-hao/portula
 codex plugin add portula@portula
 ```
 
+Codex runs the plugin's hook only after you trust it: start `codex`, open `/hooks`, and
+approve it. Until then a Codex coordinator is not told its role at session start.
+
 ```sh
 # Claude Code
 claude plugin marketplace add xu-hao/portula

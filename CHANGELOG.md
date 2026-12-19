@@ -22,6 +22,12 @@
     coordinator, also after `/clear` or `/new`. An agent that the coordinator starts
     inherits its environment but is not a coordinator, and cannot hand off or release the
     baton. Ordinary sessions are not recorded and get no context.
+  - Codex coordinators run with `--no-daemon`, where that Codex has it, because Codex's
+    shared background server mixes the environments of different terminals.
+    `portula handoff --to codex --pre-create` then leaves the prompt to the pane instead of
+    using `codex queue`, which needs that server.
+  - A process that has a coordinator's environment but does not run in its pane cannot hand
+    off or release the baton.
   - State from portula 0.1.0 is not imported or changed. While a repository's old store
     holds an open baton, portula prints the command that releases it.
   - The quota command for `portula handoff --check` and `--auto` runs in the workstream's

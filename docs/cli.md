@@ -183,7 +183,9 @@ alongside an append-only `coordinator_handoffs` audit log. All baton writes run
 inside `BEGIN IMMEDIATE` with compare-and-swap on `expected_generation` (and
 caller `(host, session_id)` validation) so concurrent handoffs fail closed
 without split-brain. An agent session that the coordinator started cannot hand off or
-release the baton, although it inherits the coordinator's environment. The coordinator
+release the baton, although it inherits the coordinator's environment. Neither can any
+other process that has this environment but does not run in the coordinator's pane, such
+as a session of a Codex background server that the coordinator's child started. The coordinator
 still can after `/clear`, and a plain terminal always can. If a host runs its tools in a
 sandbox that hides other processes, portula cannot see which session runs the command and
 goes by the environment and the session ID alone.
@@ -256,9 +258,16 @@ visible top-level `systemMessage`. Every baton launches with
   and later resumes with `claude --resume <uuid> -n ...`, so the prompt box and
   the `/resume` picker show the managed coordinator. `--pre-create` is a no-op
   for Claude (`pre_created = false`) because the pane launches it directly.
-- **Codex (`codex`):** launches via `codex [prompt]` or resumes an existing
-  session via `codex resume <session_id> [prompt]`. With `--pre-create` and
-  `--resume-session-id`, wakes the existing thread with
+- **Codex (`codex`):** launches via `codex --no-daemon [prompt]` or resumes an existing
+  session via `codex resume --no-daemon <session_id> [prompt]`. By default Codex
+  terminals share one background server, which runs the hooks and tools of all of them
+  with the environment of the terminal that started it. A coordinator there could get
+  another workstream's environment, and portula could not tell it from other sessions.
+  portula looks for the option in `codex --help` at each launch and leaves it out for an
+  older Codex without it. `--pre-create` uses `codex queue`, which needs the shared
+  server, so it is skipped (`pre_created = false`) and the pane delivers the prompt
+  itself. Only for a Codex without `--no-daemon` does `--pre-create` with
+  `--resume-session-id` run
   `codex queue --thread <session_id> --message <prompt> --resume`.
 - **Antigravity (`agy`):** launches interactively via `agy -i=<prompt>` (or
   `agy`) and re-attaches via `agy -r <session_id>` (appending `-i=<prompt>`
@@ -321,6 +330,11 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
 - **`pre-invocation`** (Antigravity only) re-injects the same context on the first
   invocation of a turn for known sessions, at most once per change, tracking what it
   sent in `<artifact-dir>/scratch/.portula_hook_state.json`.
+
+Codex runs a plugin's hooks only after you trust them: open `/hooks` in Codex and
+approve portula's, again after an update changes them. Until then a Codex coordinator
+runs and can hand off, but it is not told its role, workstream, or generation, and its
+session is not recorded in `portula status`.
 
 The host is taken from `--host` or inferred from the payload, the recorded
 sessions, and the environment. Hooks fail open: malformed input or any error prints
