@@ -18,18 +18,29 @@
     `--config`. A repository's `portula.toml` or `[tool.portula]` is reported but no
     longer read.
   - One tmux server runs every workstream. The status bar shows the workstream first.
-  - The `session-start` hook treats only sessions started by `portula coord` as
-    coordinators. Ordinary sessions are not recorded and get no context, and cannot hand
-    off or release a baton whose holder's session is not known yet.
-  - State from portula 0.1.0 is not imported. While a repository's old store holds an open
-    baton, portula prints the command that releases it.
+  - The `session-start` hook treats only the session that `portula coord` launched as the
+    coordinator, also after `/clear` or `/new`. An agent that the coordinator starts
+    inherits its environment but is not a coordinator, and cannot hand off or release the
+    baton. Ordinary sessions are not recorded and get no context.
+  - State from portula 0.1.0 is not imported or changed. While a repository's old store
+    holds an open baton, portula prints the command that releases it.
+  - The quota command for `portula handoff --check` and `--auto` runs in the workstream's
+    start folder instead of the current one.
 - Concurrent `portula coord` calls for one workstream start one coordinator and re-attach
   the others, and starting one workstream no longer waits for another.
+- `portula coord --force-new` replaces a damaged workstream record without touching other
+  workstreams.
 - `portula status --json` adds `damaged_workstreams` and `notices`, and
   `portula config show --json` adds `ignored_config_path`.
 
 ### Fixed
 
+- Two workstreams such as `a.b` and `a_b-2e7336dc` no longer share a tmux session, where
+  starting one ended the other. portula also checks that a session belongs to the
+  workstream before it attaches to, reuses, or ends it (#7).
+- `portula handoff` works in a Claude Code coordinator after `/clear` (#7).
+- A state directory that cannot be written is reported instead of ending in a traceback,
+  and the error for a symlinked one names `--state-dir` (#7).
 - A first command that failed, such as `portula handoff --release` without a baton, no
   longer leaves a store that every later command fails to read (#7).
 - A repository that Git cannot read, or a missing `git`, is reported instead of being

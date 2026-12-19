@@ -20,16 +20,23 @@ server.
 The state root is created with mode `0700` and every file in it with `0600`. portula
 refuses, without changing anything:
 
-- a symlink at the state root, in any folder above it, or at one of its files;
+- a symlink at the state root, in any folder above it, or at one of its files (if a
+  folder such as `~/.local/state` is a symlink, name the real one with `--state-dir` or
+  `PORTULA_STATE_DIR`);
 - a state root that another user owns, or that its group or others can write to (run
   `chmod 700` on it if its contents are yours);
 - an unrelated non-empty directory, or a database without portula's `store.json`.
 
 First use serializes on `store.lock`, so several processes can create the store at
 once. A command that cannot get that lock within 30 seconds exits with an error.
-Read-only commands such as `portula status` never create a missing store. A damaged
-workstream record is listed by `portula status` under `damaged_workstreams` and stops
-only commands for that workstream.
+Read-only commands such as `portula status` never create a missing store.
+
+A damaged workstream record is listed by `portula status` under `damaged_workstreams` and
+stops only commands for that workstream. To recover it, run
+`portula coord --workstream NAME --force-new` in the folder the workstream should use from
+now on. That replaces the damaged record, ends the workstream's tmux session if there is
+one, and continues after the last generation in the handoff log, so an earlier
+coordinator cannot act on the new baton. No other workstream changes.
 
 The store holds three tables:
 
@@ -74,7 +81,8 @@ tmux session.
 ### State from portula 0.1.0
 
 portula 0.1.0 kept a store in each repository (`<git-common-dir>/portula/`) or folder
-(`.portula/`). It is not imported, changed, or deleted. While such a store in the
+(`.portula/`). It is not imported, changed, or deleted: portula reads a temporary private
+copy of its database, so no file in it changes. A folder without a store in it is ignored. While such a store in the
 current repository still holds an open baton, `coord`, `attach`, `handoff`, and
 `status` print a note with the command that releases it:
 
@@ -174,9 +182,11 @@ manual handoffs. When you opt into `portula coord`, `portula.sqlite3` tracks one
 alongside an append-only `coordinator_handoffs` audit log. All baton writes run
 inside `BEGIN IMMEDIATE` with compare-and-swap on `expected_generation` (and
 caller `(host, session_id)` validation) so concurrent handoffs fail closed
-without split-brain. Until a Codex or Antigravity holder's session ID is known, a host
-session may hand off or release the baton only in the environment `portula coord` gave
-that workstream's coordinator; a plain terminal always may.
+without split-brain. An agent session that the coordinator started cannot hand off or
+release the baton, although it inherits the coordinator's environment. The coordinator
+still can after `/clear`, and a plain terminal always can. If a host runs its tools in a
+sandbox that hides other processes, portula cannot see which session runs the command and
+goes by the environment and the session ID alone.
 
 ### Isolated tmux session
 
@@ -185,8 +195,11 @@ tmux server, never your own:
 
 - **Socket:** `tmux -L portula-<hash>`, where `<hash>` is the first 12 hex digits
   of the SHA-256 of the resolved state root, so the user has one server with one
-  session per workstream. Sessions are named `portula-<workstream>`; characters other than
-  letters, digits, `_`, and `-` become `_` plus a short hash suffix.
+  session per workstream. Sessions are named `portula-<workstream>`. In a name with
+  characters other than letters, digits, `_`, and `-`, those become `_` and `+<hash>` is
+  added, so two workstreams never share a session name. Each session also records its
+  workstream in the tmux option `@portula-workstream`; portula never attaches to, reuses,
+  or kills a session that was not started for the same workstream, and reports it instead.
 - **Config:** `<state-root>/tmux.conf`, rewritten atomically on each launch
   (symlinks are refused; `~/.tmux.conf` is never read or written). It sets
   `tmux-256color` with RGB, extended keys (CSI u where tmux supports it), passthrough,
@@ -260,7 +273,10 @@ visible top-level `systemMessage`. Every baton launches with
 and `portula handoff --to` never invoke a quota command. When `--auto`, `--check`,
 or implicit host selection runs, `portula` invokes `[coord].quota_cmd` (or
 auto-detected `agr usage show --json` when on `PATH`) and strictly validates
-`agroute-usage-snapshot-v1`:
+`agroute-usage-snapshot-v1`. For `--auto` and `--check` the command runs in the
+workstream's start folder, so the answer does not depend on where you run portula; if that
+folder is gone, and when `portula coord` chooses a host for a new baton, it runs in the
+current folder:
 
 - The active host is low-credit when `eligible_as_host_native` is `false` or
   `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
@@ -282,9 +298,14 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
 (`hooks.json`). There are no tool-call hooks.
 
 - **`session-start`** acts on two kinds of session and records them in `sessions`:
-  - *Coordinators*, which only `portula coord` creates: the session runs in the
-    environment of an open baton with the same generation and host, or an open baton
-    names its session ID. The hook returns `portula: role=workstream-coordinator;
+  - *Coordinators*, which only `portula coord` creates: the session runs in the host
+    process that `portula coord` launched for an open baton of the same generation and
+    host, or an open baton names its session ID. The hook finds that process by going up
+    from its own in `/proc`, so a new session in the same process (`/clear` in Claude
+    Code, `/new` in Codex) is still the coordinator, and an agent that the coordinator
+    starts never is, whichever of them starts first. After `/clear` the baton keeps the
+    session ID that Claude Code was launched with, so if the pane exits,
+    `portula attach` resumes that earlier conversation. The hook returns `portula: role=workstream-coordinator;
     portula coord: managed coordinator workstream=<ws> generation=<N> host=<host>` as
     session context (the second part is also shown to Claude Code users as a visible
     message). A coordinator resumed after its baton left it (it handed off, released, or
