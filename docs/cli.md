@@ -286,19 +286,25 @@ is in, as one compare-and-swap that applies only while the same workstream, gene
 host still hold an open baton; the generation does not change. After `/clear`, `/new`, or a
 resume of another conversation in the same host process, the latest one is recorded and the
 conversation it replaces is released from `sessions`. Helper agents never change it: Claude
-Code marks a subagent's hooks with `agent_id` or `agent_type`, Antigravity sends
+Code marks a subagent's hooks with `agent_id` (`agent_type` alone does not, since
+`claude --agent` sets it for the main session), Antigravity sends
 `rootConversationId` equal to `conversationId` only for a top-level conversation (CLI 1.5.22
 and later), and Codex gives a subagent's hooks the parent session ID. A late hook of an
 earlier generation, a session started by the coordinator, and a session of another workstream
 never change the baton.
 
 Attach resumes the recorded conversation with `claude --resume`, `codex resume --no-daemon`,
-or `agy -r`. If the saved conversation is gone, Claude Code and Codex exit with status 1 at
-once. Then attach starts one new conversation with the same pending prompt and prints
-`[portula coord] saved conversation <id> was not found; starting a new <host> conversation`
-in the pane. A resume that runs for more than 10 seconds before it fails is not replaced, and a
-replacement is never retried. Antigravity starts a new conversation silently when the saved one
-is gone, so attach cannot see that case.
+or `agy -r`. If Claude Code or Codex exits with status 1 at once, the saved conversation could
+not be reopened. Attach then keeps it on the baton, starts one new conversation with the same
+pending prompt, and prints
+`[portula coord] saved conversation <id> could not be reopened; starting a new <host> conversation`
+in the pane. While that conversation runs, the status bar shows `saved chat not reopened`:
+the hosts clear the pane when they start, so the status bar is the lasting sign. The new
+conversation replaces the saved one on the baton only once it has really started. A replacement
+that also fails at once leaves the saved one there, for the next attach, and a conversation
+that the hook records meanwhile is never overwritten. A resume that runs for more than 10 seconds
+before it fails is not replaced, and a replacement is never retried. Antigravity starts a new
+conversation silently when the saved one cannot be reopened, so attach cannot see that case.
 
 Until the Codex plugin hook is trusted (see [session hooks](#session-hooks)), no Codex
 conversation is recorded, so `portula attach` starts a new Codex conversation, as it did before.
@@ -345,9 +351,9 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     names `claude`, `codex`, and `agy`, which has a limit: an agent started through a
     launcher that runs it under another name can be taken for the coordinator, and a host
     that starts a worker process under its own name can be taken for such an agent, so
-    that the coordinator gets no role and cannot hand off. A plain terminal still can. The hook also records the coordinator's own conversation
-    on the baton, so `portula attach` resumes it (see [conversations](#conversations)). The
-    hook returns `portula: role=workstream-coordinator;
+    that the coordinator gets no role and cannot hand off. A plain terminal still can.
+    The hook also records the coordinator's own conversation on the baton, so `portula attach`
+    resumes it (see [conversations](#conversations)). The hook returns `portula: role=workstream-coordinator;
     portula coord: managed coordinator workstream=<ws> generation=<N> host=<host>` as
     session context (the second part is also shown to Claude Code users as a visible
     message). A coordinator resumed after its baton left it (it handed off, released, or

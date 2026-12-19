@@ -47,8 +47,9 @@
   already did on Claude Code, and the latest one after `/new`, `/clear`, or a resume on all
   three hosts. The `session-start` hook records it on the baton, and never a helper's, a
   nested session's, or a session of another generation or workstream. If Claude Code or Codex
-  finds the saved conversation gone, attach starts one new conversation with the same prompt
-  and says so in the pane. Antigravity cannot report a gone conversation (#9).
+  cannot reopen the saved conversation, attach keeps it on the baton until a replacement has
+  really started, starts one new conversation with the same prompt, and says so in the pane
+  and in the status bar. Antigravity cannot report a gone conversation (#9).
 - Two workstreams such as `a.b` and `a_b-2e7336dc` no longer share a tmux session, where
   starting one ended the other. portula also checks that a session belongs to the
   workstream before it attaches to, reuses, or ends it (#7).
