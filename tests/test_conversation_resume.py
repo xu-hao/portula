@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from collections.abc import Callable
 from typing import Any
 import uuid
 
@@ -306,6 +307,7 @@ def test_a_replacement_that_fails_too_is_not_retried(repo: Path, stub_hosts: Sim
     run_loop(repo, stub_hosts, steps=[hook_step(host, "conv-1")])
     run_loop(repo, stub_hosts, fail=True)
     assert len(launches(stub_hosts)) == 1 + 2  # the first run, then resume and one replacement
+    assert baton_of(repo)["session_id"] == "conv-1"  # the saved conversation is still the baton's
 
 
 @pytest.fixture
@@ -319,9 +321,19 @@ def host_bin(tmp_path: Path) -> Path:
 
 
 def loop_with_outcomes(
-    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, outcomes: list[tuple[int, float]]
+    repo: Path,
+    host_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[tuple[int, float]],
+    *,
+    on_launch: Callable[[int], None] | None = None,
+    timeline: list[tuple[str, object]] | None = None,
 ) -> tuple[list[list[str]], str, dict[str, Any]]:
-    """Run the attach loop in-process; each launch exits with (status, seconds it took)."""
+    """Run the attach loop in-process; each launch exits with (status, seconds it took).
+
+    on_launch(index) runs as each launch starts. With timeline, status-bar updates and launches are
+    recorded in order.
+    """
     calls: list[list[str]] = []
     clock = [0.0]
     real_run = subprocess.run
@@ -331,18 +343,30 @@ def loop_with_outcomes(
             return real_run(argv, **kwargs)  # git, and anything else the loop runs
         if list(argv[1:]) == ["--help"]:
             return SimpleNamespace(returncode=0, stdout="  --no-daemon  Run without the background server\n")
+        index = len(calls)
         code, took = outcomes.pop(0)
         calls.append(list(argv[1:]))
+        if timeline is not None:
+            timeline.append(("launch", list(argv[1:])))
         clock[0] += took
+        if on_launch is not None:
+            on_launch(index)
         return SimpleNamespace(returncode=code)
+
+    def record_status(target: object, *, repo: object, baton: object, env: object, note: object = None) -> None:
+        assert timeline is not None
+        timeline.append(("status", note))
 
     monkeypatch.setattr(coord.subprocess, "run", fake_run)
     monkeypatch.setattr(coord, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    if timeline is not None:
+        monkeypatch.setattr(coord, "tmux_set_status", record_status)
     config = load_config(start_dir=repo)
     stream = io.StringIO()
     coord.run_coord_loop(
         store=BatonStore(config.roots), config=config, workstream="ops",
         env={"PATH": f"{host_bin}{os.pathsep}{os.environ['PATH']}"}, status_stream=stream,
+        tmux_target=object() if timeline is not None else None,  # type: ignore[arg-type]
     )
     return calls, stream.getvalue(), BatonStore(config.roots).get_baton("ops") or {}
 
@@ -394,3 +418,60 @@ def test_a_fresh_conversation_that_fails_is_not_replaced(repo: Path, host_bin: P
     start_baton(repo, host=host)
     calls, _, _ = loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 2.0)])
     assert len(calls) == 1
+
+
+def test_a_main_session_that_names_an_agent_is_recorded(repo: Path, pane: Pane) -> None:
+    # claude --agent <name>: the main session carries agent_type, not agent_id
+    env = start_baton(repo, host="claude")
+    named = Pane.portula("hook", "session-start", "--host", "claude",
+                         stdin={"session_id": "conv-1", "agent_type": "security-reviewer"})
+    pane.run(env, named, cwd=repo)
+    assert baton_of(repo)["session_id"] == "conv-1"
+    assert coordinators(repo) == {"conv-1"}
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_replacement_that_fails_at_once_leaves_the_saved_conversation_on_the_baton(
+    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    # the saved conversation is gone or the config is broken: the replacement fails at once too
+    start_baton(repo, host=host, session_id="conv-1")
+    store_for(repo).adopt_coordinator_session(workstream="ops", generation=1, host=host, session_id="conv-1")
+    calls, stream, baton = loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 2.0), (1, 2.0)])
+    assert len(calls) == 2
+    assert baton["session_id"] == "conv-1"
+    assert coordinators(repo) == {"conv-1"}
+    assert "could not be reopened" in stream
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_conversation_the_hook_records_during_a_replacement_is_not_overwritten(
+    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    start_baton(repo, host=host, session_id="conv-1")
+    store_for(repo).adopt_coordinator_session(workstream="ops", generation=1, host=host, session_id="conv-1")
+
+    def hook_records_conv_3(index: int) -> None:
+        if index == 1:  # the replacement has started, and its session-start hook reports conv-3
+            store_for(repo).adopt_coordinator_session(workstream="ops", generation=1, host=host, session_id="conv-3")
+
+    _, _, baton = loop_with_outcomes(
+        repo, host_bin, monkeypatch, [(1, 2.0), (1, 2.0)], on_launch=hook_records_conv_3
+    )
+    assert baton["session_id"] == "conv-3"
+    assert coordinators(repo) == {"conv-3"}
+
+
+def test_the_status_bar_says_while_the_replacement_runs_that_the_saved_chat_was_not_reopened(
+    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Claude Code and Codex clear the pane when they start, so the status bar carries the news
+    start_baton(repo, host="codex", session_id="conv-1")
+    timeline: list[tuple[str, object]] = []
+    loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 2.0), (0, 60.0)], timeline=timeline)
+    assert timeline == [
+        ("status", None),
+        ("launch", ["resume", "--no-daemon", "conv-1"]),
+        ("status", "saved chat not reopened"),
+        ("launch", ["--no-daemon"]),
+    ]
