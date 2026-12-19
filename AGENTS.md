@@ -5,9 +5,9 @@
   `hooks/hooks.json`, and the plugin manifests) for Codex, Claude Code, and Antigravity.
   Keep one shared `skills/` tree without host-specific copies, and register only the
   `session-start` hook (plus Antigravity `pre-invocation`); add no tool-call hooks.
-- portula's runtime keeps its own state (`<git-common-dir>/portula` or `./.portula`), its
-  own `PORTULA_*` environment variables, and its own `portula-<hash>` tmux sockets. It never
-  reads or writes another tool's state.
+- portula's runtime keeps its own state (one store per user, by default
+  `${XDG_STATE_HOME:-~/.local/state}/portula`), its own `PORTULA_*` environment variables,
+  and its own `portula-<hash>` tmux sockets. It never reads or writes another tool's state.
 - Keep skill files, docs, examples, issues, and PRs self-contained to `xu-hao/portula`; name
   agrein and agroute only as optional companions. Verify observable behavior through the CLI
   in `tests/`, packaging in `scripts/verify-wheel.py`, and plugin manifests in

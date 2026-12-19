@@ -5,16 +5,19 @@ three live coordinators at once, start your coordinator terminal through
 `portula coord` (or re-attach later with `portula attach`). `portula coord` requires
 `tmux`: it runs the coordinator TUI inside an isolated tmux server
 (`tmux -L portula-<hash>`) whose top status bar shows
-`[portula coord] <repo> · ws:<workstream> · gen:<N> · <host>`. Detach with
+`[portula coord] ws:<workstream> · <folder> · gen:<N> · <host>`. Detach with
 `Ctrl+] d`. Running `claude`, `codex`, or `agy` directly continues to work with
 manual handoffs.
 
 ## Single-baton model and environment
 
-`portula` tracks one active coordinator baton per workstream (`default` unless
-`--workstream NAME` is passed) in `<state_root>/portula.sqlite3`:
+`portula` tracks one active coordinator baton per workstream in the user's
+`<state_root>/portula.sqlite3`. A workstream can span repositories: `--workstream NAME`
+names the same one from any folder, and without it a coordinator's commands act on its
+own workstream (elsewhere, on the one named after the repository):
 
-- `coordinator_baton`: holds `(workstream, generation, host, session_id, launch_mode, status, pending_prompt, reason, previous_host, previous_session_id, last_handoff_at, created_at, updated_at)`.
+- `coordinator_baton`: holds `(workstream, generation, host, session_id, launch_mode, status, pending_prompt, reason, previous_host, previous_session_id, last_handoff_at, created_at, updated_at, start_dir, start_repository)`.
+  Every holder starts in `start_dir`, the folder `portula coord` was first run from.
 - `coordinator_handoffs`: append-only audit log of every `start`, `manual`,
   `low-credit`, and `attach-override` transition.
 
@@ -101,7 +104,7 @@ When the native TUI exits, the coordinator loop in the tmux pane re-reads
 
 ## Worked cross-host baton handoff (`agy` to `claude`)
 
-A `portula coord` session (`workstream=default`, `generation=1`) is running on
+A `portula coord` session (`workstream=billing`, `generation=1`) is running on
 `agy` coordinating ticket `#41` (check skill links in the plugin payload), with
 CI job `ci-7f3a` for its pull request still running.
 
@@ -112,7 +115,7 @@ At a clean turn boundary, the coordinator runs `portula handoff --check --json`:
 ```json
 {
   "format": "portula-handoff-check-v1",
-  "workstream": "default",
+  "workstream": "billing",
   "generation": 1,
   "active_host": "agy",
   "active_low_credit": true,
@@ -165,5 +168,5 @@ The outgoing `agy` coordinator finishes with a concise message naming the new
 baton holder (`claude`, generation `2`) and exits cleanly (`/exit` or `Ctrl+D`).
 The tmux pane detects generation `2 > 1`, updates the status bar to
 `gen:2 · claude`, transitions the baton to `active`, and launches
-`claude --session-id <uuid> -n "portula coord (default · gen 2)" "<successor prompt>"`
+`claude --session-id <uuid> -n "portula coord (billing · gen 2)" "<successor prompt>"`
 in the same pane.

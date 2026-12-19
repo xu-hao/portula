@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** one workstream can span several repositories. portula keeps one private
+  store for the user, `${XDG_STATE_HOME:-~/.local/state}/portula/`, instead of one in
+  each repository, so `coord`, `attach`, `handoff`, and `status` act on the same batons
+  from any folder (#7).
+  - Without `--workstream`, the name is the repository's name instead of `default`, or a
+    coordinator's own workstream inside its session. portula asks for a name outside a
+    repository and when the name is taken by a workstream started elsewhere.
+  - The start folder is recorded with the baton (`start_dir` and `start_repository` in
+    JSON), and every holder starts there. If it is gone, portula reports it and starts
+    nothing.
+  - Settings come from `${XDG_CONFIG_HOME:-~/.config}/portula/portula.toml`, or from
+    `--config`. A repository's `portula.toml` or `[tool.portula]` is reported but no
+    longer read.
+  - One tmux server runs every workstream. The status bar shows the workstream first.
+  - The `session-start` hook treats only sessions started by `portula coord` as
+    coordinators. Ordinary sessions are not recorded and get no context, and cannot hand
+    off or release a baton whose holder's session is not known yet.
+  - State from portula 0.1.0 is not imported. While a repository's old store holds an open
+    baton, portula prints the command that releases it.
+- Concurrent `portula coord` calls for one workstream start one coordinator and re-attach
+  the others, and starting one workstream no longer waits for another.
+- `portula status --json` adds `damaged_workstreams` and `notices`, and
+  `portula config show --json` adds `ignored_config_path`.
+
+### Fixed
+
+- A first command that failed, such as `portula handoff --release` without a baton, no
+  longer leaves a store that every later command fails to read (#7).
+- A repository that Git cannot read, or a missing `git`, is reported instead of being
+  treated as a folder outside any repository (#7).
+
 ## 0.1.0 (2026-12-18)
 
 ### Fixed

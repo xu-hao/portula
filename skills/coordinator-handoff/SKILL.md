@@ -14,7 +14,10 @@ description: >-
 Running `claude`, `codex`, or `agy` directly keeps manual handoffs unchanged.
 Automatic cross-host coordinator handoff is opt-in and applies only inside a
 single-baton `portula coord` session (`PORTULA_COORD_MANAGED=1`). The session-start
-hook names the managed workstream, generation, and host.
+hook names the managed workstream, generation, and host. Inside that session,
+`portula handoff` acts on its own workstream from any folder, so leave
+`--workstream` out. Never run it for another workstream: each has its own
+coordinator.
 
 1. **Check only at clean turn boundaries:** between tasks or completed steps
    (never mid-edit or mid-tool sequence), run `portula handoff --check --json`.
@@ -42,8 +45,10 @@ hook names the managed workstream, generation, and host.
 4. **Report the new holder and exit cleanly:** state which host and baton
    generation now hold the workstream, then exit the outgoing TUI cleanly
    (`/exit` or `Ctrl+D`) so the `portula coord` tmux pane launches the successor
-   host in place. An `/exit` without a handoff closes the session; `portula
-   attach` resumes it later.
+   host in place. Every successor starts in the workstream's
+   start folder; if `portula handoff` reports that the folder is gone, keep the
+   baton and tell the owner. An `/exit` without a handoff closes the session;
+   `portula attach --workstream <name>` resumes it later.
 5. **Release when the workstream is done:** run `portula handoff --release
    --reason "<summary>"` and exit; the pane closes instead of relaunching.
 
