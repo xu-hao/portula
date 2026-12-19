@@ -3,7 +3,7 @@
 project = "portula"
 author = "portula contributors"
 copyright = "2026, portula contributors"
-release = "0.1.0"
+release = "0.2.0"
 extensions = ["myst_parser"]
 html_theme = "furo"
 exclude_patterns = ["_build"]

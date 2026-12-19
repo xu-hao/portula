@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 (2026-12-19)
+
 ### Changed
 
 - **Breaking:** one workstream can span several repositories. portula keeps one private
@@ -43,16 +45,17 @@
 
 ### Fixed
 
-- `portula attach` resumes the coordinator's own conversation on Codex and Antigravity, as it
-  already did on Claude Code, and the latest one after `/new`, `/clear`, or a resume on all three
-  hosts. The `session-start` hook records it on the baton, and never a helper's, a nested session's,
-  a session of another generation, and a conversation that an open workstream holds or held, which
-  the hook shows in one line and `portula handoff --resume-session-id` refuses before anything
-  changes; a released workstream's conversations are free again. If Claude Code or Codex cannot
-  reopen the saved conversation, attach keeps it on the baton (Claude Code: until a replacement has
-  really started; Codex: until its hook records a new conversation), starts one new conversation
-  with the same prompt, and says so in the pane and in the status bar. Antigravity cannot report a
-  gone conversation (#9).
+- `portula attach` reopens the coordinator's own conversation on Codex and Antigravity, as it
+  already did on Claude Code, and the latest one after `/new`, `/clear`, or a resume (#9).
+  - The `session-start` hook records the conversation with the baton. It never records a
+    helper agent's or a nested session's. Codex runs the hook only after you trust it.
+  - If Claude Code or Codex cannot reopen the saved conversation, portula starts one new
+    conversation with the same prompt and says so in the status bar. The saved one is kept
+    if the new one fails to start too. Antigravity starts a new conversation without
+    reporting it, so portula cannot tell.
+  - A conversation of one open workstream is never recorded for another. The hook says so
+    in one line, and `portula handoff --resume-session-id` refuses it. Once a workstream is
+    released, its conversations are free again.
 - Two workstreams such as `a.b` and `a_b-2e7336dc` no longer share a tmux session, where
   starting one ended the other. portula also checks that a session belongs to the
   workstream before it attaches to, reuses, or ends it (#7).
