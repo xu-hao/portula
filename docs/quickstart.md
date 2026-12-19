@@ -52,7 +52,7 @@ A top status bar shows `[portula coord] ws:<workstream> · <folder> · gen:<N> �
 Press `Ctrl+] d` to detach and run `portula attach` to return. `/exit` without a
 handoff closes the session and returns you to your shell; `portula attach` resumes
 the baton holder later, in the conversation it was in (see
-[conversations](cli.md#conversations)).
+[CLI, state, and hooks](cli.md)).
 
 Without `--host`, `portula coord` asks the configured quota command (by default
 `agr usage show --json` from the optional agroute router) for the healthiest host.
