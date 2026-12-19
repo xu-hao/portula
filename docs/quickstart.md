@@ -23,7 +23,8 @@ codex plugin add portula@portula
 ```
 
 Codex runs the plugin's hook only after you trust it: start `codex`, open `/hooks`, and
-approve it. Until then a Codex coordinator is not told its role at session start.
+approve it. Until then a Codex coordinator is not told its role at session start, and `portula attach`
+starts a new Codex conversation instead of resuming its own.
 
 ```sh
 # Claude Code
@@ -50,7 +51,8 @@ portula coord --host claude --prompt "Coordinate the open release tickets."
 A top status bar shows `[portula coord] ws:<workstream> · <folder> · gen:<N> · <host>`.
 Press `Ctrl+] d` to detach and run `portula attach` to return. `/exit` without a
 handoff closes the session and returns you to your shell; `portula attach` resumes
-the baton holder later.
+the baton holder later, in the conversation it was in (see
+[conversations](cli.md#conversations)).
 
 Without `--host`, `portula coord` asks the configured quota command (by default
 `agr usage show --json` from the optional agroute router) for the healthiest host.
