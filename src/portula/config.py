@@ -8,7 +8,7 @@ from pathlib import Path
 import tomllib
 
 from .files import refuse_symlink
-from .state import StateRoots, expand_home, resolve_roots, user_directory
+from .state import LOCK_TIMEOUT, StateRoots, expand_home, resolve_roots, user_directory
 from .validation import PortulaError, has_control_chars, normalize_host
 
 CONFIG_FILENAME = "portula.toml"
@@ -259,6 +259,7 @@ def load_config(
     config_path: Path | str | None = None,
     state_dir: Path | str | None = None,
     env: Mapping[str, str] | None = None,
+    lock_timeout: float = LOCK_TIMEOUT,
 ) -> Config:
     """Load the optional configuration and resolve the validated state root."""
     env_map = os.environ if env is None else env
@@ -290,6 +291,7 @@ def load_config(
         state_dir=state_dir,
         config_state_dir=config_state_dir,
         env=env_map,
+        lock_timeout=lock_timeout,
     )
     ignored = _find_repository_config(roots.capture_root)
     if ignored is not None and ignored.resolve() == resolved_config_path:

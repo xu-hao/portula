@@ -26,6 +26,8 @@ from .validation import (
 )
 
 HOOK_EVENTS: tuple[str, ...] = ("session-start", "pre-invocation")
+# A hook must stay quick: a store busier than this is left alone, and the host's session goes on.
+HOOK_LOCK_TIMEOUT = 2.0
 
 _AGY_HOST_KEYS: tuple[str, ...] = (
     "conversationId",
@@ -225,6 +227,34 @@ def _coordinated_baton(
     return named, None
 
 
+def _helper_payload(host: str, payload: Mapping[str, object]) -> bool:
+    """Whether a hook runs in a helper agent inside the coordinator's own process.
+
+    Claude Code gives hooks of a subagent agent_id and agent_type. Antigravity gives a subagent the
+    ID of its top-level conversation as rootConversationId. Codex runs a subagent's hooks with the
+    parent session_id, which is the coordinator's own conversation, so nothing has to be told apart.
+    """
+    if host == "claude":
+        return any(str(payload.get(key) or "").strip() for key in ("agent_id", "agent_type"))
+    if host == "agy":
+        root = payload.get("rootConversationId")
+        return isinstance(root, str) and root.strip() != "" and root != payload.get("conversationId")
+    return False
+
+
+def _may_record_session(host: str, payload: Mapping[str, object]) -> bool:
+    """Whether this session's own ID may be recorded as the coordinator's conversation.
+
+    Antigravity sends rootConversationId (CLI 1.5.22 and later), equal to conversationId in a
+    top-level conversation. Without that proof a helper cannot be told apart, so the ID is not
+    recorded and the older one stays.
+    """
+    if host == "agy":
+        root = payload.get("rootConversationId")
+        return isinstance(root, str) and root == payload.get("conversationId")
+    return True
+
+
 def _managed_summary(baton: Mapping[str, object]) -> str:
     return (
         f"portula coord: managed coordinator workstream={baton['workstream']} "
@@ -307,7 +337,7 @@ def _handle_session_start(
     now: str | None,
 ) -> dict[str, object]:
     sid = extract_session_id(payload)
-    if sid is None:
+    if sid is None or _helper_payload(host, payload):
         return {}
 
     raw_role = (env.get("PORTULA_ROLE") or "").strip()
@@ -320,7 +350,18 @@ def _handle_session_start(
         session = store.register_session(host=host, session_id=sid, role=str(env_role), now=now)
     else:
         coordinates, managed = _coordinated_baton(store, host, sid, env=env)
-        if coordinates and (session is None or session["status"] != "active"):
+        if managed is not None and _may_record_session(host, payload):
+            # The launched coordinator's own conversation, now or after /new, /clear or a resume.
+            session = store.adopt_coordinator_session(
+                workstream=str(managed["workstream"]),
+                generation=int(str(managed["generation"])),
+                host=host,
+                session_id=sid,
+                now=now,
+            )
+            if session is None:
+                return {}  # the baton moved on while this hook ran
+        elif coordinates and (session is None or session["status"] != "active"):
             # A coordinator whose baton left it stays released unless it was handed the baton again.
             session = store.register_session(
                 host=host,
@@ -458,6 +499,7 @@ def run_hook(
             config_path=config_path,
             state_dir=state_dir,
             env=env_map,
+            lock_timeout=HOOK_LOCK_TIMEOUT,
         )
         store = BatonStore(config.roots)
         eff_host = infer_host(host, payload, env=env_map, store=store)

@@ -361,6 +361,7 @@ def resolve_roots(
     state_dir: Path | str | None = None,
     config_state_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    lock_timeout: float = LOCK_TIMEOUT,
 ) -> StateRoots:
     """Resolve and validate ``StateRoots`` without creating files on disk."""
     env_map = os.environ if env is None else env
@@ -401,6 +402,7 @@ def resolve_roots(
         git_common_dir=common,
         is_default=state_root == default_root,
         project_error=project_error,
+        lock_timeout=lock_timeout,
     )
     with read_locked(roots, lambda: None):
         return roots

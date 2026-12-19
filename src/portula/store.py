@@ -851,6 +851,115 @@ class BatonStore:
             assert updated is not None
             return updated
 
+    def adopt_coordinator_session(
+        self,
+        *,
+        workstream: str,
+        generation: int,
+        host: str,
+        session_id: str,
+        now: str | None = None,
+    ) -> dict[str, object] | None:
+        """Record session_id as the baton's conversation, if the same generation and host still hold it.
+
+        One write transaction. It applies only while the baton is open with generation and host;
+        the conversation it held before is released, and session_id becomes the active coordinator
+        session (also when an earlier conversation of the same coordinator comes back). The generation
+        does not change. Returns the session row, or None when nothing was recorded.
+        """
+        norm_ws = normalize_workstream(workstream)
+        norm_host = normalize_host(host)
+        norm_sid = normalize_identifier(session_id, field="session_id")
+        norm_gen = normalize_generation(generation)
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            existing = _fetch_baton(conn, norm_ws)
+            if (
+                existing is None
+                or existing["status"] == "released"
+                or int(existing["generation"]) != norm_gen
+                or existing["host"] != norm_host
+            ):
+                return None
+            current = conn.execute(
+                "SELECT role FROM sessions WHERE host = ? AND session_id = ?", (norm_host, norm_sid)
+            ).fetchone()
+            if current is not None and current["role"] != "workstream-coordinator":
+                return None
+            if existing["session_id"] != norm_sid:
+                cur = conn.execute(
+                    """
+                    UPDATE coordinator_baton SET session_id = ?, updated_at = ?
+                    WHERE workstream = ? AND generation = ? AND host = ? AND status != 'released'
+                    """,
+                    (norm_sid, timestamp, norm_ws, norm_gen, norm_host),
+                )
+                if cur.rowcount != 1:
+                    return None
+                self._release_outgoing_sessions_in_tx(
+                    conn, host=norm_host, session_ids=(existing["session_id"],), timestamp=timestamp
+                )
+            conn.execute(
+                """
+                INSERT INTO sessions (host, session_id, role, status, created_at, updated_at)
+                VALUES (?, ?, 'workstream-coordinator', 'active', ?, ?)
+                ON CONFLICT(host, session_id) DO UPDATE SET
+                    status = 'active',
+                    updated_at = excluded.updated_at,
+                    baton_released_at = NULL
+                """,
+                (norm_host, norm_sid, timestamp, timestamp),
+            )
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE host = ? AND session_id = ?", (norm_host, norm_sid)
+            ).fetchone()
+            assert row is not None
+            return _session_dict(row)
+
+    def replace_baton_session(
+        self,
+        *,
+        workstream: str,
+        expected_generation: int,
+        session_id: str | None,
+        now: str | None = None,
+    ) -> dict[str, object]:
+        """Give the open baton a new conversation (or none) under the same generation.
+
+        Used when the saved conversation is gone and a new one takes its place. The conversation it
+        held is released, like any other that the baton leaves.
+        """
+        norm_ws = normalize_workstream(workstream)
+        norm_gen = normalize_generation(expected_generation)
+        norm_sid = normalize_host_session_id(session_id, field="session_id") if session_id is not None else None
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            existing = _fetch_baton(conn, norm_ws)
+            if existing is None or existing["status"] == "released":
+                raise PortulaError(f"attach: no active or pending baton for workstream {norm_ws!r}")
+            if int(existing["generation"]) != norm_gen:
+                raise PortulaError(
+                    f"attach: generation conflict for workstream {norm_ws!r}: "
+                    f"expected {norm_gen}, found {existing['generation']} (held by {existing['host']})"
+                )
+            cur = conn.execute(
+                """
+                UPDATE coordinator_baton SET session_id = ?, updated_at = ?
+                WHERE workstream = ? AND generation = ? AND status != 'released'
+                """,
+                (norm_sid, timestamp, norm_ws, norm_gen),
+            )
+            if cur.rowcount != 1:
+                raise PortulaError(f"attach: generation conflict for workstream {norm_ws!r} (expected {norm_gen})")
+            self._release_outgoing_sessions_in_tx(
+                conn, host=str(existing["host"]), session_ids=(existing["session_id"],), timestamp=timestamp
+            )
+            updated = _fetch_baton(conn, norm_ws)
+            assert updated is not None
+            return updated
+
     def handoff_baton(
         self,
         *,
