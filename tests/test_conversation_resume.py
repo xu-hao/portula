@@ -1,0 +1,396 @@
+"""Which conversation a coordinator resumes: recorded by its session-start hook, resumed by attach.
+
+Each test names one row of the state matrix in the pull request body: host, how the conversation
+started, baton state, whether the saved conversation is present, and whether a prompt is pending.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+from typing import Any
+import uuid
+
+import pytest
+
+from coordinator_pane import HOSTS, SRC, Pane
+from portula import coord
+from portula.config import load_config
+from portula.store import BatonStore
+from test_hooks import repo, start_baton, store_for  # noqa: F401 (repo is a fixture)
+
+TITLE = coord.claude_session_title("ops", 1)
+# A helper inside the coordinator's process: Claude and Antigravity mark it, Codex reuses the parent ID.
+HELPER_PAYLOADS: dict[str, dict[str, object]] = {
+    "claude": {"session_id": "helper-1", "agent_id": "a-1", "agent_type": "Explore"},
+    "agy": {"conversationId": "helper-1", "rootConversationId": "conv-1"},
+    "codex": {"session_id": "conv-1"},
+}
+_HOLD_LOCK = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("locked", flush=True)
+time.sleep(60)
+"""
+# A host that records its argv and fails the way a missing conversation does: at once, status 1.
+_RESUMING_HOST = f"""#!{sys.executable}
+import json, os, subprocess, sys
+argv = sys.argv[1:]
+if argv == ["--help"]:
+    print("  --no-daemon  Run without the background server")
+    sys.exit(0)
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\\n")
+gone = json.loads(os.environ["STUB_GONE"])
+if os.environ["STUB_FAIL"] == "1" or any(arg in gone for arg in argv):
+    sys.stderr.write("No conversation found with session ID\\n")
+    sys.exit(1)
+text = sys.stdin.read()
+for step in (json.loads(text)["steps"] if text.strip() else []):
+    subprocess.run(step["argv"], input=step["stdin"], text=True, check=False)
+"""
+
+
+def sid_key(host: str) -> str:
+    return "conversationId" if host == "agy" else "session_id"
+
+
+def hook_step(host: str, sid: str, **extra: object) -> dict[str, object]:
+    """Run the session-start hook the way the host runs it, for a conversation named *sid*."""
+    body: dict[str, object] = {sid_key(host): sid}
+    if host == "agy":
+        body["rootConversationId"] = sid
+    body.update(extra)
+    return Pane.portula("hook", "session-start", "--host", host, stdin=body)
+
+
+def baton_of(repo: Path) -> dict[str, Any]:
+    baton = store_for(repo).get_baton("ops")
+    assert baton is not None
+    return baton
+
+
+def coordinators(repo: Path) -> set[str]:
+    return {
+        str(s["session_id"])
+        for s in store_for(repo).snapshot().sessions
+        if s["role"] == "workstream-coordinator" and s["status"] == "active"
+    }
+
+
+def resume_argv(host: str, sid: str) -> list[str]:
+    """The arguments that resume *sid* on *host*, as the loop passes them (without the program)."""
+    return {
+        "claude": ["--resume", sid, "-n", TITLE],
+        "codex": ["resume", "--no-daemon", sid],
+        "agy": ["-r", sid],
+    }[host]
+
+
+@pytest.fixture
+def pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pane:
+    pane = Pane(tmp_path)
+    monkeypatch.setenv("PATH", f"{pane.bin}{os.pathsep}{os.environ['PATH']}")
+    return pane
+
+
+# --- the hook records the coordinator's own conversation --------------------------------------
+
+
+@pytest.mark.parametrize("host", ["codex", "agy"])
+def test_first_conversation_of_a_launched_coordinator_is_recorded(repo: Path, pane: Pane, host: str) -> None:
+    # launch, no saved ID yet, baton open, no prompt pending
+    env = start_baton(repo, host=host)
+    assert baton_of(repo)["session_id"] is None
+    pane.run(env, hook_step(host, "conv-1"), cwd=repo)
+    baton = baton_of(repo)
+    assert (baton["session_id"], baton["generation"], baton["status"]) == ("conv-1", 1, "active")
+    assert coordinators(repo) == {"conv-1"}
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_new_conversation_in_the_same_process_becomes_the_resumed_one(repo: Path, pane: Pane, host: str) -> None:
+    # /new or /clear: the same host process reports a second conversation
+    env = start_baton(repo, host=host)
+    pane.run(env, hook_step(host, "conv-1"), hook_step(host, "conv-2"), cwd=repo)
+    assert baton_of(repo)["session_id"] == "conv-2"
+    assert coordinators(repo) == {"conv-2"}
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_returning_to_an_earlier_conversation_makes_it_the_resumed_one_again(repo: Path, pane: Pane, host: str) -> None:
+    # /resume of an earlier conversation inside the same process
+    env = start_baton(repo, host=host)
+    pane.run(env, hook_step(host, "conv-1"), hook_step(host, "conv-2"), hook_step(host, "conv-1"), cwd=repo)
+    assert baton_of(repo)["session_id"] == "conv-1"
+    assert coordinators(repo) == {"conv-1"}
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_helper_inside_the_coordinator_process_never_replaces_its_conversation(repo: Path, pane: Pane, host: str) -> None:
+    # in-process subagent (Task, spawn_agent, subagents): its hook runs in the coordinator's process
+    env = start_baton(repo, host=host)
+    helper = Pane.portula("hook", "session-start", "--host", host, stdin=HELPER_PAYLOADS[host])
+    pane.run(env, hook_step(host, "conv-1"), helper, cwd=repo)
+    assert baton_of(repo)["session_id"] == "conv-1"
+    assert coordinators(repo) == {"conv-1"}
+
+
+@pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.parametrize("wrapper", ["direct", "shell"])
+def test_a_session_the_coordinator_started_never_changes_its_baton(repo: Path, pane: Pane, host: str, wrapper: str) -> None:
+    # nested session started by the coordinator through its own tools
+    env = start_baton(repo, host=host)
+    wrappers = {"direct": [], "shell": ["sh", "-c", '"$@"; exit $?', "sh"]}
+    child = pane.agent(host, hook_step(host, "child-1"), wrapper=wrappers[wrapper])
+    pane.run(env, hook_step(host, "conv-1"), child, cwd=repo)
+    assert baton_of(repo)["session_id"] == "conv-1"
+    assert coordinators(repo) == {"conv-1"}
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_late_hook_from_an_earlier_generation_changes_nothing(repo: Path, pane: Pane, host: str) -> None:
+    # baton handed on to generation 2 (no session yet); generation 1's process reports late
+    old_env = start_baton(repo, host=host)
+    store_for(repo).start_baton(workstream="ops", host=host, start_dir=repo, status="active", force_new=True)
+    pane.run(old_env, hook_step(host, "late-1"), cwd=repo)
+    baton = baton_of(repo)
+    assert (baton["generation"], baton["session_id"]) == (2, None)
+    assert coordinators(repo) == set()
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_session_of_another_workstream_changes_only_its_own_baton(repo: Path, pane: Pane, host: str) -> None:
+    other_env = start_baton(repo, workstream="other", host=host)
+    start_baton(repo, workstream="ops", host=host)
+    pane.run(other_env, hook_step(host, "other-1"), cwd=repo)
+    assert baton_of(repo)["session_id"] is None
+    assert store_for(repo).get_baton("other")["session_id"] == "other-1"
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_released_baton_is_not_recorded_again(repo: Path, pane: Pane, host: str) -> None:
+    # baton state: released
+    env = start_baton(repo, host=host)
+    store_for(repo).release_baton(workstream="ops")
+    pane.run(env, hook_step(host, "conv-1"), cwd=repo)
+    assert baton_of(repo)["status"] == "released"
+    assert baton_of(repo)["session_id"] is None
+    assert coordinators(repo) == set()
+
+
+def test_an_agy_that_sends_no_root_conversation_id_keeps_the_recorded_one(repo: Path, pane: Pane) -> None:
+    # Antigravity before CLI 1.5.22 sends no rootConversationId, so no ID is trusted
+    env = start_baton(repo, host="agy")
+    old_style = Pane.portula("hook", "session-start", "--host", "agy", stdin={"conversationId": "conv-2"})
+    pane.run(env, hook_step("agy", "conv-1"), old_style, cwd=repo)
+    assert baton_of(repo)["session_id"] == "conv-1"
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_damaged_store_leaves_the_session_alone_and_does_not_fail(repo: Path, pane: Pane, host: str) -> None:
+    env = start_baton(repo, host=host)
+    store_for(repo).db_path.write_bytes(b"not a sqlite database")
+    ((code, out, err),) = pane.run(env, hook_step(host, "conv-1"), cwd=repo)
+    assert (code, json.loads(out), err) == (0, {}, "")
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_busy_store_leaves_the_session_alone_and_returns_quickly(repo: Path, pane: Pane, host: str) -> None:
+    env = start_baton(repo, host=host)
+    lock = store_for(repo).roots.state_root / "store.lock"
+    holder = subprocess.Popen([sys.executable, "-c", _HOLD_LOCK, str(lock)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline() == "locked\n"
+        started = time.monotonic()
+        ((code, out, err),) = pane.run(env, hook_step(host, "conv-1"), cwd=repo)
+        elapsed = time.monotonic() - started
+    finally:
+        holder.kill()
+        holder.wait()
+    assert (code, json.loads(out), err) == (0, {}, "")
+    assert elapsed < 15
+    assert baton_of(repo)["session_id"] is None
+
+
+def test_the_store_moves_a_session_only_for_the_open_baton_of_its_generation_and_host(repo: Path) -> None:
+    store = store_for(repo)
+    store.start_baton(workstream="ops", host="codex", start_dir=repo, status="active")
+
+    def adopt(**fields: object) -> object:
+        options = {"workstream": "ops", "generation": 1, "host": "codex", "session_id": "conv-1", **fields}
+        return store.adopt_coordinator_session(**options)  # type: ignore[arg-type]
+
+    assert adopt(generation=2) is None
+    assert adopt(host="claude") is None
+    assert baton_of(repo)["session_id"] is None
+    assert adopt() is not None
+    assert baton_of(repo)["session_id"] == "conv-1"
+    store.release_baton(workstream="ops")
+    assert adopt(session_id="conv-2") is None
+
+
+# --- attach resumes the recorded conversation -------------------------------------------------
+
+
+@pytest.fixture
+def stub_hosts(tmp_path: Path) -> SimpleNamespace:
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    for host in HOSTS:
+        (bin_dir / host).write_text(_RESUMING_HOST, encoding="utf-8")
+        (bin_dir / host).chmod(0o755)
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC),
+           "STUB_LOG": str(tmp_path / "launches.jsonl")}
+    return SimpleNamespace(env=env, log=tmp_path / "launches.jsonl")
+
+
+def run_loop(repo: Path, world: SimpleNamespace, *, steps: tuple = (), gone: tuple = (), fail: bool = False) -> subprocess.CompletedProcess:
+    """Run one pane loop (portula _coord-run) in a real process, and wait for it."""
+    env = {**os.environ, **world.env, "STUB_GONE": json.dumps(list(gone)), "STUB_FAIL": "1" if fail else "0"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "portula", "_coord-run", "--workstream", "ops"],
+        cwd=repo, env=env, input=json.dumps({"steps": list(steps)}),
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc
+
+
+def launches(world: SimpleNamespace) -> list[list[str]]:
+    if not world.log.exists():
+        return []
+    return [json.loads(line) for line in world.log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_attach_resumes_the_latest_conversation_of_the_launched_coordinator(
+    repo: Path, stub_hosts: SimpleNamespace, host: str
+) -> None:
+    start_baton(repo, host=host)
+    run_loop(repo, stub_hosts, steps=[hook_step(host, "conv-1"), hook_step(host, "conv-2")])  # then /new
+    run_loop(repo, stub_hosts)
+    assert launches(stub_hosts)[-1] == resume_argv(host, "conv-2")
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_conversation_that_is_gone_is_replaced_once_and_the_pane_says_so(
+    repo: Path, stub_hosts: SimpleNamespace, host: str
+) -> None:
+    # saved conversation gone, no prompt pending
+    start_baton(repo, host=host)
+    run_loop(repo, stub_hosts, steps=[hook_step(host, "conv-1")])
+    second = run_loop(repo, stub_hosts, gone=("conv-1",))
+    calls = launches(stub_hosts)
+    assert calls[-2] == resume_argv(host, "conv-1")
+    if host == "claude":
+        assert calls[-1][0] == "--session-id" and calls[-1][2:] == ["-n", TITLE]
+        uuid.UUID(calls[-1][1])
+        assert baton_of(repo)["session_id"] == calls[-1][1]
+    else:
+        assert calls[-1] == ["--no-daemon"]
+        assert baton_of(repo)["session_id"] is None
+    assert "conv-1" in second.stderr and "new" in second.stderr
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_replacement_that_fails_too_is_not_retried(repo: Path, stub_hosts: SimpleNamespace, host: str) -> None:
+    start_baton(repo, host=host)
+    run_loop(repo, stub_hosts, steps=[hook_step(host, "conv-1")])
+    run_loop(repo, stub_hosts, fail=True)
+    assert len(launches(stub_hosts)) == 1 + 2  # the first run, then resume and one replacement
+
+
+@pytest.fixture
+def host_bin(tmp_path: Path) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for host in HOSTS:
+        (bin_dir / host).write_text("#!/bin/sh\n", encoding="utf-8")
+        (bin_dir / host).chmod(0o755)
+    return bin_dir
+
+
+def loop_with_outcomes(
+    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, outcomes: list[tuple[int, float]]
+) -> tuple[list[list[str]], str, dict[str, Any]]:
+    """Run the attach loop in-process; each launch exits with (status, seconds it took)."""
+    calls: list[list[str]] = []
+    clock = [0.0]
+    real_run = subprocess.run
+
+    def fake_run(argv: list[str], **kwargs: object) -> Any:
+        if os.path.basename(argv[0]) not in HOSTS:
+            return real_run(argv, **kwargs)  # git, and anything else the loop runs
+        if list(argv[1:]) == ["--help"]:
+            return SimpleNamespace(returncode=0, stdout="  --no-daemon  Run without the background server\n")
+        code, took = outcomes.pop(0)
+        calls.append(list(argv[1:]))
+        clock[0] += took
+        return SimpleNamespace(returncode=code)
+
+    monkeypatch.setattr(coord.subprocess, "run", fake_run)
+    monkeypatch.setattr(coord, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    config = load_config(start_dir=repo)
+    stream = io.StringIO()
+    coord.run_coord_loop(
+        store=BatonStore(config.roots), config=config, workstream="ops",
+        env={"PATH": f"{host_bin}{os.pathsep}{os.environ['PATH']}"}, status_stream=stream,
+    )
+    return calls, stream.getvalue(), BatonStore(config.roots).get_baton("ops") or {}
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "agy"])
+def test_a_long_failed_session_is_not_replaced(repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    start_baton(repo, host=host, session_id="conv-1")
+    calls, stream, _ = loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 120.0)])
+    assert len(calls) == 1 and "conv-1" not in stream
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "agy"])
+def test_a_clean_exit_is_never_replaced(repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    start_baton(repo, host=host, session_id="conv-1")
+    calls, stream, _ = loop_with_outcomes(repo, host_bin, monkeypatch, [(0, 2.0)])
+    assert len(calls) == 1 and "conv-1" not in stream
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_quick_failure_replaces_the_conversation_once_and_keeps_the_prompt(
+    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    # saved conversation gone, prompt pending
+    start_baton(repo, host=host, session_id="conv-1", pending_prompt="Continue #9.")
+    calls, stream, baton = loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 2.0), (0, 60.0)])
+    assert len(calls) == 2
+    assert "conv-1" in calls[0] and calls[0][-1] == "Continue #9."
+    assert calls[1][-1] == "Continue #9."
+    if host == "claude":
+        assert calls[1][:1] == ["--session-id"] and calls[1][2:] == ["-n", TITLE, "Continue #9."]
+        uuid.UUID(str(baton["session_id"]))
+        assert baton["session_id"] != "conv-1"
+    else:
+        assert calls[1] == ["--no-daemon", "Continue #9."]
+        assert baton["session_id"] is None
+    assert "conv-1" in stream and "new" in stream
+
+
+def test_agy_gone_is_not_detectable_so_it_is_not_replaced(repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # agy -r of a missing conversation starts a new one silently, so no failure shows
+    start_baton(repo, host="agy", session_id="conv-1")
+    calls, stream, _ = loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 2.0)])
+    assert calls == [resume_argv("agy", "conv-1")] and "conv-1" not in stream
+
+
+@pytest.mark.parametrize("host", ["codex", "agy"])
+def test_a_fresh_conversation_that_fails_is_not_replaced(repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    # no saved conversation to resume: nothing to replace
+    start_baton(repo, host=host)
+    calls, _, _ = loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 2.0)])
+    assert len(calls) == 1
