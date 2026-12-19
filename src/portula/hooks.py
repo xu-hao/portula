@@ -230,10 +230,11 @@ def _coordinated_baton(
 def _helper_payload(host: str, payload: Mapping[str, object]) -> bool:
     """Whether a hook runs in a helper agent inside the coordinator's own process.
 
-    Claude Code gives hooks of a subagent agent_id; agent_type alone is also set by claude --agent, so it
-    proves nothing. Antigravity gives a subagent the
-    ID of its top-level conversation as rootConversationId. Codex runs a subagent's hooks with the
-    parent session_id, which is the coordinator's own conversation, so nothing has to be told apart.
+    Claude Code gives hooks of a subagent agent_id. agent_type alone is also set by
+    claude --agent for the main session, so it proves nothing. Antigravity gives a subagent
+    the ID of its top-level conversation as rootConversationId. Codex runs a subagent's hooks
+    with the parent session_id, which is the coordinator's own conversation, so nothing has to
+    be told apart.
     """
     if host == "claude":
         return bool(str(payload.get("agent_id") or "").strip())

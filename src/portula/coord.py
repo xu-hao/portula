@@ -1115,6 +1115,12 @@ def _conversation_gone(host: str, returncode: int, seconds: float) -> bool:
     return host in ("claude", "codex") and returncode == 1 and seconds < RESUME_FAILURE_SECONDS
 
 
+def _still_open_at(store: BatonStore, workstream: str, generation: int) -> bool:
+    """Whether the baton is still open under generation, so that a replacement still belongs to it."""
+    current = store.get_baton(workstream)
+    return current is not None and current["status"] != "released" and int(current["generation"]) == generation
+
+
 def _run_host(run_argv: list[str], *, attach_name: str, cwd: Path, env: Mapping[str, str]) -> tuple[int, float]:
     """Run the host in the foreground; return its status and how long it ran."""
     started = time.monotonic()
@@ -1233,9 +1239,10 @@ def run_coord_loop(
                 "returncode": returncode,
             }
         )
-        if resumed and _conversation_gone(host, returncode, seconds):
+        # A handoff or release may have landed while the resume failed: then the loop follows the baton.
+        if resumed and _conversation_gone(host, returncode, seconds) and _still_open_at(store, norm_ws, attached_gen):
             # One replacement with the same prompt. The saved ID stays on the baton until the replacement
-            # has really started, so a replacement that fails at once leaves it there for the next attach.
+            # has really started (Claude Code), or until the hook of a Codex replacement records a new one.
             gone_sid = str(baton["session_id"])
             fresh_sid = str(uuid.uuid4()) if host == "claude" else None
             if status_stream is not None:
@@ -1266,9 +1273,9 @@ def run_coord_loop(
                     "returncode": returncode,
                 }
             )
-            if not _conversation_gone(host, returncode, seconds):
-                # It really started: the new conversation replaces the saved one, unless the hook has
-                # recorded another one meanwhile, which then stays.
+            if host == "claude" and not _conversation_gone(host, returncode, seconds):
+                # It really started, and portula chose its ID: the new ID replaces the saved one, unless
+                # the hook has recorded another one meanwhile, which then stays.
                 store.replace_baton_session(
                     workstream=norm_ws,
                     expected_generation=attached_gen,

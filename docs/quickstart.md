@@ -23,8 +23,8 @@ codex plugin add portula@portula
 ```
 
 Codex runs the plugin's hook only after you trust it: start `codex`, open `/hooks`, and
-approve it. Until then a Codex coordinator is not told its role at session start, and `portula attach`
-starts a new Codex conversation instead of resuming its own.
+approve it. Until then a Codex coordinator is not told its role at session start, and
+`portula attach` starts a new Codex conversation instead of resuming its own.
 
 ```sh
 # Claude Code
