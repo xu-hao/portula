@@ -194,6 +194,16 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
             )
         }
 
+        # The installed CLI must not see the real user's state or configuration.
+        home = root / "home"
+        home.mkdir()
+        env.update(
+            HOME=str(home),
+            XDG_STATE_HOME=str(home / ".local" / "state"),
+            XDG_CONFIG_HOME=str(home / ".config"),
+        )
+        state_root = home / ".local" / "state" / "portula"
+
         # Deterministic fake `tmux` / `codex`: `portula coord` requires tmux and checks the host exists.
         fake_bin = root / "fake-bin"
         fake_bin.mkdir()
@@ -240,15 +250,17 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         )
         assert status_out["format"] == "portula-status-v1"
         assert Path(status_out["capture_root"]) == work_dir.resolve()
-        assert Path(status_out["state_root"]) == (work_dir / ".portula").resolve()
+        assert Path(status_out["state_root"]) == state_root
         assert status_out["coordinator_batons"] == []
-        assert not (work_dir / ".portula").exists(), "status must not create state"
+        assert not state_root.exists(), "status must not create state"
 
         coord_out = json.loads(
             subprocess.check_output(
                 [
                     str(portula),
                     "coord",
+                    "--workstream",
+                    "smoke",
                     "--host",
                     "codex",
                     "--no-attach",
@@ -266,7 +278,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         assert coord_out["baton"]["host"] == "codex"
         assert coord_out["baton"]["generation"] == 1
         assert coord_out["baton"]["launch_mode"] == "tmux"
-        assert coord_out["tmux"]["session"] == "portula-default"
+        assert coord_out["tmux"]["session"] == "portula-smoke"
         new_session = [
             call
             for call in map(json.loads, tmux_log.read_text(encoding="utf-8").splitlines())
@@ -277,7 +289,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
 
         attach_out = json.loads(
             subprocess.check_output(
-                [str(portula), "attach", "--print-command", "--json"],
+                [str(portula), "attach", "--workstream", "smoke", "--print-command", "--json"],
                 cwd=work_dir,
                 env=env,
                 text=True,
@@ -285,13 +297,15 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         )
         assert attach_out["format"] == "portula-attach-v1"
         assert attach_out["host_argv"] == ["codex"]
-        assert attach_out["argv"][3:] == ["attach-session", "-t", "=portula-default"]
+        assert attach_out["argv"][3:] == ["attach-session", "-t", "=portula-smoke"]
 
         handoff_out = json.loads(
             subprocess.check_output(
                 [
                     str(portula),
                     "handoff",
+                    "--workstream",
+                    "smoke",
                     "--to",
                     "agy",
                     "--prompt",
@@ -323,6 +337,8 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
                 [
                     str(portula),
                     "handoff",
+                    "--workstream",
+                    "smoke",
                     "--release",
                     "--now",
                     "2026-12-15T08:06:00Z",
@@ -340,20 +356,18 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         # Hook smoke checks in the clean stdlib-only wheel venv.
         hook_start = subprocess.run(
             [str(portula), "hook", "session-start", "--host", "claude"],
-            input=json.dumps({"session_id": "wheel-hook-top", "cwd": str(work_dir)}),
+            input=json.dumps({"session_id": "wheel-hook-worker", "cwd": str(work_dir)}),
             cwd=work_dir,
-            env=env,
+            env={**env, "PORTULA_ROLE": "leaf-worker"},
             capture_output=True,
             text=True,
             check=False,
         )
         assert hook_start.returncode == 0, hook_start.stdout + hook_start.stderr
-        assert json.loads(hook_start.stdout)["hookSpecificOutput"]["hookEventName"] == "SessionStart"
-
-        hook_payload = json.loads(hook_start.stdout)
-        assert hook_payload["hookSpecificOutput"]["additionalContext"] == (
-            "portula: role=workstream-coordinator"
-        )
+        assert json.loads(hook_start.stdout)["hookSpecificOutput"] == {
+            "hookEventName": "SessionStart",
+            "additionalContext": "portula: role=leaf-worker",
+        }
 
         hook_inv = subprocess.run(
             [str(portula), "hook", "pre-invocation", "--host", "agy"],
