@@ -35,8 +35,11 @@ def _within(path: Path, parents: tuple[Path, ...]) -> bool:
 
 
 def _is_test_path(path: Path) -> bool:
-    """Whether *path* is in pytest's own folder, which a job runner may keep under the real home."""
-    return _active_tmp is not None and path.is_relative_to(_active_tmp)
+    """Whether *path* is in pytest's own folder, which a job runner may keep under the real home.
+
+    Links and ``..`` are resolved first, so that they cannot lead out of that folder.
+    """
+    return _active_tmp is not None and Path(os.path.realpath(path)).is_relative_to(os.path.realpath(_active_tmp))
 
 
 def real_path_violation(event: str, args: tuple[object, ...]) -> str | None:

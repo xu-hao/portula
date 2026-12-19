@@ -894,20 +894,30 @@ def test_the_guard_rejects_the_real_home(tmp_path: Path, name: str) -> None:
     assert conftest.subprocess_violation(["true"], {}, tmp_path)
 
 
-def test_the_guard_allows_only_pytests_own_folder_under_the_real_home(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_guard_allows_only_pytests_own_folder_under_the_real_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A job runner may keep its temporary files in the real state folder."""
-    write = os.O_WRONLY | os.O_CREAT
-    for home in conftest._REAL_HOMES:
-        job = home / ".local/state/runner/job"
-        env = {"HOME": str(job / "pytest-0/home"), "XDG_STATE_HOME": str(job / "pytest-0/home/.local/state")}
-        assert conftest.real_path_violation("open", (str(job / "pytest-0/x"), "w", write))
-        assert conftest.subprocess_violation(["true"], env, job)
-        with monkeypatch.context() as patch:
-            patch.setattr(conftest, "_active_tmp", job / "pytest-0")
-            assert conftest.real_path_violation("open", (str(job / "pytest-0/x"), "w", write)) is None
-            assert conftest.subprocess_violation(["true"], env, job) is None
-            assert conftest.real_path_violation("open", (str(job / "x"), "w", write))
-            assert conftest.real_path_violation("open", (str(home / ".local/state/portula/x"), "w", write))
+    state = tmp_path / "real/.local/state"
+    own = state / "job/pytest-0"
+    own.mkdir(parents=True)
+    (own / "out").symlink_to("../..")
+
+    def write(path: Path) -> str | None:
+        return conftest.real_path_violation("open", (str(path), "w", os.O_WRONLY | os.O_CREAT))
+
+    def run(state_home: Path) -> str | None:
+        env = {"HOME": str(own), "XDG_STATE_HOME": str(state_home)}
+        return conftest.subprocess_violation(["true"], env, own)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conftest, "_FORBIDDEN", (state,))
+        patch.setattr(conftest, "_active_tmp", own)
+        assert write(own / "x") is None
+        assert run(own / "state") is None
+        for outside in ("portula", "job/pytest-1", "job/pytest-0/../../portula", "job/pytest-0/out/portula"):
+            assert write(state / outside), outside
+            assert run(state / outside), outside
 
 
 def test_the_guard_rejects_a_real_host(tmp_path: Path) -> None:
