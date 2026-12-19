@@ -8,6 +8,7 @@ import subprocess
 
 import pytest
 
+from coordinator_pane import Pane
 from portula.cli import main as cli_main
 from portula.coord import build_baton_env_vars
 from portula.config import load_config
@@ -36,6 +37,14 @@ def hook(event: str, payload: object, *, cwd: Path, host: str | None = None, **e
     assert code == 0, err.getvalue()
     assert err.getvalue() == ""
     return json.loads(out.getvalue())
+
+
+def pane_hook(event: str, payload: object, *, cwd: Path, pane: Pane, **env: str) -> dict:
+    """Run a hook the way the host that `portula coord` launched does."""
+    step = Pane.portula("hook", event, "--host", env["PORTULA_HOST"], stdin=payload)
+    ((code, out, err),) = pane.run(env, step, cwd=cwd)
+    assert (code, err) == (0, "")
+    return json.loads(out)
 
 
 def run(argv: list[str], *, cwd: Path, **env: str) -> tuple[int, str, str]:
@@ -95,8 +104,8 @@ def test_a_session_started_by_coord_is_recorded_and_told_its_baton(repo: Path, t
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     env_file = tmp_path / "claude.env"
-    out = hook(
-        "session-start", {key: "s-1", "cwd": str(outside)}, cwd=outside, host=host,
+    out = pane_hook(
+        "session-start", {key: "s-1", "cwd": str(outside)}, cwd=outside, pane=Pane(tmp_path),
         **env, CLAUDE_ENV_FILE=str(env_file),
     )
     managed = f"portula coord: managed coordinator workstream=ops generation=1 host={host}"
@@ -132,10 +141,8 @@ def test_an_inherited_coordinator_environment_does_not_make_a_coordinator(repo: 
     assert store_for(repo).get_session(host="claude", session_id="child") is None
 
 
-def test_the_coordinator_keeps_its_role_after_clear_and_when_resumed_by_hand(repo: Path) -> None:
-    env = start_baton(repo, session_id="holder")
-    cleared = hook("session-start", {"session_id": "new", "source": "clear"}, cwd=repo, host="claude", **env)
-    assert "workstream=ops" in context(cleared)
+def test_the_session_a_baton_names_is_the_coordinator_when_resumed_by_hand(repo: Path) -> None:
+    start_baton(repo, session_id="holder")
     resumed = hook("session-start", {"session_id": "holder", "source": "resume"}, cwd=repo, host="claude")
     assert context(resumed) == "portula: role=workstream-coordinator"
 
@@ -182,9 +189,15 @@ def test_an_ordinary_session_cannot_move_a_baton_whose_holder_is_not_known_yet(
 
 
 @pytest.mark.parametrize("payload", ["not json", "[1, 2]", json.dumps({"cwd": "/"})])
-def test_hooks_fail_open_on_malformed_or_anonymous_payloads(repo: Path, payload: str) -> None:
+def test_hooks_fail_open_on_malformed_or_anonymous_payloads(repo: Path, tmp_path: Path, payload: str) -> None:
     assert hook("session-start", payload, cwd=repo) == {}
     assert hook("pre-invocation", payload, cwd=repo, host="agy") == {}
+    assert not store_for(repo).roots.state_root.exists()
+    # The same in the coordinator itself, where a valid payload would be recorded.
+    env = start_baton(repo, host="agy")
+    for event in ("session-start", "pre-invocation"):
+        assert pane_hook(event, payload, cwd=repo, pane=Pane(tmp_path), **env) == {}
+    assert store_for(repo).snapshot().sessions == []
 
 
 def test_pre_invocation_reinjects_context_once_per_change_for_known_agy_sessions(
@@ -198,22 +211,25 @@ def test_pre_invocation_reinjects_context_once_per_change_for_known_agy_sessions
     assert hook("pre-invocation", payload, cwd=repo, host="claude") == {}
 
     env = start_baton(repo, host="agy")
-    hook("session-start", {"conversationId": "a-9", "cwd": str(repo)}, cwd=repo, **env)
+    pane = Pane(tmp_path)
+    pane_hook("session-start", {"conversationId": "a-9", "cwd": str(repo)}, cwd=repo, pane=pane, **env)
     managed = "portula coord: managed coordinator workstream=ops generation={} host=agy"
     expected = {
         "injectSteps": [{"systemMessage": {"systemMessage": f"portula: role=workstream-coordinator; {managed.format(1)}"}}],
         "terminationBehavior": "",
     }
-    assert hook("pre-invocation", payload, cwd=repo, host="agy", **env) == expected
-    assert hook("pre-invocation", payload, cwd=repo, host="agy", **env) == {}
+    assert pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env) == expected
+    assert pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env) == {}
     # Later invocations of the same turn never inject.
-    assert hook("pre-invocation", {**payload, "invocationNum": 1}, cwd=repo, host="agy", **env) == {}
+    (artifacts / "scratch" / ".portula_hook_state.json").unlink()
+    assert pane_hook("pre-invocation", {**payload, "invocationNum": 1}, cwd=repo, pane=pane, **env) == {}
+    assert pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env) == expected
     # The same session outside `portula coord` is no longer known to hold the baton.
     assert hook("pre-invocation", payload, cwd=repo, host="agy") == {}
 
     # A change in baton state injects again.
     env = start_baton(repo, host="agy", force_new=True)
-    again = hook("pre-invocation", payload, cwd=repo, host="agy", **env)
+    again = pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env)
     assert again["injectSteps"][0]["systemMessage"]["systemMessage"] == (
         f"portula: role=workstream-coordinator; {managed.format(2)}"
     )

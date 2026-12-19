@@ -6,6 +6,7 @@ are in, what 0.1.0 left behind, and where the state directory is. tmux and the h
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import fcntl
 import json
 import os
@@ -19,10 +20,12 @@ import sys
 import pytest
 
 import conftest
+from coordinator_pane import Pane
 from portula import coord, state
 from portula.config import load_config
 from portula.store import BatonStore
 from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixture)
+    LIVE_TMUX,
     fake_tmux_bin,
     init_git_repo,
     make_agent_usage,
@@ -154,14 +157,14 @@ def test_a_named_workstream_is_the_same_from_every_folder(
 
 
 @pytest.mark.parametrize("folder", FOLDERS)
-def test_hooks_find_the_coordinator_from_every_folder(world: World, folder: str) -> None:
+def test_hooks_find_the_coordinator_from_every_folder(world: World, tmp_path: Path, folder: str) -> None:
     cwd = world.folders[folder]
     baton = world.start(world.app, "--workstream", "billing", host="agy")
     env = baton["attach_plan"]["env"]
     for event, steps in (("session-start", 1), ("pre-invocation", 1)):
         payload = {"conversationId": "a-1", "invocationNum": 0, "cwd": str(cwd)}
-        code, out, err = run_cli(
-            ["hook", event, "--host", "agy"], cwd=cwd, stdin_text=json.dumps(payload), env=env
+        ((code, out, err),) = Pane(tmp_path).run(
+            env, Pane.portula("hook", event, "--host", "agy", stdin=payload), cwd=cwd
         )
         assert (code, err) == (0, "")
         assert len(json.loads(out)["injectSteps"]) == steps
@@ -305,7 +308,12 @@ def test_commands_need_an_open_baton(world: World, status: str, command: str) ->
     if status == "released":
         world.start(world.app)
         world.ok(world.app, "handoff", "--release")
-    assert "no active" in world.fail(world.app, *COMMANDS[command])
+    # An open baton of another workstream is not used in its place.
+    world.start(world.lib)
+    before = world.batons()
+    err = world.fail(world.app, *COMMANDS[command])
+    assert "no active" in err and "workstream 'app'" in err
+    assert world.batons() == before
 
 
 @pytest.mark.parametrize("status", ["pending_launch", "active"])
@@ -361,23 +369,7 @@ def test_workstreams_do_not_touch_each_other(world: World) -> None:
 def test_concurrent_coord_calls_from_two_repositories_start_one_coordinator(
     world: World, fake_tmux_bin: Path  # noqa: F811
 ) -> None:
-    # This tmux remembers its sessions, so a second start would be visible.
-    write_executable(
-        fake_tmux_bin / "tmux",
-        """
-import sys
-from pathlib import Path
-args = sys.argv[1:]
-live = Path(__file__).with_name("live")
-if "new-session" in args:
-    with open(Path(__file__).with_name("starts"), "a") as fh:
-        fh.write("start\\n")
-    live.touch()
-elif "display-message" in args and live.exists():
-    print(0)
-sys.exit(0 if live.exists() or "kill-session" in args else 1)
-""",
-    )
+    write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
     argv = [sys.executable, "-m", "portula", "coord", "--workstream", "billing", "--host", "codex",
             "--no-attach", "--json"]
     procs = [
@@ -390,7 +382,7 @@ sys.exit(0 if live.exists() or "kill-session" in args else 1)
     results = [(*p.communicate(timeout=60), p.returncode) for p in procs]
     assert [code for _, _, code in results] == [0] * 4, results
     assert sorted(json.loads(out)["action"] for out, _, _ in results) == ["created"] + ["reattach"] * 3
-    assert (fake_tmux_bin / "starts").read_text() == "start\n"
+    assert len(pane_folders(fake_tmux_bin)) == 1
     assert world.batons()["billing"]["generation"] == 1
 
 
@@ -440,6 +432,45 @@ def test_a_damaged_workstream_does_not_block_the_others(
     world.start(world.app, "--workstream", "third")
 
 
+@pytest.mark.parametrize(
+    ("column", "value", "generation"),
+    [("generation", "junk", 3), ("generation", 0, 3), ("generation", -5, 3), ("host", "vim", 3),
+     ("status", "odd", 3), ("start_dir", "rel", 3)],
+)
+@pytest.mark.parametrize("named", [True, False], ids=["named", "repository-name"])
+def test_force_new_replaces_a_damaged_workstream_and_only_that_one(
+    world: World, default_root: Path, fake_tmux_bin: Path, column: str, value: object,  # noqa: F811
+    generation: int, named: bool,
+) -> None:
+    write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
+    name = ("--workstream", "app") if named else ()
+    world.start(world.app)
+    world.ok(world.app, "handoff", "--to", "agy")
+    good = world.start(world.lib, "--workstream", "good")
+    with sqlite3.connect(default_root / "portula.sqlite3") as conn:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        conn.execute(f"UPDATE coordinator_baton SET {column} = ? WHERE workstream = 'app'", (value,))
+    conn.close()
+
+    # Every other command refuses, changes nothing, and says what to do.
+    for command in COMMANDS.values():
+        err = world.fail(world.app, *command, "--workstream", "app")
+        assert "run" in err and "`portula coord --workstream app --force-new`" in err
+    if not named:
+        # The record cannot tell whose workstream it is, so its name must be given.
+        assert "--workstream app --force-new" in world.fail(world.app, "coord", "--force-new", "--host", "codex")
+        return
+    started = world.start(world.app, *name, "--force-new")
+    # Later than every generation in the log, so a coordinator that is still open cannot act on it.
+    assert (started["baton"]["generation"], started["baton"]["host"]) == (generation, "codex")
+    assert started["baton"]["start_dir"] == str(world.app)
+    assert json.loads((fake_tmux_bin / "sessions.json").read_text()).keys() == {"portula-app", "portula-good"}
+    status = world.ok(world.outside, "status")
+    assert status["damaged_workstreams"] == []
+    assert {b["workstream"]: b for b in status["coordinator_batons"]}["good"] == good["baton"]
+    world.ok(world.app, "handoff", "--release", *name)
+
+
 def test_a_workstream_busy_starting_does_not_block_the_others(world: World, default_root: Path) -> None:
     world.start(world.app, "--workstream", "busy")
     with hold_session_start_lock(default_root, "busy"):
@@ -473,7 +504,9 @@ def make_v1_store(path: Path, status: str | None) -> Path:
     path.mkdir()
     path.chmod(0o775)
     (path / "store.json").write_text(json.dumps({"format": "portula-store-v1", "project": "a" * 32}))
+    (path / "store.lock").touch(0o600)
     conn = sqlite3.connect(path / "portula.sqlite3")
+    conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(V1_BATON_SQL)
     if status is not None:
         conn.execute(
@@ -549,6 +582,84 @@ def test_an_unreadable_0_1_0_store_is_reported_and_blocks_nothing(
     assert f"cannot read the state that portula 0.1.0 left in {old}" in err
 
 
+def files_of(folder: Path) -> dict[str, tuple[object, ...]]:
+    """Return everything a reader could have changed in *folder*, and the folder's own times."""
+    found: dict[str, tuple[object, ...]] = {}
+    for path in (folder, *sorted(folder.rglob("*"))):
+        info = path.lstat()
+        content = path.read_bytes() if path.is_file() else b""
+        found[str(path.relative_to(folder))] = (
+            info.st_ino, oct(info.st_mode), info.st_mtime_ns, info.st_ctime_ns, content
+        )
+    return found
+
+
+# Opens the store as a running 0.1.0 does and records a baton that stays in the write-ahead log.
+_V1_WRITER = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA wal_autocheckpoint = 0")
+conn.execute("INSERT INTO coordinator_baton (workstream, host, status, created_at, updated_at) "
+             "VALUES ('default', 'codex', 'active', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')")
+print("ready", flush=True)
+sys.stdin.read()
+os._exit(0)  # like a crash: no checkpoint
+"""
+
+EVERY_COMMAND = {
+    **OLD_STORE_COMMANDS,
+    "check": ["handoff", "--check"], "to": ["handoff", "--to", "agy"], "auto": ["handoff", "--auto"],
+    "config": ["config", "show"], "hook": ["hook", "session-start", "--host", "codex"],
+}
+
+
+@pytest.mark.parametrize("command", EVERY_COMMAND)
+@pytest.mark.parametrize("writer", ["none", "open", "crashed"])
+def test_no_command_changes_anything_in_a_0_1_0_store(world: World, command: str, writer: str) -> None:
+    old = make_v1_store(world.app / ".git/portula", "active" if writer == "none" else None)
+    argv = EVERY_COMMAND[command]
+    if command not in ("status", "config", "hook"):
+        argv = [*argv, "--workstream", "w"]
+    world.start(world.lib, "--workstream", "w")
+    with contextlib.ExitStack() as stack:
+        if writer != "none":
+            proc = stack.enter_context(
+                subprocess.Popen(
+                    [sys.executable, "-c", _V1_WRITER, str(old / "portula.sqlite3")],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                )
+            )
+            stack.callback(proc.kill)
+            assert proc.stdout.readline() == "ready\n"
+            if writer == "crashed":
+                proc.communicate("")
+            assert (old / "portula.sqlite3-wal").stat().st_size > 0
+        before = files_of(old)
+        _, _, err = run_cli(argv, cwd=world.app, stdin_text='{"session_id": "s"}')
+        assert files_of(old) == before
+    # The baton is found even when only the write-ahead log has it.
+    if command not in ("config", "hook"):
+        assert f"Release it with: portula handoff --release --workstream default --state-dir {old}" in err
+
+
+@pytest.mark.parametrize("leftover", ["empty", "lock-only", "unreadable"])
+def test_a_folder_without_a_0_1_0_store_is_not_one(world: World, leftover: str) -> None:
+    folder = world.app / ".git/portula"
+    folder.mkdir()
+    folder.chmod(0o775)
+    if leftover == "lock-only":
+        (folder / "store.lock").touch()
+    elif leftover == "unreadable":
+        folder.chmod(0)
+    try:
+        code, _, err = run_cli(["status"], cwd=world.app)
+    finally:
+        folder.chmod(0o775)
+    assert code == 0
+    # What cannot be looked into may still hold a baton.
+    assert err == "" if leftover != "unreadable" else "cannot read the state" in err
+
+
 def test_a_0_1_0_store_in_the_ignored_configuration_is_found(world: World) -> None:
     old = make_v1_store(world.app / "state", "active")
     (world.app / "portula.toml").write_text('state_dir = "state"\n')
@@ -597,7 +708,8 @@ def test_where_the_state_directory_is(world: World, tmp_path: Path, case: str, e
     }
     started = world.ok(world.app, "coord", "--host", "codex", "--no-attach", *argv, env=env)
     assert started["attach_plan"]["env"]["PORTULA_STATE_DIR"] == str(paths[expected])
-    assert (paths[expected] / "portula.sqlite3").is_file()
+    # The baton is there and in no other place, neither an overridden one nor the repository.
+    assert [p.parent for p in tmp_path.rglob("portula.sqlite3")] == [paths[expected]]
 
 
 @pytest.mark.parametrize("env", [{}, {"HOME": ""}, {"HOME": "relative"}])
@@ -674,8 +786,72 @@ def test_an_unsafe_state_directory_is_refused(
     assert sorted(p.name for p in tmp_path.rglob("*")) == before
 
 
-def test_status_creates_nothing(world: World, default_root: Path) -> None:
+@pytest.mark.parametrize("how", ["default", "flag"])
+def test_a_symlinked_state_folder_is_refused_with_a_way_out(world: World, tmp_path: Path, how: str) -> None:
+    real = tmp_path / "disk"
+    real.mkdir()
+    link = Path(os.environ["XDG_STATE_HOME"]) if how == "default" else tmp_path / "link"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(real)
+    argv = [] if how == "default" else ["--state-dir", str(link / "portula")]
+    err = world.fail(world.app, "status", *argv)
+    assert f"refusing symlink at {link}" in err
+    assert "--state-dir PATH or PORTULA_STATE_DIR" in err
+    assert f"(this one is really {real / 'portula'})" in err
+    assert world.ok(world.app, "status", "--state-dir", str(real / "portula"))["coordinator_batons"] == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+@pytest.mark.parametrize("state_of_it", ["empty", "locked-once", "used"])
+def test_a_state_directory_that_cannot_be_written_is_a_clear_error(
+    world: World, default_root: Path, state_of_it: str
+) -> None:
+    if state_of_it == "used":
+        world.start(world.app)
+    else:
+        default_root.mkdir(parents=True, mode=0o700)
+        if state_of_it == "locked-once":  # a first command got no further than its lock
+            (default_root / "store.lock").touch(0o600)
+    default_root.chmod(0o500)
+    try:
+        errors = [world.fail(world.app, "coord", "--workstream", "w", "--host", "codex", "--no-attach")]
+        if state_of_it == "used":  # an open baton, whose session has to be started again
+            errors += [world.fail(world.app, "coord", "--no-attach"), world.fail(world.app, "attach")]
+    finally:
+        default_root.chmod(0o700)
+    for err in errors:
+        assert err.startswith("portula: ") and err.count("\n") == 1
+        assert str(default_root) in err
+
+
+def test_the_quota_command_runs_in_the_start_folder_wherever_the_caller_is(
+    world: World, tmp_path: Path
+) -> None:
+    env = quota_env(tmp_path)
+    seen = tmp_path / "seen"
+    stub = tmp_path / "quota-bin" / "agr"
+    stub.write_text(
+        stub.read_text().replace("import json, sys", f"import json, os, sys\nopen({str(seen)!r}, 'a').write(os.getcwd() + '\\n')")
+    )
+    start = tmp_path / "start"
+    start.mkdir()
+    name = ("--workstream", "billing")
+    world.start(start, *name)
+    world.ok(world.lib, "handoff", "--check", *name, env=env)
+    world.ok(world.lib, "handoff", "--auto", *name, env=env)
+    start.rmdir()
+    world.ok(world.lib, "handoff", "--check", *name, env=env)
+    assert seen.read_text().splitlines() == [str(start), str(start), str(world.lib)]
+
+
+def test_commands_that_start_nothing_create_nothing(world: World, tmp_path: Path, default_root: Path) -> None:
+    before = sorted(tmp_path.rglob("*"))
     assert world.batons() == {}
+    for folder in (world.app, world.worktree, world.outside):
+        for argv in (["status"], ["config", "show"], ["attach", "--workstream", "w"],
+                     ["handoff", "--check", "--workstream", "w"], ["hook", "session-start"]):
+            run_cli(argv, cwd=folder, stdin_text='{"session_id": "s"}')
+    assert sorted(tmp_path.rglob("*")) == before
     assert not default_root.parent.exists()
 
 

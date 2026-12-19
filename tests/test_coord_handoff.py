@@ -15,6 +15,7 @@ import uuid
 
 import pytest
 
+from coordinator_pane import Pane
 from portula import coord
 from portula.cli import main as cli_main
 from portula.config import load_config
@@ -70,12 +71,13 @@ def register_session(
     argv = ["hook", "session-start", "--host", host]
     if now is not None:
         argv += ["--now", now]
-    code, out, err = run_cli(
-        argv,
-        cwd=repo,
-        stdin_text=json.dumps({"session_id": session_id, "cwd": str(repo)}),
-        env=managed_env(repo, "repo") if role == "workstream-coordinator" else {"PORTULA_ROLE": role},
-    )
+    payload = {"session_id": session_id, "cwd": str(repo)}
+    if role == "workstream-coordinator":
+        ((code, out, err),) = Pane(repo.parent).run(
+            managed_env(repo, "repo"), Pane.portula(*argv, stdin=payload), cwd=repo
+        )
+    else:
+        code, out, err = run_cli(argv, cwd=repo, stdin_text=json.dumps(payload), env={"PORTULA_ROLE": role})
     assert code == 0, err
     assert json.loads(out), "session-start hook failed open"
     store = BatonStore(load_config(start_dir=repo).roots)
@@ -170,6 +172,29 @@ with open(Path(__file__).with_name("tmux_calls.jsonl"), "a", encoding="utf-8") a
     fh.write(json.dumps({"argv": args, "TMUX": os.environ.get("TMUX")}) + "\\n")
 # No real server: every session reads as absent; every mutation succeeds.
 sys.exit(1 if "has-session" in args or "display-message" in args else 0)
+"""
+
+
+# The same, but it remembers its sessions, as {name: workstream option}, with "$<name>" as their ID.
+LIVE_TMUX = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+here = Path(__file__).parent
+with open(here / "tmux_calls.jsonl", "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": args}) + "\\n")
+path = here / "sessions.json"
+live = json.loads(path.read_text()) if path.exists() else {}
+target = args[args.index("-t") + 1].strip("=:$") if "-t" in args else None
+if "new-session" in args:
+    live[args[args.index("-s") + 1]] = args[-1]
+elif target not in live:
+    sys.exit(1)
+elif "kill-session" in args:
+    del live[target]
+elif "display-message" in args:
+    print(0, "$" + target, 1, live[target])
+path.write_text(json.dumps(live))
 """
 
 
@@ -409,6 +434,9 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     assert run_argv[run_argv.index("--tmux-session") + 1] == "portula-repo"
 
     register_session(repo, host="agy", session_id="agy-coord-1", now="2026-12-15T09:05:30Z")
+    # From here on the session that was started is there.
+    write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
+    (fake_tmux_bin / "sessions.json").write_text(json.dumps({"portula-repo": b"repo".hex()}))
 
     # Status exposes coordinator_batons additively without breaking sessions.
     code, out, err = run_cli(["status", "--json"], cwd=repo)
@@ -483,7 +511,7 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     # --force-new kills the replaced baton's tmux session before starting the new one.
     calls = tmux_calls(fake_tmux_bin)
     kill_idx = max(i for i, c in enumerate(calls) if "kill-session" in c)
-    assert calls[kill_idx][-2:] == ["-t", "=portula-repo"]
+    assert calls[kill_idx][-2:] == ["-t", "$portula-repo"]
     after_kill = calls[kill_idx + 1 :]
     start_idx = next(i for i, c in enumerate(after_kill) if "new-session" in c)
     # Only existence probes may run between the kill and the replacement session's start.
@@ -1597,7 +1625,8 @@ def test_status_bar_failure_does_not_abort_the_handoff_loop(
     monkeypatch.setattr(coord, "tmux_set_status", failing_status)
     monkeypatch.setattr(coord.subprocess, "run", fake_host)
     target = coord.TmuxTarget(
-        executable="tmux", socket="unused", config_path=tmp_path / "tmux.conf", session="unused"
+        executable="tmux", socket="unused", config_path=tmp_path / "tmux.conf", session="unused",
+        workstream="repo",
     )
 
     result = coord.run_coord_loop(
@@ -2154,8 +2183,15 @@ class CoordinatorHosts:
     def launch(self, *action: str, session_id: str = "stub-thread") -> str:
         """Run the baton holder once (no loop); it runs `portula *action` and returns its session ID."""
         env = self._env(STUB_SESSION_ID=session_id, STUB_ACTION=json.dumps(action) if action else "")
-        code, _, err = run_cli(["_coord-run", "--no-loop"], cwd=self.repo, env=env)
-        assert code == 0, err
+        # A process of its own, as in the tmux pane: the hook looks for it above the host.
+        proc = subprocess.run(
+            [sys.executable, "-P", "-m", "portula", "_coord-run", "--no-loop", "--workstream", "repo"],
+            cwd=self.repo,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+                 "PWD": str(self.repo), **env},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
         lines = self.log_file.read_text(encoding="utf-8").splitlines()
         return str(json.loads(lines[-1])["session_id"])
 
