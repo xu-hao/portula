@@ -82,6 +82,8 @@ FAKE_HOST = """
 import json, os, subprocess, sys, time
 from pathlib import Path
 HOST = Path(sys.argv[0]).name
+if sys.argv[1:] == ["--help"]:
+    sys.exit()
 CTL = Path({ctl!r})
 with open(CTL / "hosts.jsonl", "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{

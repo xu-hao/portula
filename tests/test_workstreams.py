@@ -252,13 +252,16 @@ def test_a_released_name_is_free_for_another_repository(world: World) -> None:
     assert (started["baton"]["generation"], started["baton"]["start_dir"]) == (2, str(world.app))
 
 
-def test_a_coordinator_that_omits_the_name_means_its_own_workstream(world: World) -> None:
+def test_a_coordinator_that_omits_the_name_means_its_own_workstream(world: World, tmp_path: Path) -> None:
     world.start(world.lib)
     billing = world.start(world.app, "--workstream", "billing")
     # It may have moved into another repository, or out of all of them.
     for cwd in (world.lib, world.outside):
         assert world.ok(cwd, "attach", env=billing["attach_plan"]["env"])["workstream"] == "billing"
-    world.ok(world.lib, "handoff", "--release", env=billing["attach_plan"]["env"])
+    ((code, _, err),) = Pane(tmp_path).run(
+        billing["attach_plan"]["env"], Pane.portula("handoff", "--release"), cwd=world.lib
+    )
+    assert code == 0, err
     assert {n: b["status"] for n, b in world.batons().items()} == {
         "billing": "released", "lib": "pending_launch"
     }

@@ -1,6 +1,7 @@
 """Only the session that ``portula coord`` launched is a coordinator, whatever else shares its environment."""
 
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -13,8 +14,10 @@ from test_hooks import repo, run, start_baton, store_for  # noqa: F401 (repo is 
 
 
 @pytest.fixture
-def pane(tmp_path: Path) -> Pane:
-    return Pane(tmp_path)
+def pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pane:
+    pane = Pane(tmp_path)
+    monkeypatch.setenv("PATH", f"{pane.bin}{os.pathsep}{os.environ['PATH']}")
+    return pane
 
 
 def session_start(host: str, session_id: str, **payload: str) -> dict[str, object]:

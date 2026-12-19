@@ -15,7 +15,7 @@ import uuid
 
 import pytest
 
-from coordinator_pane import Pane
+from coordinator_pane import SRC, Pane
 from portula import coord
 from portula.cli import main as cli_main
 from portula.config import load_config
@@ -53,6 +53,16 @@ def run_cli(
     }
     if env:
         clean_env.update(env)
+    if argv[0] == "_coord-run":
+        # A process of its own, as in the tmux pane: portula looks for it above the host's commands.
+        if "--workstream" not in argv:
+            argv = [*argv, "--workstream", cwd.name]
+        proc = subprocess.run(
+            [sys.executable, "-P", "-m", "portula", *argv],
+            cwd=cwd, env={**clean_env, "PYTHONPATH": str(SRC), "PWD": str(cwd)},
+            input=stdin_text, capture_output=True, text=True, timeout=60, check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
     code = cli_main(
         argv,
         stdin=io.StringIO(stdin_text),
@@ -150,6 +160,8 @@ def make_snapshot(
 
 def write_executable(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.name == "codex":  # one from before --no-daemon, unless the test says otherwise
+        body = f"import sys\nif sys.argv[1:] == ['--help']:\n    sys.exit()\n{body}"
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
     path.chmod(0o755)
     return path
@@ -542,18 +554,10 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     assert handoff["baton"]["host"] == "agy"
 
     # Release the baton (with caller env matching agy-coord-1 -> releases that session row).
-    code, out, err = run_cli(
-        [
-            "handoff",
-            "--release",
-            "--reason",
-            "workstream complete",
-            "--now",
-            "2026-12-15T09:20:00Z",
-            "--json",
-        ],
-        cwd=repo,
-        env={**managed_env(repo, "repo"), "PORTULA_SESSION_ID": "agy-coord-1"},
+    release = ["--release", "--reason", "workstream complete", "--now", "2026-12-15T09:20:00Z", "--json"]
+    ((code, out, err),) = Pane(tmp_path).run(
+        {**managed_env(repo, "repo"), "PORTULA_SESSION_ID": "agy-coord-1"},
+        Pane.portula("handoff", *release), cwd=repo,
     )
     assert code == 0, err
     rel = json.loads(out)
@@ -1224,7 +1228,7 @@ subprocess.run(
     # With --no-loop, the pane loop runs agy (which pre-creates codex queue and hands off), then stops!
     code, out, err = run_cli(["_coord-run", "--no-loop", "--json"], cwd=repo, env=env)
     assert code == 0, err
-    stopped = json.loads(out)
+    stopped = json.loads(out[out.index("{") :])  # after what the host printed
     assert stopped["exited_reason"] == "handoff_pending_no_loop"
     assert stopped["baton"]["host"] == "codex" and stopped["baton"]["generation"] == 2
 
@@ -1425,7 +1429,7 @@ subprocess.run(
     assert code == 0, err
     code, out, err = run_cli(["_coord-run", "--json"], cwd=repo, env=env)
     assert code == 0, err
-    res = json.loads(out)
+    res = json.loads(out[out.index("{") :])  # after what the host printed
     assert res["exited_reason"] == "released"
     assert res["baton"]["status"] == "released"
     assert res["attach_hint"] is None
@@ -1623,6 +1627,7 @@ def test_status_bar_failure_does_not_abort_the_handoff_loop(
 
     monkeypatch.setattr(coord, "_resolve_executable", lambda name, env, *, action: name)
     monkeypatch.setattr(coord, "tmux_set_status", failing_status)
+    monkeypatch.setattr(coord, "codex_runs_alone", lambda env: False)
     monkeypatch.setattr(coord.subprocess, "run", fake_host)
     target = coord.TmuxTarget(
         executable="tmux", socket="unused", config_path=tmp_path / "tmux.conf", session="unused",
@@ -2183,15 +2188,8 @@ class CoordinatorHosts:
     def launch(self, *action: str, session_id: str = "stub-thread") -> str:
         """Run the baton holder once (no loop); it runs `portula *action` and returns its session ID."""
         env = self._env(STUB_SESSION_ID=session_id, STUB_ACTION=json.dumps(action) if action else "")
-        # A process of its own, as in the tmux pane: the hook looks for it above the host.
-        proc = subprocess.run(
-            [sys.executable, "-P", "-m", "portula", "_coord-run", "--no-loop", "--workstream", "repo"],
-            cwd=self.repo,
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
-                 "PWD": str(self.repo), **env},
-            capture_output=True, text=True, timeout=60, check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
+        code, _, err = run_cli(["_coord-run", "--no-loop"], cwd=self.repo, env=env)
+        assert code == 0, err
         lines = self.log_file.read_text(encoding="utf-8").splitlines()
         return str(json.loads(lines[-1])["session_id"])
 
