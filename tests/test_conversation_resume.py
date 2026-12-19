@@ -297,7 +297,7 @@ def test_a_conversation_that_is_gone_is_replaced_once_and_the_pane_says_so(
         assert baton_of(repo)["session_id"] == calls[-1][1]
     else:
         assert calls[-1] == ["--no-daemon"]
-        assert baton_of(repo)["session_id"] is None
+        assert baton_of(repo)["session_id"] == "conv-1"  # kept until the hook records a new one
     assert "conv-1" in second.stderr and "new" in second.stderr
 
 
@@ -401,7 +401,7 @@ def test_a_quick_failure_replaces_the_conversation_once_and_keeps_the_prompt(
         assert baton["session_id"] != "conv-1"
     else:
         assert calls[1] == ["--no-daemon", "Continue #9."]
-        assert baton["session_id"] is None
+        assert baton["session_id"] == "conv-1"  # kept until the hook records a new conversation
     assert "conv-1" in stream and "new" in stream
 
 
@@ -475,3 +475,61 @@ def test_the_status_bar_says_while_the_replacement_runs_that_the_saved_chat_was_
         ("status", "saved chat not reopened"),
         ("launch", ["--no-daemon"]),
     ]
+
+
+@pytest.mark.parametrize("change", ["handoff", "release"])
+def test_a_handoff_or_release_during_a_failing_resume_is_followed_not_replaced(
+    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    # the baton moves on while the resume is failing: no replacement, no note, the loop follows the baton
+    start_baton(repo, host="codex", session_id="conv-1")
+    store_for(repo).adopt_coordinator_session(workstream="ops", generation=1, host="codex", session_id="conv-1")
+
+    def land_change(index: int) -> None:
+        if index == 0:  # while the resume is failing
+            if change == "handoff":
+                store_for(repo).start_baton(
+                    workstream="ops", host="claude", start_dir=repo, status="active", force_new=True
+                )
+            else:
+                store_for(repo).release_baton(workstream="ops")
+
+    timeline: list[tuple[str, object]] = []
+    outcomes = [(1, 2.0), (0, 5.0)] if change == "handoff" else [(1, 2.0)]
+    calls, stream, _ = loop_with_outcomes(
+        repo, host_bin, monkeypatch, outcomes, on_launch=land_change, timeline=timeline
+    )
+    assert "could not be reopened" not in stream
+    assert ("status", "saved chat not reopened") not in timeline
+    if change == "handoff":
+        assert len(calls) == 2 and calls[1][0] == "--session-id"  # the successor, not a replacement
+    else:
+        assert len(calls) == 1
+
+
+def test_a_codex_replacement_keeps_the_saved_id_until_the_hook_records_a_new_one(
+    repo: Path, host_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start_baton(repo, host="codex", session_id="conv-1")
+    calls, _, baton = loop_with_outcomes(repo, host_bin, monkeypatch, [(1, 2.0), (0, 60.0)])
+    assert calls[1] == ["--no-daemon"]
+    assert baton["session_id"] == "conv-1"
+
+
+def test_a_codex_replacement_records_the_conversation_its_hook_reports(repo: Path, stub_hosts: SimpleNamespace) -> None:
+    start_baton(repo, host="codex")
+    run_loop(repo, stub_hosts, steps=[hook_step("codex", "conv-1")])
+    run_loop(repo, stub_hosts, gone=("conv-1",), steps=[hook_step("codex", "conv-2")])
+    assert baton_of(repo)["session_id"] == "conv-2"
+    assert coordinators(repo) == {"conv-2"}
+
+
+def test_a_handoff_from_a_codex_replacement_whose_conversation_is_not_recorded_yet_works(
+    repo: Path, stub_hosts: SimpleNamespace
+) -> None:
+    start_baton(repo, host="codex")
+    run_loop(repo, stub_hosts, steps=[hook_step("codex", "conv-1")])
+    handoff = Pane.portula("handoff", "--to", "claude", "--prompt", "Continue.", "--reason", "test")
+    run_loop(repo, stub_hosts, gone=("conv-1",), steps=[handoff])
+    baton = baton_of(repo)
+    assert (baton["generation"], baton["host"]) == (2, "claude")
