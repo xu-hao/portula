@@ -26,7 +26,7 @@ _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _T = TypeVar("_T")
 
 # Lock files may exist in an unclaimed store, but are not evidence that a directory is a store.
-_LOCK_NAME_RE = re.compile(r"portula-project\.lock|store\.lock|coord-start(?:\.portula-[A-Za-z0-9_-]+)?\.lock")
+_LOCK_NAME_RE = re.compile(r"portula-project\.lock|store\.lock|coord-start(?:\.portula-[A-Za-z0-9_+-]+)?\.lock")
 _STORE_ENTRIES: frozenset[str] = frozenset(
     {
         DATABASE_NAME,
@@ -384,7 +384,13 @@ def resolve_roots(
     else:
         raw_store = user_directory(env_map, "XDG_STATE_HOME", ".local/state")
 
-    state_root = _check_non_symlink_path(raw_store)
+    try:
+        state_root = _check_non_symlink_path(raw_store)
+    except PortulaError as exc:
+        raise PortulaError(
+            f"{exc}; portula keeps no state behind a symlink, so name a folder without one with "
+            f"--state-dir PATH or PORTULA_STATE_DIR (this one is really {os.path.realpath(raw_store)})"
+        ) from None
     try:
         default_root = user_directory(env_map, "XDG_STATE_HOME", ".local/state").resolve()
     except PortulaError:

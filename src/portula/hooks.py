@@ -11,6 +11,7 @@ import re
 
 from .config import load_config
 from .files import atomic_write
+from .process import launch_origin
 from .state import _check_non_symlink_path
 from .store import BatonStore
 from .validation import (
@@ -200,19 +201,21 @@ def _coordinated_baton(
     session_id: str,
     *,
     env: Mapping[str, str],
-    cleared: bool = False,
 ) -> tuple[bool, dict[str, object] | None]:
     """Return whether this session is a coordinator, and the managed baton it runs under.
 
-    Only ``portula coord`` makes a coordinator: the session runs in the environment of an open
-    baton, or an open baton names it. A child that merely inherited a Claude coordinator's
-    environment has another session ID; so does that coordinator after ``/clear`` (*cleared*).
+    Only ``portula coord`` makes a coordinator: an open baton names the session, or the session
+    runs in the very host process that was launched for an open baton. Its environment alone
+    proves nothing, because every session the coordinator starts inherits it.
     """
     managed = managed_baton(store, env)
     if (
         managed is not None
         and managed["host"] == host
-        and (managed["session_id"] in (None, session_id) or cleared)
+        and (
+            managed["session_id"] == session_id
+            or launch_origin(str(managed["workstream"])) == "launched"
+        )
     ):
         return True, managed
     named = any(
@@ -316,9 +319,7 @@ def _handle_session_start(
     elif session is None and env_role in DELEGATED_ROLES:
         session = store.register_session(host=host, session_id=sid, role=str(env_role), now=now)
     else:
-        coordinates, managed = _coordinated_baton(
-            store, host, sid, env=env, cleared=payload.get("source") == "clear"
-        )
+        coordinates, managed = _coordinated_baton(store, host, sid, env=env)
         if coordinates and (session is None or session["status"] != "active"):
             # A coordinator whose baton left it stays released unless it was handed the baton again.
             session = store.register_session(
