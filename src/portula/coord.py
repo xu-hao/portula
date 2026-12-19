@@ -228,12 +228,20 @@ def detect_caller_identity(
 def _caller_origin(
     env: Mapping[str, str], *, workstream: str, managed_generation: int | None
 ) -> Origin:
-    """Return where a caller with the coordinator's environment runs, refusing a nested session.
+    """Return where a caller with the coordinator's environment runs, refusing any other session.
 
     ``unknown`` is not refused: a host may run its tools in a sandbox that hides other processes.
     """
     origin = launch_origin(workstream) if managed_generation is not None else "unknown"
-    if origin == "nested" and detect_caller_role(env) in (None, "workstream-coordinator"):
+    if detect_caller_role(env) not in (None, "workstream-coordinator"):
+        return origin  # refused for its role
+    if origin == "outside":
+        raise PortulaError(
+            f"handoff: this command has the environment of workstream {workstream!r}'s coordinator "
+            "but does not run in its pane, so it cannot move the baton; run it in that coordinator "
+            "or in a terminal without PORTULA_* variables"
+        )
+    if origin == "nested":
         raise PortulaError(
             f"handoff: this agent session was started by the coordinator of workstream {workstream!r} "
             "and does not hold its baton; run this command in that coordinator or in a plain terminal"
@@ -289,6 +297,24 @@ def _append_positional_prompt(argv: list[str], prompt: str | None) -> list[str]:
     return [*argv, prompt]
 
 
+def codex_runs_alone(env: Mapping[str, str]) -> bool:
+    """Whether this ``codex`` has ``--no-daemon``, which every coordinator needs where it exists.
+
+    Without it Codex hands the session to a background server that all its terminals share. That
+    server runs the hooks and tools with the environment of the terminal that started it, which
+    may be another workstream's, and outside the coordinator's pane.
+    """
+    exe = _resolve_executable("codex", env, action="codex --help")
+    try:
+        proc = subprocess.run(
+            [exe, "--help"], env=dict(env), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, errors="replace", timeout=CODEX_HELP_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PortulaError(f"codex --help failed, so its options are not known: {exc}") from exc
+    return re.search(r"(?<![\w-])--no-daemon(?![\w-])", proc.stdout) is not None
+
+
 def build_codex_queue_argv(*, thread_id: str, prompt: str) -> list[str]:
     """Build the ``codex queue`` argv for waking an existing Codex coordinator thread."""
     if prompt.startswith("-"):
@@ -315,6 +341,7 @@ def build_host_argv(
     baton: Mapping[str, object],
     *,
     claude_session_id: str | None = None,
+    codex_alone: bool = False,
 ) -> list[str]:
     """Build the interactive host argv the coordinator tmux pane runs for *baton*."""
     host = str(baton["host"])
@@ -328,7 +355,11 @@ def build_host_argv(
             argv = ["claude", "--session-id", claude_session_id or "<session_uuid>", "-n", title]
         return _append_positional_prompt(argv, prompt)
     if host == "codex":
-        base = ["codex", "resume", str(session_id)] if session_id else ["codex"]
+        base = ["codex", "resume"] if session_id else ["codex"]
+        if codex_alone:
+            base.append("--no-daemon")
+        if session_id:
+            base.append(str(session_id))
         return _append_positional_prompt(base, prompt)
     if host == "agy":
         return _build_agy_argv(session_id=str(session_id) if session_id else None, prompt=prompt)
@@ -339,9 +370,15 @@ def build_attach_plan(
     baton: Mapping[str, object],
     *,
     state_root: Path,
+    env: Mapping[str, str],
 ) -> dict[str, object]:
     """Build the non-destructive host command plan the coordinator pane runs for *baton*."""
-    argv = build_host_argv(baton)
+    codex_alone = False
+    if baton["host"] == "codex":
+        # A plan is only shown. If Codex cannot answer, starting the pane reports it.
+        with contextlib.suppress(PortulaError):
+            codex_alone = codex_runs_alone(env)
+    argv = build_host_argv(baton, codex_alone=codex_alone)
     return {
         "argv": argv,
         "command": shlex.join(argv),
@@ -401,6 +438,7 @@ _ENV_SNAPSHOT_PREFIX = ".coord-env."
 _ENV_SNAPSHOT_SUFFIX = ".json"
 _SESSION_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
 SESSION_START_LOCK_TIMEOUT = 20.0
+CODEX_HELP_TIMEOUT = 10.0
 OLD_STORE_LOCK_TIMEOUT = 2.0
 _SESSION_START_LOCK_POLL = 0.05
 
@@ -1099,6 +1137,8 @@ def run_coord_loop(
         cwd = require_start_dir(baton, action="attach")
         # Resolve executable BEFORE mutating baton status, clearing pending_prompt, or minting a UUID.
         exe = _resolve_executable(host, child_env, action="attach")
+        # Asked at every launch, since Codex may have been updated while the pane was open.
+        codex_alone = host == "codex" and codex_runs_alone(child_env)
 
         try:
             new_sid: str | None = None
@@ -1133,7 +1173,9 @@ def run_coord_loop(
         launch_baton = {**baton, "pending_prompt": prompt_to_send}
         if new_sid is not None:
             launch_baton["session_id"] = None
-        attach_argv = build_host_argv(launch_baton, claude_session_id=new_sid)
+        attach_argv = build_host_argv(
+            launch_baton, claude_session_id=new_sid, codex_alone=codex_alone
+        )
 
         if tmux_target is not None:
             # Best-effort: a tmux timeout must not strand the baton without a running host.
@@ -1326,7 +1368,7 @@ def coord_start(
         "attached": False,
         "workstream": norm_ws,
         "baton": baton,
-        "attach_plan": build_attach_plan(baton, state_root=state_root),
+        "attach_plan": build_attach_plan(baton, state_root=state_root, env=env),
         "tmux": target.to_dict(started=started),
         "attach_hint": _attach_hint(norm_ws),
         "quota_selection": quota_selection,
@@ -1360,7 +1402,7 @@ def coord_attach(
             f"attach: no active or pending coordinator baton for workstream {norm_ws!r}; "
             f"start one with `portula coord --workstream {shlex.quote(norm_ws)}`"
         )
-    plan = build_attach_plan(baton, state_root=config.roots.state_root)
+    plan = build_attach_plan(baton, state_root=config.roots.state_root, env=env)
     result: dict[str, object] = {
         "format": "portula-attach-v1",
         "workstream": norm_ws,
@@ -1598,7 +1640,13 @@ def handoff_execute(
             )
     elif target_host == "codex":
         if pre_create:
-            if norm_resume is not None and norm_prompt is not None:
+            if codex_runs_alone(pre_env):
+                launch_mode = "tmux"
+                pre_create_skipped_reason = (
+                    "codex queue needs Codex's shared background server, which coordinators do not "
+                    "use; the pane delivers the prompt when it starts codex"
+                )
+            elif norm_resume is not None and norm_prompt is not None:
                 precreate_codex_queue(
                     thread_id=norm_resume,
                     prompt=norm_prompt,
@@ -1666,7 +1714,7 @@ def handoff_execute(
         now=now,
     )
 
-    plan = build_attach_plan(new_baton, state_root=config.roots.state_root)
+    plan = build_attach_plan(new_baton, state_root=config.roots.state_root, env=env)
     managed = (
         env.get("PORTULA_COORD_MANAGED") == "1"
         and env.get("PORTULA_BATON_WORKSTREAM") == norm_ws
@@ -1742,6 +1790,7 @@ __all__ = [
     "build_coord_run_argv",
     "build_host_argv",
     "claude_session_title",
+    "codex_runs_alone",
     "coord_attach",
     "coord_start",
     "detect_caller_identity",
