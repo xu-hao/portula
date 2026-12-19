@@ -74,13 +74,14 @@ def test_sessions_that_start_at_the_same_moment_are_told_apart(
 
 
 @pytest.mark.parametrize("host", HOSTS)
-def test_a_child_that_outlives_its_parent_is_no_coordinator(
+def test_a_child_that_outlives_its_parent_is_no_coordinator_and_cannot_move_the_baton(
     repo: Path, pane: Pane, tmp_path: Path, host: str  # noqa: F811
 ) -> None:
     env = start_baton(repo, host=host)
     out = tmp_path / "out"
     detached = pane.agent(
-        host, session_start(host, "detached"),
+        host, session_start(host, "detached"), Pane.portula("handoff", "--to", "claude"),
+        Pane.portula("handoff", "--release"),
         wrapper=["sh", "-c", f'plan=$(cat); (sleep 0.5; printf %s "$plan" | "$@" > {out}.tmp; mv {out}.tmp {out}) '
                              "> /dev/null 2>&1 &", "sh"],
     )
@@ -89,8 +90,14 @@ def test_a_child_that_outlives_its_parent_is_no_coordinator(
     while not out.exists():
         assert time.monotonic() < deadline
         time.sleep(0.05)
-    assert nested((0, out.read_text(), "")) == {}
+    started, *moves = json.loads(out.read_text())
+    assert output(started) == {}
+    for code, _, err in moves:
+        assert code == 1
+        assert "does not run in its pane, so it cannot move the baton" in err
     assert coordinators(store_for(repo)) == set()
+    baton = store_for(repo).get_baton("ops")
+    assert (baton["status"], baton["generation"]) == ("active", 1)
 
 
 @pytest.mark.parametrize("host", HOSTS)
