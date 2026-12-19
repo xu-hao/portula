@@ -439,6 +439,8 @@ _ENV_SNAPSHOT_SUFFIX = ".json"
 _SESSION_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
 SESSION_START_LOCK_TIMEOUT = 20.0
 CODEX_HELP_TIMEOUT = 10.0
+# A resume that fails within this many seconds found no saved conversation; a longer one ended with an error.
+RESUME_FAILURE_SECONDS = 10.0
 OLD_STORE_LOCK_TIMEOUT = 2.0
 _SESSION_START_LOCK_POLL = 0.05
 
@@ -1097,6 +1099,25 @@ def _transition_instructions(
     )
 
 
+def _conversation_gone(host: str, returncode: int, seconds: float) -> bool:
+    """Whether a resume that exited at once means the saved conversation is gone.
+
+    Claude Code and Codex exit with status 1 within seconds when there is no such conversation. Antigravity
+    starts a new conversation instead of failing, so its loss cannot be seen here.
+    """
+    return host in ("claude", "codex") and returncode == 1 and seconds < RESUME_FAILURE_SECONDS
+
+
+def _run_host(run_argv: list[str], *, attach_name: str, cwd: Path, env: Mapping[str, str]) -> tuple[int, float]:
+    """Run the host in the foreground; return its status and how long it ran."""
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(run_argv, cwd=cwd, env=dict(env), check=False)
+    except OSError as exc:
+        raise PortulaError(f"attach: failed to execute {attach_name!r}: {exc}") from exc
+    return proc.returncode, time.monotonic() - started
+
+
 def run_coord_loop(
     *,
     store: BatonStore,
@@ -1144,6 +1165,8 @@ def run_coord_loop(
             new_sid: str | None = None
             if host == "claude" and baton["session_id"] is None:
                 new_sid = str(uuid.uuid4())
+            # Resume the baton's conversation, unless a new one is minted for it here.
+            resumed = new_sid is None and baton["session_id"] is not None
             if (
                 new_sid is not None
                 or baton["status"] == "pending_launch"
@@ -1192,12 +1215,7 @@ def run_coord_loop(
             )
             status_stream.flush()
 
-        run_argv = [exe, *attach_argv[1:]]
-        try:
-            proc = subprocess.run(run_argv, cwd=cwd, env=child_env, check=False)
-        except OSError as exc:
-            raise PortulaError(f"attach: failed to execute {attach_argv[0]!r}: {exc}") from exc
-
+        returncode, seconds = _run_host([exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env)
         attachments.append(
             {
                 "generation": attached_gen,
@@ -1205,9 +1223,44 @@ def run_coord_loop(
                 "session_id": baton["session_id"],
                 "launch_mode": baton["launch_mode"],
                 "argv": attach_argv,
-                "returncode": proc.returncode,
+                "returncode": returncode,
             }
         )
+        if resumed and _conversation_gone(host, returncode, seconds):
+            # Start one replacement with the same prompt. Its failure is final, so nothing loops.
+            gone_sid = str(baton["session_id"])
+            fresh_sid = str(uuid.uuid4()) if host == "claude" else None
+            try:
+                baton = store.replace_baton_session(
+                    workstream=norm_ws, expected_generation=attached_gen, session_id=fresh_sid, now=now
+                )
+            except PortulaError as exc:
+                if "generation conflict" not in str(exc):
+                    raise
+                # A handoff came first; its baton is what runs next.
+            else:
+                if status_stream is not None:
+                    status_stream.write(
+                        f"[portula coord] saved conversation {gone_sid} was not found; "
+                        f"starting a new {host} conversation\n"
+                    )
+                    status_stream.flush()
+                child_env = build_child_env(baton, state_root=config.roots.state_root, base_env=env)
+                launch_baton = {**baton, "pending_prompt": prompt_to_send, "session_id": None}
+                attach_argv = build_host_argv(launch_baton, claude_session_id=fresh_sid, codex_alone=codex_alone)
+                returncode, _ = _run_host(
+                    [exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env
+                )
+                attachments.append(
+                    {
+                        "generation": attached_gen,
+                        "host": host,
+                        "session_id": baton["session_id"],
+                        "launch_mode": baton["launch_mode"],
+                        "argv": attach_argv,
+                        "returncode": returncode,
+                    }
+                )
 
         latest = store.get_baton(norm_ws)
         if latest is None or latest["status"] == "released":
