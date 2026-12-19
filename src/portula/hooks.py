@@ -13,7 +13,7 @@ from .config import load_config
 from .files import atomic_write
 from .process import launch_origin
 from .state import _check_non_symlink_path
-from .store import BatonStore
+from .store import BatonStore, ConversationOfOtherWorkstream
 from .validation import (
     DELEGATED_ROLES,
     ROLES,
@@ -314,6 +314,13 @@ def _append_claude_env(
         return
 
 
+def _refusal_output(host: str, message: str) -> dict[str, object]:
+    """A message the user sees, with no role: the same channel as the managed summary."""
+    if host == "agy":
+        return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
+    return {"systemMessage": message}
+
+
 def _context_output(host: str, event_name: str, summary: str, *, managed: str | None) -> dict[str, object]:
     if managed is not None:
         summary = f"{summary}; {managed}"
@@ -353,26 +360,34 @@ def _handle_session_start(
         session = store.register_session(host=host, session_id=sid, role=str(env_role), now=now)
     else:
         coordinates, managed = _coordinated_baton(store, host, sid, env=env)
-        if managed is not None and _may_record_session(host, payload):
-            # The launched coordinator's own conversation, now or after /new, /clear or a resume.
-            # None when the baton moved on, or another workstream holds or held this conversation.
-            session = store.adopt_coordinator_session(
-                workstream=str(managed["workstream"]),
-                generation=int(str(managed["generation"])),
-                host=host,
-                session_id=sid,
-                now=now,
-            )
-        elif coordinates:
-            # A coordinator whose baton left it stays released unless it was handed the baton again.
-            # A helper's ID that is not recorded is still registered; another workstream's is refused.
-            session = store.register_session(
-                host=host,
-                session_id=sid,
-                role="workstream-coordinator",
-                unless_baton_superseded=True,
-                workstream=None if managed is None else str(managed["workstream"]),
-                now=now,
+        try:
+            if managed is not None and _may_record_session(host, payload):
+                # The launched coordinator's own conversation, now or after /new, /clear or a resume.
+                # None when the baton moved on.
+                session = store.adopt_coordinator_session(
+                    workstream=str(managed["workstream"]),
+                    generation=int(str(managed["generation"])),
+                    host=host,
+                    session_id=sid,
+                    now=now,
+                )
+            elif coordinates:
+                # A coordinator whose baton left it stays released unless it was handed the baton again.
+                # A helper's ID that is not recorded is still registered.
+                session = store.register_session(
+                    host=host,
+                    session_id=sid,
+                    role="workstream-coordinator",
+                    unless_baton_superseded=True,
+                    workstream=None if managed is None else str(managed["workstream"]),
+                    now=now,
+                )
+        except ConversationOfOtherWorkstream as exc:
+            # Another workstream keeps this conversation: say so, and export nothing for it.
+            return _refusal_output(
+                host,
+                f"portula: this conversation belongs to workstream {exc.holder!r}, so workstream "
+                f"{str(managed['workstream'])!r} keeps its own.",
             )
         if not coordinates or session is None or session["status"] != "active":
             # An ordinary session has no role. Its ID still lets `portula handoff` refuse it.

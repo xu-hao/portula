@@ -291,13 +291,17 @@ Code marks a subagent's hooks with `agent_id` (`agent_type` alone does not, sinc
 `rootConversationId` equal to `conversationId` only for a top-level conversation (CLI 1.5.22
 and later), and Codex gives a subagent's hooks the parent session ID. A late hook of an
 earlier generation, and a session started by the coordinator never change the baton. A
-conversation that another workstream's baton holds, or held (open, released, or in the handoff
-log), is not recorded for this workstream either: the hook returns `{}` for it, and the
-check runs in the same write transaction. Returning to a conversation this workstream held
-keeps working, including one released by `/clear` or `/new`, and one it handed off and got back.
+conversation that an open workstream holds, or held in its handoff log, is not recorded for this
+workstream either, and the check runs in the same write transaction. That is the one rule:
+a workstream's conversations are its own while it is open, and free again once it is released.
+The hook then gives no role and exports nothing for the session; it shows one line, such as
+`portula: this conversation belongs to workstream 'ops', so workstream 'other' keeps its own.`
 `portula handoff --resume-session-id` refuses such a conversation before anything changes: the
 message names the ID and the other workstream. Choose another conversation, or leave the option
-out to start a new one.
+out to start a new one. A handoff or release never changes the row of a conversation that an open
+baton holds, even when the caller's session ID is that conversation. Returning to a conversation
+this workstream held keeps working, including one released by `/clear` or `/new`, and one it
+handed off and got back.
 
 Attach resumes the recorded conversation with `claude --resume`, `codex resume --no-daemon`, or `agy
 -r`. If Claude Code or Codex exits with status 1 at once, the saved conversation could not be

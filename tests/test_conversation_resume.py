@@ -540,6 +540,14 @@ def test_a_handoff_from_a_codex_replacement_whose_conversation_is_not_recorded_y
 # --- a conversation belongs to one workstream -------------------------------------------------
 
 
+def refused_by_other_workstream(host: str, holder: str, mine: str) -> dict[str, object]:
+    """What the hook shows when another workstream keeps the conversation: a message, no role."""
+    message = f"portula: this conversation belongs to workstream {holder!r}, so workstream {mine!r} keeps its own."
+    if host == "agy":
+        return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
+    return {"systemMessage": message}
+
+
 def baton_in(repo: Path, workstream: str) -> dict[str, Any]:
     baton = store_for(repo).get_baton(workstream)
     assert baton is not None
@@ -553,14 +561,14 @@ def test_a_conversation_of_another_open_workstream_is_not_recorded(repo: Path, p
     pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
     env_other = start_baton(repo, workstream="other", host=host)
     ((code, out, err),) = pane.run(env_other, hook_step(host, "conv-1"), cwd=repo)
-    assert (code, json.loads(out), err) == (0, {}, "")
+    assert (code, json.loads(out), err) == (0, refused_by_other_workstream(host, "ops", "other"), "")
     assert baton_in(repo, "other")["session_id"] is None
     assert baton_in(repo, "ops")["session_id"] == "conv-1"
     assert coordinators(repo) == {"conv-1"}
 
 
-@pytest.mark.parametrize("how", ["handoff", "release", "force-new"])
-def test_a_conversation_another_workstream_let_go_is_not_taken_back(repo: Path, pane: Pane, how: str) -> None:
+@pytest.mark.parametrize("how", ["handoff", "force-new"])
+def test_a_conversation_another_workstream_handed_off_is_not_taken_back(repo: Path, pane: Pane, how: str) -> None:
     host = "claude"
     env_ops = start_baton(repo, workstream="ops", host=host)
     pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
@@ -573,7 +581,7 @@ def test_a_conversation_another_workstream_let_go_is_not_taken_back(repo: Path, 
         store.start_baton(workstream="ops", host="codex", start_dir=repo, status="active", force_new=True)
     env_other = start_baton(repo, workstream="other", host=host)
     ((code, out, err),) = pane.run(env_other, hook_step(host, "conv-1"), cwd=repo)
-    assert (code, json.loads(out), err) == (0, {}, "")
+    assert (code, json.loads(out), err) == (0, refused_by_other_workstream(host, "ops", "other"), "")
     assert baton_in(repo, "other")["session_id"] is None
     session = store_for(repo).get_session(host=host, session_id="conv-1")
     assert session is not None and session["status"] == "released"
@@ -585,7 +593,7 @@ def test_an_agy_before_root_ids_does_not_take_back_another_workstreams_conversat
     env_other = start_baton(repo, workstream="other", host="agy")
     old_style = Pane.portula("hook", "session-start", "--host", "agy", stdin={"conversationId": "conv-1"})
     ((code, out, err),) = pane.run(env_other, old_style, cwd=repo)
-    assert (code, json.loads(out), err) == (0, {}, "")
+    assert (code, json.loads(out), err) == (0, refused_by_other_workstream("agy", "ops", "other"), "")
     assert baton_in(repo, "other")["session_id"] is None
     assert baton_in(repo, "ops")["session_id"] == "conv-1"
 
@@ -696,3 +704,52 @@ def test_a_pre_create_for_another_workstreams_conversation_queues_nothing(
             prompt="Continue.", resume_session_id="conv-1", pre_create=True, cwd=repo, env=terminal,
         )
     assert queued == []
+
+
+def test_a_refused_conversation_exports_nothing_and_says_why(repo: Path, pane: Pane) -> None:
+    host = "claude"
+    env_ops = start_baton(repo, workstream="ops", host=host)
+    pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
+    env_file = repo.parent / "claude.env"
+    env_other = {**start_baton(repo, workstream="other", host=host), "CLAUDE_ENV_FILE": str(env_file)}
+    ((code, out, err),) = pane.run(env_other, hook_step(host, "conv-1"), cwd=repo)
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {
+        "systemMessage": "portula: this conversation belongs to workstream 'ops', so workstream 'other' keeps its own."
+    }
+    assert not env_file.exists() or "PORTULA_SESSION_ID" not in env_file.read_text()
+
+
+def test_a_handoff_from_a_refused_pane_leaves_the_owners_row_alone(repo: Path, pane: Pane) -> None:
+    host = "claude"
+    env_ops = start_baton(repo, workstream="ops", host=host)
+    pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
+    env_other = start_baton(repo, workstream="other", host=host)
+    # the caller's ID as the host's own variables would have it
+    ((code, out, err),) = pane.run(
+        {**env_other, "PORTULA_SESSION_ID": "conv-1"},
+        Pane.portula("handoff", "--to", "codex"),
+        cwd=repo,
+    )
+    assert code == 0, err
+    assert baton_in(repo, "other")["host"] == "codex"
+    assert baton_in(repo, "ops")["session_id"] == "conv-1"
+    session = store_for(repo).get_session(host=host, session_id="conv-1")
+    assert session is not None and session["status"] == "active"
+
+
+@pytest.mark.parametrize("via", ["hook", "handoff"])
+def test_a_conversation_of_a_released_workstream_is_free_to_adopt(repo: Path, pane: Pane, via: str) -> None:
+    host = "claude"
+    env_ops = start_baton(repo, workstream="ops", host=host)
+    pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
+    store_for(repo).release_baton(workstream="ops")
+    env_other = start_baton(repo, workstream="other", host=host)
+    if via == "hook":
+        pane.run(env_other, hook_step(host, "conv-1"), cwd=repo)
+    else:
+        ((code, out, err),) = pane.run(
+            env_other, Pane.portula("handoff", "--to", host, "--resume-session-id", "conv-1"), cwd=repo
+        )
+        assert code == 0, err
+    assert baton_in(repo, "other")["session_id"] == "conv-1"
