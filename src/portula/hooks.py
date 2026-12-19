@@ -245,11 +245,12 @@ def _helper_payload(host: str, payload: Mapping[str, object]) -> bool:
 
 
 def _may_record_session(host: str, payload: Mapping[str, object]) -> bool:
-    """Whether this session's own ID may be recorded as the coordinator's conversation.
+    """Whether this session's own ID may be recorded on the baton as the coordinator's conversation.
 
     Antigravity sends rootConversationId (CLI 1.5.22 and later), equal to conversationId in a
-    top-level conversation. Without that proof a helper cannot be told apart, so the ID is not
-    recorded and the older one stays.
+    top-level conversation. An Antigravity before 1.5.22 sends none, so a helper cannot be told
+    apart from the coordinator: its ID is not recorded on the baton, which keeps the one it had.
+    Such a session still gets the role, and its session row is registered as a coordinator row.
     """
     if host == "agy":
         root = payload.get("rootConversationId")
@@ -354,6 +355,7 @@ def _handle_session_start(
         coordinates, managed = _coordinated_baton(store, host, sid, env=env)
         if managed is not None and _may_record_session(host, payload):
             # The launched coordinator's own conversation, now or after /new, /clear or a resume.
+            # None when the baton moved on, or another workstream holds or held this conversation.
             session = store.adopt_coordinator_session(
                 workstream=str(managed["workstream"]),
                 generation=int(str(managed["generation"])),
@@ -361,15 +363,15 @@ def _handle_session_start(
                 session_id=sid,
                 now=now,
             )
-            if session is None:
-                return {}  # the baton moved on while this hook ran
-        elif coordinates and (session is None or session["status"] != "active"):
+        elif coordinates:
             # A coordinator whose baton left it stays released unless it was handed the baton again.
+            # A helper's ID that is not recorded is still registered; another workstream's is refused.
             session = store.register_session(
                 host=host,
                 session_id=sid,
                 role="workstream-coordinator",
                 unless_baton_superseded=True,
+                workstream=None if managed is None else str(managed["workstream"]),
                 now=now,
             )
         if not coordinates or session is None or session["status"] != "active":

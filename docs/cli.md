@@ -290,8 +290,11 @@ Code marks a subagent's hooks with `agent_id` (`agent_type` alone does not, sinc
 `claude --agent` sets it for the main session), Antigravity sends
 `rootConversationId` equal to `conversationId` only for a top-level conversation (CLI 1.5.22
 and later), and Codex gives a subagent's hooks the parent session ID. A late hook of an
-earlier generation, a session started by the coordinator, and a session of another workstream
-never change the baton.
+earlier generation, and a session started by the coordinator never change the baton. A
+conversation that another workstream's baton holds, or held (open, released, or in the handoff
+log), is not recorded for this workstream either: the hook returns `{}` for it, and the
+check runs in the same write transaction. Returning to a conversation this workstream held
+keeps working, including one released by `/clear` or `/new`, and one it handed off and got back.
 
 Attach resumes the recorded conversation with `claude --resume`, `codex resume --no-daemon`, or `agy
 -r`. If Claude Code or Codex exits with status 1 at once, the saved conversation could not be
@@ -310,8 +313,9 @@ silently when the saved one cannot be reopened, so attach cannot see that case.
 
 Until the Codex plugin hook is trusted (see [session hooks](#session-hooks)), no Codex
 conversation is recorded, so `portula attach` starts a new Codex conversation, as it did before.
-Antigravity records its conversation only from CLI 1.5.22 on; an older one starts a new
-conversation on attach.
+Antigravity sends `rootConversationId` only from CLI 1.5.22 on. An older one gets the role,
+but its conversation is not recorded on the baton, so `portula attach` starts a new
+conversation.
 
 ### Optional quota integration
 
@@ -379,7 +383,8 @@ runs and can hand off, but it is not told its role, workstream, or generation, i
 session is not recorded in `portula status`, and `portula attach` starts a new Codex
 conversation instead of resuming its own.
 
-A hook waits at most 2 seconds for a busy store and then changes nothing.
+Each of a hook's two waits, for portula's store lock and for SQLite's busy timeout, is at most
+2 seconds. When one runs out, the hook changes nothing and prints `{}`.
 
 The host is taken from `--host` or inferred from the payload, the recorded
 sessions, and the environment. Hooks fail open: malformed input or any error prints

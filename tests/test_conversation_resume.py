@@ -188,10 +188,12 @@ def test_a_released_baton_is_not_recorded_again(repo: Path, pane: Pane, host: st
 
 
 def test_an_agy_that_sends_no_root_conversation_id_keeps_the_recorded_one(repo: Path, pane: Pane) -> None:
-    # Antigravity before CLI 1.5.22 sends no rootConversationId, so no ID is trusted
+    # Antigravity before CLI 1.5.22 sends no rootConversationId, so its ID cannot be told apart from a
+    # helper's: the role is given, but the conversation is not recorded on the baton
     env = start_baton(repo, host="agy")
     old_style = Pane.portula("hook", "session-start", "--host", "agy", stdin={"conversationId": "conv-2"})
-    pane.run(env, hook_step("agy", "conv-1"), old_style, cwd=repo)
+    results = pane.run(env, hook_step("agy", "conv-1"), old_style, cwd=repo)
+    assert "workstream-coordinator" in results[1][1]
     assert baton_of(repo)["session_id"] == "conv-1"
 
 
@@ -533,3 +535,95 @@ def test_a_handoff_from_a_codex_replacement_whose_conversation_is_not_recorded_y
     run_loop(repo, stub_hosts, gone=("conv-1",), steps=[handoff])
     baton = baton_of(repo)
     assert (baton["generation"], baton["host"]) == (2, "claude")
+
+
+# --- a conversation belongs to one workstream -------------------------------------------------
+
+
+def baton_in(repo: Path, workstream: str) -> dict[str, Any]:
+    baton = store_for(repo).get_baton(workstream)
+    assert baton is not None
+    return baton
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_conversation_of_another_open_workstream_is_not_recorded(repo: Path, pane: Pane, host: str) -> None:
+    # a user resumes ops's conversation inside the coordinator of workstream other
+    env_ops = start_baton(repo, workstream="ops", host=host)
+    pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
+    env_other = start_baton(repo, workstream="other", host=host)
+    ((code, out, err),) = pane.run(env_other, hook_step(host, "conv-1"), cwd=repo)
+    assert (code, json.loads(out), err) == (0, {}, "")
+    assert baton_in(repo, "other")["session_id"] is None
+    assert baton_in(repo, "ops")["session_id"] == "conv-1"
+    assert coordinators(repo) == {"conv-1"}
+
+
+@pytest.mark.parametrize("how", ["handoff", "release", "force-new"])
+def test_a_conversation_another_workstream_let_go_is_not_taken_back(repo: Path, pane: Pane, how: str) -> None:
+    host = "claude"
+    env_ops = start_baton(repo, workstream="ops", host=host)
+    pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
+    store = store_for(repo)
+    if how == "handoff":
+        store.handoff_baton(workstream="ops", to_host="codex")
+    elif how == "release":
+        store.release_baton(workstream="ops")
+    else:
+        store.start_baton(workstream="ops", host="codex", start_dir=repo, status="active", force_new=True)
+    env_other = start_baton(repo, workstream="other", host=host)
+    ((code, out, err),) = pane.run(env_other, hook_step(host, "conv-1"), cwd=repo)
+    assert (code, json.loads(out), err) == (0, {}, "")
+    assert baton_in(repo, "other")["session_id"] is None
+    session = store_for(repo).get_session(host=host, session_id="conv-1")
+    assert session is not None and session["status"] == "released"
+
+
+def test_an_agy_before_root_ids_does_not_take_back_another_workstreams_conversation(repo: Path, pane: Pane) -> None:
+    env_ops = start_baton(repo, workstream="ops", host="agy")
+    pane.run(env_ops, hook_step("agy", "conv-1"), cwd=repo)
+    env_other = start_baton(repo, workstream="other", host="agy")
+    old_style = Pane.portula("hook", "session-start", "--host", "agy", stdin={"conversationId": "conv-1"})
+    ((code, out, err),) = pane.run(env_other, old_style, cwd=repo)
+    assert (code, json.loads(out), err) == (0, {}, "")
+    assert baton_in(repo, "other")["session_id"] is None
+    assert baton_in(repo, "ops")["session_id"] == "conv-1"
+
+
+def test_a_conversation_handed_off_and_back_within_its_workstream_is_recorded_again(repo: Path, pane: Pane) -> None:
+    host = "claude"
+    env = start_baton(repo, workstream="ops", host=host)
+    pane.run(env, hook_step(host, "conv-1"), cwd=repo)
+    store = store_for(repo)
+    store.handoff_baton(workstream="ops", to_host="codex")
+    store.handoff_baton(workstream="ops", to_host=host, to_session_id="conv-1")
+    env_back = coord.build_baton_env_vars(baton_in(repo, "ops"), state_root=store.roots.state_root)
+    ((code, out, err),) = pane.run(env_back, hook_step(host, "conv-1"), cwd=repo)
+    assert "workstream-coordinator" in out
+    assert baton_in(repo, "ops")["session_id"] == "conv-1"
+
+
+_HOLD_WRITE = """
+import sqlite3, sys, time
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("BEGIN IMMEDIATE")
+print("locked", flush=True)
+time.sleep(60)
+"""
+
+
+def test_a_store_held_by_another_sqlite_writer_is_given_up_within_the_hook_limit(repo: Path, pane: Pane) -> None:
+    env = start_baton(repo, host="claude")
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_WRITE, str(store_for(repo).db_path)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline() == "locked\n"
+        started = time.monotonic()
+        ((code, out, err),) = pane.run(env, hook_step("claude", "conv-1"), cwd=repo)
+        elapsed = time.monotonic() - started
+    finally:
+        holder.kill()
+        holder.wait()
+    assert (code, json.loads(out), err) == (0, {}, "")
+    assert elapsed < 10  # the hook limit is 2 seconds; the SQLite wait used to be 30

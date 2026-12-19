@@ -148,6 +148,35 @@ def _baton_left_session_in_tx(conn: sqlite3.Connection, *, host: str, session_id
     return marked is not None
 
 
+def _held_by_other_workstream_in_tx(conn: sqlite3.Connection, *, workstream: str, host: str, session_id: str) -> bool:
+    """Whether another workstream's baton holds this conversation, or held it.
+
+    Open and released batons of other workstreams keep their session ID, and the handoff log keeps
+    every handoff, start and override, so a conversation that belonged to another workstream stays
+    theirs. A conversation that only this workstream held is not affected.
+    """
+    holder = conn.execute(
+        """
+        SELECT 1 FROM coordinator_baton
+        WHERE workstream != ? AND host = ? AND session_id = ?
+        LIMIT 1
+        """,
+        (workstream, host, session_id),
+    ).fetchone()
+    if holder is not None:
+        return True
+    logged = conn.execute(
+        """
+        SELECT 1 FROM coordinator_handoffs
+        WHERE workstream != ?
+          AND ((from_host = ? AND from_session_id = ?) OR (to_host = ? AND to_session_id = ?))
+        LIMIT 1
+        """,
+        (workstream, host, session_id, host, session_id),
+    ).fetchone()
+    return logged is not None
+
+
 def _check_db_symlinks(db_path: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         refuse_symlink(db_path.parent / f"{db_path.name}{suffix}", label="store")
@@ -335,11 +364,11 @@ class BatonStore:
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(
-                f"{path.as_uri()}?mode={mode}", uri=True, timeout=30.0, isolation_level=None,
+                f"{path.as_uri()}?mode={mode}", uri=True, timeout=self.roots.lock_timeout, isolation_level=None,
             )
             conn.row_factory = sqlite3.Row
             conn.text_factory = _decode_text
-            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute(f"PRAGMA busy_timeout = {int(self.roots.lock_timeout * 1000)}")
             conn.execute("PRAGMA query_only = ON")
             # A first write that failed leaves a database without tables: nothing is recorded.
             has_tables = conn.execute(
@@ -367,11 +396,11 @@ class BatonStore:
                 raise PortulaError(f"store: cannot open {self.db_path}: {exc}") from exc
             conn: sqlite3.Connection | None = None
             try:
-                conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+                conn = sqlite3.connect(str(self.db_path), timeout=self.roots.lock_timeout, isolation_level=None)
                 conn.row_factory = sqlite3.Row
                 conn.text_factory = _decode_text
                 conn.create_function("later_timestamp", 2, later_timestamp, deterministic=True)
-                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute(f"PRAGMA busy_timeout = {int(self.roots.lock_timeout * 1000)}")
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("PRAGMA foreign_keys = ON")
                 conn.execute("BEGIN IMMEDIATE")
@@ -420,13 +449,15 @@ class BatonStore:
         session_id: str,
         role: str,
         unless_baton_superseded: bool = False,
+        workstream: str | None = None,
         now: str | None = None,
-    ) -> dict[str, object]:
+    ) -> dict[str, object] | None:
         """Record a host session with *role* as active, keeping its first ``created_at``.
 
         With *unless_baton_superseded*, an existing coordinator row that a baton has left, and
-        that holds no open baton, is returned unchanged. The check shares the write transaction,
-        so a concurrent handoff cannot slip between it and the update.
+        that holds no open baton, is returned unchanged. With *workstream*, a conversation that
+        another workstream holds or held is not recorded: None is returned. The checks share the
+        write transaction, so a concurrent handoff cannot slip between them and the update.
         """
         norm_host = normalize_host(host)
         norm_sid = normalize_identifier(session_id, field="session_id")
@@ -434,6 +465,10 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
+            if workstream is not None and _held_by_other_workstream_in_tx(
+                conn, workstream=normalize_workstream(workstream), host=norm_host, session_id=norm_sid
+            ):
+                return None
             if unless_baton_superseded:
                 current = conn.execute(
                     "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
@@ -881,6 +916,8 @@ class BatonStore:
                 or int(existing["generation"]) != norm_gen
                 or existing["host"] != norm_host
             ):
+                return None
+            if _held_by_other_workstream_in_tx(conn, workstream=norm_ws, host=norm_host, session_id=norm_sid):
                 return None
             current = conn.execute(
                 "SELECT role FROM sessions WHERE host = ? AND session_id = ?", (norm_host, norm_sid)
