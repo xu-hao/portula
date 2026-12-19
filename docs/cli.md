@@ -185,7 +185,9 @@ caller `(host, session_id)` validation) so concurrent handoffs fail closed
 without split-brain. An agent session that the coordinator started cannot hand off or
 release the baton, although it inherits the coordinator's environment. Neither can any
 other process that has this environment but does not run in the coordinator's pane, such
-as a session of a Codex background server that the coordinator's child started. The coordinator
+as an agent that was detached from it, or a session of a Codex background server that the
+coordinator's child started. Agents are recognized by program name, with the limit
+described under [session hooks](#session-hooks). The coordinator
 still can after `/clear`, and a plain terminal always can. If a host runs its tools in a
 sandbox that hides other processes, portula cannot see which session runs the command and
 goes by the environment and the session ID alone.
@@ -312,7 +314,11 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     host, or an open baton names its session ID. The hook finds that process by going up
     from its own in `/proc`, so a new session in the same process (`/clear` in Claude
     Code, `/new` in Codex) is still the coordinator, and an agent that the coordinator
-    starts never is, whichever of them starts first. After `/clear` the baton keeps the
+    starts is not, whichever of them starts first. Agents are told apart by the program
+    names `claude`, `codex`, and `agy`, which has a limit: an agent started through a
+    launcher that runs it under another name can be taken for the coordinator, and a host
+    that starts a worker process under its own name can be taken for such an agent, so
+    that the coordinator gets no role and cannot hand off. A plain terminal still can. After `/clear` the baton keeps the
     session ID that Claude Code was launched with, so if the pane exits,
     `portula attach` resumes that earlier conversation. The hook returns `portula: role=workstream-coordinator;
     portula coord: managed coordinator workstream=<ws> generation=<N> host=<host>` as

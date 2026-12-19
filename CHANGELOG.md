@@ -21,7 +21,9 @@
   - The `session-start` hook treats only the session that `portula coord` launched as the
     coordinator, also after `/clear` or `/new`. An agent that the coordinator starts
     inherits its environment but is not a coordinator, and cannot hand off or release the
-    baton. Ordinary sessions are not recorded and get no context.
+    baton. Agents are recognized by the program names `claude`, `codex`, and `agy`, so a
+    launcher that uses another name, or a host that starts a worker under its own name,
+    can be misread. Ordinary sessions are not recorded and get no context.
   - Codex coordinators run with `--no-daemon`, where that Codex has it, because Codex's
     shared background server mixes the environments of different terminals.
     `portula handoff --to codex --pre-create` then leaves the prompt to the pane instead of
