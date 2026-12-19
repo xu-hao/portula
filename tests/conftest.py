@@ -33,6 +33,11 @@ def _within(path: Path, parents: tuple[Path, ...]) -> bool:
     return any(path.is_relative_to(parent) for parent in parents)
 
 
+def _is_test_path(path: Path) -> bool:
+    """Whether *path* is in pytest's own folder, which a job runner may keep under the real home."""
+    return _active_tmp is not None and path.is_relative_to(_active_tmp)
+
+
 def real_path_violation(event: str, args: tuple[object, ...]) -> str | None:
     """Describe an access to a real user folder, or return ``None``."""
     writes = event not in _READ_EVENTS
@@ -46,7 +51,7 @@ def real_path_violation(event: str, args: tuple[object, ...]) -> str | None:
         if event == "sqlite3.connect" and text.startswith("file:"):
             text = unquote(urlsplit(text).path)
         path = Path(os.path.abspath(text))
-        if _within(path, _ALLOWED):
+        if _within(path, _ALLOWED) or _is_test_path(path):
             continue
         if _within(path, _FORBIDDEN) or (writes and _within(path, _FORBIDDEN_WRITES)):
             return f"{event} on the real {path}"
@@ -64,7 +69,7 @@ def subprocess_violation(argv: object, env: object, tmp: Path) -> str | None:
     if not home or Path(home) in _REAL_HOMES:
         return f"subprocess {argv!r} runs with HOME={home!r}"
     for name in ("XDG_STATE_HOME", "XDG_CONFIG_HOME"):
-        if seen.get(name) and _within(Path(seen[name]), _FORBIDDEN):
+        if seen.get(name) and _within(Path(seen[name]), _FORBIDDEN) and not _is_test_path(Path(seen[name])):
             return f"subprocess {argv!r} runs with {name}={seen[name]!r}"
     first = os.fsdecode(argv[0]) if isinstance(argv, (list, tuple)) and argv else str(argv)
     if Path(first).name in _HOSTS:

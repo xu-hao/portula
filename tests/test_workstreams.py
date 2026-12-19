@@ -894,6 +894,22 @@ def test_the_guard_rejects_the_real_home(tmp_path: Path, name: str) -> None:
     assert conftest.subprocess_violation(["true"], {}, tmp_path)
 
 
+def test_the_guard_allows_only_pytests_own_folder_under_the_real_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job runner may keep its temporary files in the real state folder."""
+    write = os.O_WRONLY | os.O_CREAT
+    for home in conftest._REAL_HOMES:
+        job = home / ".local/state/runner/job"
+        env = {"HOME": str(job / "pytest-0/home"), "XDG_STATE_HOME": str(job / "pytest-0/home/.local/state")}
+        assert conftest.real_path_violation("open", (str(job / "pytest-0/x"), "w", write))
+        assert conftest.subprocess_violation(["true"], env, job)
+        with monkeypatch.context() as patch:
+            patch.setattr(conftest, "_active_tmp", job / "pytest-0")
+            assert conftest.real_path_violation("open", (str(job / "pytest-0/x"), "w", write)) is None
+            assert conftest.subprocess_violation(["true"], env, job) is None
+            assert conftest.real_path_violation("open", (str(job / "x"), "w", write))
+            assert conftest.real_path_violation("open", (str(home / ".local/state/portula/x"), "w", write))
+
+
 def test_the_guard_rejects_a_real_host(tmp_path: Path) -> None:
     write_executable(tmp_path / "real" / "claude", "")
     write_executable(tmp_path / "test" / "claude", "")
