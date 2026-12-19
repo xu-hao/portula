@@ -901,7 +901,7 @@ def test_the_guard_allows_only_pytests_own_folder_under_the_real_home(
     state = tmp_path / "real/.local/state"
     own = state / "job/pytest-0"
     own.mkdir(parents=True)
-    (own / "out").symlink_to("../..")
+    (own / "out").symlink_to(state)
 
     def write(path: Path) -> str | None:
         return conftest.real_path_violation("open", (str(path), "w", os.O_WRONLY | os.O_CREAT))
