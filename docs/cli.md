@@ -278,6 +278,52 @@ visible top-level `systemMessage`. Every baton launches with
   environment, creates the conversation over local HTTP using stdlib
   `urllib.request` (`ConversationService.CreateConversation`).
 
+### Conversations
+
+`portula attach` resumes the coordinator's own conversation on all three hosts. The
+`session-start` hook records the session ID of the conversation that the launched coordinator
+is in, as one compare-and-swap that applies only while the same workstream, generation and
+host still hold an open baton; the generation does not change. After `/clear`, `/new`, or a
+resume of another conversation in the same host process, the latest one is recorded and the
+conversation it replaces is released from `sessions`. Helper agents never change it: Claude
+Code marks a subagent's hooks with `agent_id` (`agent_type` alone does not, since
+`claude --agent` sets it for the main session), Antigravity sends
+`rootConversationId` equal to `conversationId` only for a top-level conversation (CLI 1.5.22
+and later), and Codex gives a subagent's hooks the parent session ID. A late hook of an
+earlier generation, and a session started by the coordinator never change the baton. A
+conversation that an open workstream holds, or held in its handoff log, is not recorded for this
+workstream either, and the check runs in the same write transaction. That is the one rule:
+a workstream's conversations are its own while it is open, and free again once it is released.
+The hook then gives no role and exports nothing for the session; it shows one line, such as
+`portula: this conversation belongs to workstream 'ops', so workstream 'other' keeps its own.`
+`portula handoff --resume-session-id` refuses such a conversation before anything changes: the
+message names the ID and the other workstream. Choose another conversation, or leave the option
+out to start a new one. A handoff or release never changes the row of a conversation that an open
+baton holds, even when the caller's session ID is that conversation. Returning to a conversation
+this workstream held keeps working, including one released by `/clear` or `/new`, and one it
+handed off and got back.
+
+Attach resumes the recorded conversation with `claude --resume`, `codex resume --no-daemon`, or `agy
+-r`. If Claude Code or Codex exits with status 1 at once, the saved conversation could not be
+reopened. Attach then keeps it on the baton, starts one new conversation with the same pending
+prompt, and prints `[portula coord] saved conversation <id> could not be reopened; starting a new
+<host> conversation` in the pane. While that conversation runs, the status bar shows `saved chat not
+reopened`: the hosts clear the pane when they start, so the status bar is the lasting sign. The new
+conversation replaces the saved one on the baton only once it has really started, so a replacement
+that also fails at once leaves the saved one there. For Codex the saved one stays until the hook
+records a new conversation, which Codex runs only at the first prompt; a replacement closed before
+that does not lose it, and the next attach tries the saved one again. A conversation that the hook
+records meanwhile is never overwritten. A handoff or release that lands while the resume is failing
+is followed instead, with no replacement. A resume that runs for more than 10 seconds before it
+fails is not replaced, and a replacement is never retried. Antigravity starts a new conversation
+silently when the saved one cannot be reopened, so attach cannot see that case.
+
+Until the Codex plugin hook is trusted (see [session hooks](#session-hooks)), no Codex
+conversation is recorded, so `portula attach` starts a new Codex conversation, as it did before.
+Antigravity sends `rootConversationId` only from CLI 1.5.22 on. An older one gets the role,
+but its conversation is not recorded on the baton, so `portula attach` starts a new
+conversation.
+
 ### Optional quota integration
 
 `portula` has no hard dependency on the optional agroute router. Explicit `portula coord --host`
@@ -318,9 +364,10 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     names `claude`, `codex`, and `agy`, which has a limit: an agent started through a
     launcher that runs it under another name can be taken for the coordinator, and a host
     that starts a worker process under its own name can be taken for such an agent, so
-    that the coordinator gets no role and cannot hand off. A plain terminal still can. After `/clear` the baton keeps the
-    session ID that Claude Code was launched with, so if the pane exits,
-    `portula attach` resumes that earlier conversation. The hook returns `portula: role=workstream-coordinator;
+    that the coordinator gets no role and cannot hand off. A plain terminal still can.
+    The hook also records the coordinator's own conversation on the baton, so `portula attach`
+    resumes it (see [conversations](#conversations)). The hook
+    returns `portula: role=workstream-coordinator;
     portula coord: managed coordinator workstream=<ws> generation=<N> host=<host>` as
     session context (the second part is also shown to Claude Code users as a visible
     message). A coordinator resumed after its baton left it (it handed off, released, or
@@ -339,8 +386,12 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
 
 Codex runs a plugin's hooks only after you trust them: open `/hooks` in Codex and
 approve portula's, again after an update changes them. Until then a Codex coordinator
-runs and can hand off, but it is not told its role, workstream, or generation, and its
-session is not recorded in `portula status`.
+runs and can hand off, but it is not told its role, workstream, or generation, its
+session is not recorded in `portula status`, and `portula attach` starts a new Codex
+conversation instead of resuming its own.
+
+Each of a hook's two waits, for portula's store lock and for SQLite's busy timeout, is at most
+2 seconds. When one runs out, the hook changes nothing and prints `{}`.
 
 The host is taken from `--host` or inferred from the payload, the recorded
 sessions, and the environment. Hooks fail open: malformed input or any error prints

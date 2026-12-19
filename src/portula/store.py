@@ -148,6 +148,54 @@ def _baton_left_session_in_tx(conn: sqlite3.Connection, *, host: str, session_id
     return marked is not None
 
 
+class ConversationOfOtherWorkstream(PortulaError):
+    """A conversation that an open baton of another workstream holds, or holds in its history."""
+
+    def __init__(self, *, holder: str, session_id: str) -> None:
+        self.holder = holder
+        self.session_id = session_id
+        super().__init__(
+            f"handoff: conversation {session_id} belongs to workstream {holder!r}; choose another "
+            "conversation with --resume-session-id, or leave the option out to start a new one"
+        )
+
+
+def _other_workstream_holding_in_tx(
+    conn: sqlite3.Connection, *, workstream: str, host: str, session_id: str
+) -> str | None:
+    """The other workstream that holds this conversation now, or None.
+
+    An open baton of another workstream holds its conversation, and its handoff log keeps the
+    conversations it held in earlier generations. Both count only while that workstream is open:
+    once it is released, its conversations are free to adopt again.
+    """
+    row = conn.execute(
+        """
+        SELECT b.workstream FROM coordinator_baton AS b
+        WHERE b.workstream != ? AND b.status != 'released'
+          AND (
+            (b.host = ? AND b.session_id = ?)
+            OR EXISTS (
+                SELECT 1 FROM coordinator_handoffs AS h
+                WHERE h.workstream = b.workstream
+                  AND ((h.from_host = ? AND h.from_session_id = ?) OR (h.to_host = ? AND h.to_session_id = ?))
+            )
+          )
+        LIMIT 1
+        """,
+        (workstream, host, session_id, host, session_id, host, session_id),
+    ).fetchone()
+    return str(row["workstream"]) if row is not None else None
+
+
+def _refuse_conversation_of_other_workstream_in_tx(
+    conn: sqlite3.Connection, *, workstream: str, host: str, session_id: str
+) -> None:
+    holder = _other_workstream_holding_in_tx(conn, workstream=workstream, host=host, session_id=session_id)
+    if holder is not None:
+        raise ConversationOfOtherWorkstream(holder=holder, session_id=session_id)
+
+
 def _check_db_symlinks(db_path: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         refuse_symlink(db_path.parent / f"{db_path.name}{suffix}", label="store")
@@ -335,11 +383,11 @@ class BatonStore:
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(
-                f"{path.as_uri()}?mode={mode}", uri=True, timeout=30.0, isolation_level=None,
+                f"{path.as_uri()}?mode={mode}", uri=True, timeout=self.roots.lock_timeout, isolation_level=None,
             )
             conn.row_factory = sqlite3.Row
             conn.text_factory = _decode_text
-            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute(f"PRAGMA busy_timeout = {int(self.roots.lock_timeout * 1000)}")
             conn.execute("PRAGMA query_only = ON")
             # A first write that failed leaves a database without tables: nothing is recorded.
             has_tables = conn.execute(
@@ -367,11 +415,11 @@ class BatonStore:
                 raise PortulaError(f"store: cannot open {self.db_path}: {exc}") from exc
             conn: sqlite3.Connection | None = None
             try:
-                conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+                conn = sqlite3.connect(str(self.db_path), timeout=self.roots.lock_timeout, isolation_level=None)
                 conn.row_factory = sqlite3.Row
                 conn.text_factory = _decode_text
                 conn.create_function("later_timestamp", 2, later_timestamp, deterministic=True)
-                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute(f"PRAGMA busy_timeout = {int(self.roots.lock_timeout * 1000)}")
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("PRAGMA foreign_keys = ON")
                 conn.execute("BEGIN IMMEDIATE")
@@ -420,13 +468,15 @@ class BatonStore:
         session_id: str,
         role: str,
         unless_baton_superseded: bool = False,
+        workstream: str | None = None,
         now: str | None = None,
-    ) -> dict[str, object]:
+    ) -> dict[str, object] | None:
         """Record a host session with *role* as active, keeping its first ``created_at``.
 
         With *unless_baton_superseded*, an existing coordinator row that a baton has left, and
-        that holds no open baton, is returned unchanged. The check shares the write transaction,
-        so a concurrent handoff cannot slip between it and the update.
+        that holds no open baton, is returned unchanged. With *workstream*, a conversation that
+        another workstream keeps raises ConversationOfOtherWorkstream and records nothing. The checks share the
+        write transaction, so a concurrent handoff cannot slip between them and the update.
         """
         norm_host = normalize_host(host)
         norm_sid = normalize_identifier(session_id, field="session_id")
@@ -434,6 +484,10 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
+            if workstream is not None:
+                _refuse_conversation_of_other_workstream_in_tx(
+                    conn, workstream=normalize_workstream(workstream), host=norm_host, session_id=norm_sid
+                )
             if unless_baton_superseded:
                 current = conn.execute(
                     "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
@@ -591,6 +645,12 @@ class BatonStore:
             if sid is None or sid in seen:
                 continue
             seen.add(sid)
+            held = conn.execute(
+                "SELECT 1 FROM coordinator_baton WHERE status != 'released' AND host = ? AND session_id = ?",
+                (host, sid),
+            ).fetchone()
+            if held is not None:
+                continue  # an open baton, of any workstream, holds it: this release does not change its row
             conn.execute(
                 """
                 UPDATE sessions SET baton_released_at = ?
@@ -851,6 +911,130 @@ class BatonStore:
             assert updated is not None
             return updated
 
+    def adopt_coordinator_session(
+        self,
+        *,
+        workstream: str,
+        generation: int,
+        host: str,
+        session_id: str,
+        now: str | None = None,
+    ) -> dict[str, object] | None:
+        """Record session_id as the baton's conversation, if the same generation and host still hold it.
+
+        One write transaction. It applies only while the baton is open with generation and host;
+        the conversation it held before is released, and session_id becomes the active coordinator
+        session (also when an earlier conversation of the same coordinator comes back). The generation
+        does not change. Returns the session row, or None when the baton moved on. A conversation that another
+        workstream keeps raises ConversationOfOtherWorkstream and records nothing.
+        """
+        norm_ws = normalize_workstream(workstream)
+        norm_host = normalize_host(host)
+        norm_sid = normalize_identifier(session_id, field="session_id")
+        norm_gen = normalize_generation(generation)
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            existing = _fetch_baton(conn, norm_ws)
+            if (
+                existing is None
+                or existing["status"] == "released"
+                or int(existing["generation"]) != norm_gen
+                or existing["host"] != norm_host
+            ):
+                return None
+            _refuse_conversation_of_other_workstream_in_tx(
+                conn, workstream=norm_ws, host=norm_host, session_id=norm_sid
+            )
+            current = conn.execute(
+                "SELECT role FROM sessions WHERE host = ? AND session_id = ?", (norm_host, norm_sid)
+            ).fetchone()
+            if current is not None and current["role"] != "workstream-coordinator":
+                return None
+            if existing["session_id"] != norm_sid:
+                cur = conn.execute(
+                    """
+                    UPDATE coordinator_baton SET session_id = ?, updated_at = ?
+                    WHERE workstream = ? AND generation = ? AND host = ? AND status != 'released'
+                    """,
+                    (norm_sid, timestamp, norm_ws, norm_gen, norm_host),
+                )
+                if cur.rowcount != 1:
+                    return None
+                self._release_outgoing_sessions_in_tx(
+                    conn, host=norm_host, session_ids=(existing["session_id"],), timestamp=timestamp
+                )
+            conn.execute(
+                """
+                INSERT INTO sessions (host, session_id, role, status, created_at, updated_at)
+                VALUES (?, ?, 'workstream-coordinator', 'active', ?, ?)
+                ON CONFLICT(host, session_id) DO UPDATE SET
+                    status = 'active',
+                    updated_at = excluded.updated_at,
+                    baton_released_at = NULL
+                """,
+                (norm_host, norm_sid, timestamp, timestamp),
+            )
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE host = ? AND session_id = ?", (norm_host, norm_sid)
+            ).fetchone()
+            assert row is not None
+            return _session_dict(row)
+
+    def replace_baton_session(
+        self,
+        *,
+        workstream: str,
+        expected_generation: int,
+        expected_session_id: str,
+        session_id: str | None,
+        now: str | None = None,
+    ) -> dict[str, object] | None:
+        """Give the open baton a new conversation (or none), if it still holds expected_session_id.
+
+        A compare-and-swap: it applies only while the baton is open under expected_generation and still
+        names expected_session_id, so a conversation that the hook recorded meanwhile is never overwritten.
+        The conversation it replaces is released. Returns the baton, or None when nothing changed.
+        """
+        norm_ws = normalize_workstream(workstream)
+        norm_gen = normalize_generation(expected_generation)
+        norm_expected = normalize_identifier(expected_session_id, field="expected_session_id")
+        norm_sid = normalize_host_session_id(session_id, field="session_id") if session_id is not None else None
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            existing = _fetch_baton(conn, norm_ws)
+            if (
+                existing is None
+                or existing["status"] == "released"
+                or int(existing["generation"]) != norm_gen
+                or existing["session_id"] != norm_expected
+            ):
+                return None
+            cur = conn.execute(
+                """
+                UPDATE coordinator_baton SET session_id = ?, updated_at = ?
+                WHERE workstream = ? AND generation = ? AND status != 'released' AND session_id = ?
+                """,
+                (norm_sid, timestamp, norm_ws, norm_gen, norm_expected),
+            )
+            if cur.rowcount != 1:
+                return None
+            self._release_outgoing_sessions_in_tx(
+                conn, host=str(existing["host"]), session_ids=(norm_expected,), timestamp=timestamp
+            )
+            return _fetch_baton(conn, norm_ws)
+
+    def check_resume_conversation(self, *, workstream: str, host: str, session_id: str) -> None:
+        """Refuse a conversation that another workstream holds or held, before anything is launched or queued."""
+        norm_ws = normalize_workstream(workstream)
+        norm_host = normalize_host(host, field="to_host")
+        norm_sid = normalize_host_session_id(session_id, field="--resume-session-id")
+        with self.write_transaction() as conn:
+            _refuse_conversation_of_other_workstream_in_tx(
+                conn, workstream=norm_ws, host=norm_host, session_id=norm_sid
+            )
+
     def handoff_baton(
         self,
         *,
@@ -922,12 +1106,19 @@ class BatonStore:
                 caller_managed=caller_managed,
                 caller_launched=caller_launched,
             )
+            if norm_to_sid is not None:
+                _refuse_conversation_of_other_workstream_in_tx(
+                    conn, workstream=norm_ws, host=norm_to_host, session_id=norm_to_sid
+                )
 
             old_gen = int(existing["generation"])
             new_gen = old_gen + 1
             from_host = str(existing["host"])
+            caller_is_free = norm_caller_sid is not None and _other_workstream_holding_in_tx(
+                conn, workstream=norm_ws, host=from_host, session_id=norm_caller_sid
+            ) is None
             from_sid = existing["session_id"] or (
-                norm_caller_sid if norm_caller_host in (None, from_host) else None
+                norm_caller_sid if norm_caller_host in (None, from_host) and caller_is_free else None
             )
 
             cur = conn.execute(

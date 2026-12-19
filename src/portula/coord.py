@@ -439,6 +439,10 @@ _ENV_SNAPSHOT_SUFFIX = ".json"
 _SESSION_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
 SESSION_START_LOCK_TIMEOUT = 20.0
 CODEX_HELP_TIMEOUT = 10.0
+# A resume that fails within this many seconds found no saved conversation; a longer one ended with an error.
+RESUME_FAILURE_SECONDS = 10.0
+# Shown in the status bar while a replacement runs in place of a saved conversation that could not be reopened.
+NOT_REOPENED_NOTE = "saved chat not reopened"
 OLD_STORE_LOCK_TIMEOUT = 2.0
 _SESSION_START_LOCK_POLL = 0.05
 
@@ -653,11 +657,14 @@ def _status_body(*, repo: str, workstream: object, generation: object, host: obj
     return f"ws:{workstream} · {repo} · gen:{generation} · {host}"
 
 
-def format_status_left(*, repo: str, workstream: str, generation: object, host: str) -> str:
+def format_status_left(
+    *, repo: str, workstream: str, generation: object, host: str, note: str | None = None
+) -> str:
     """Render the managed coordinator ``status-left`` (``#`` and ``%`` escaped by doubling)."""
-    body = _status_text(
-        _status_body(repo=repo, workstream=workstream, generation=generation, host=host)
-    )
+    text = _status_body(repo=repo, workstream=workstream, generation=generation, host=host)
+    if note is not None:
+        text = f"{text} · {note}"
+    body = _status_text(text)
     return f"#[bg=colour31,fg=colour231,bold] [portula coord] #[default] {body} "
 
 
@@ -667,6 +674,7 @@ def tmux_set_status(
     repo: str,
     baton: Mapping[str, object],
     env: Mapping[str, str],
+    note: str | None = None,
 ) -> None:
     """Best-effort live update of the session ``status-left`` for *baton*."""
     _run_tmux(
@@ -681,6 +689,7 @@ def tmux_set_status(
                 workstream=str(baton["workstream"]),
                 generation=baton["generation"],
                 host=str(baton["host"]),
+                note=note,
             ),
         ],
         env=env,
@@ -1097,6 +1106,31 @@ def _transition_instructions(
     )
 
 
+def _conversation_gone(host: str, returncode: int, seconds: float) -> bool:
+    """Whether a resume that exited at once means the saved conversation is gone.
+
+    Claude Code and Codex exit with status 1 within seconds when there is no such conversation. Antigravity
+    starts a new conversation instead of failing, so its loss cannot be seen here.
+    """
+    return host in ("claude", "codex") and returncode == 1 and seconds < RESUME_FAILURE_SECONDS
+
+
+def _still_open_at(store: BatonStore, workstream: str, generation: int) -> bool:
+    """Whether the baton is still open under generation, so that a replacement still belongs to it."""
+    current = store.get_baton(workstream)
+    return current is not None and current["status"] != "released" and int(current["generation"]) == generation
+
+
+def _run_host(run_argv: list[str], *, attach_name: str, cwd: Path, env: Mapping[str, str]) -> tuple[int, float]:
+    """Run the host in the foreground; return its status and how long it ran."""
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(run_argv, cwd=cwd, env=dict(env), check=False)
+    except OSError as exc:
+        raise PortulaError(f"attach: failed to execute {attach_name!r}: {exc}") from exc
+    return proc.returncode, time.monotonic() - started
+
+
 def run_coord_loop(
     *,
     store: BatonStore,
@@ -1144,6 +1178,8 @@ def run_coord_loop(
             new_sid: str | None = None
             if host == "claude" and baton["session_id"] is None:
                 new_sid = str(uuid.uuid4())
+            # Resume the baton's conversation, unless a new one is minted for it here.
+            resumed = new_sid is None and baton["session_id"] is not None
             if (
                 new_sid is not None
                 or baton["status"] == "pending_launch"
@@ -1192,12 +1228,7 @@ def run_coord_loop(
             )
             status_stream.flush()
 
-        run_argv = [exe, *attach_argv[1:]]
-        try:
-            proc = subprocess.run(run_argv, cwd=cwd, env=child_env, check=False)
-        except OSError as exc:
-            raise PortulaError(f"attach: failed to execute {attach_argv[0]!r}: {exc}") from exc
-
+        returncode, seconds = _run_host([exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env)
         attachments.append(
             {
                 "generation": attached_gen,
@@ -1205,9 +1236,53 @@ def run_coord_loop(
                 "session_id": baton["session_id"],
                 "launch_mode": baton["launch_mode"],
                 "argv": attach_argv,
-                "returncode": proc.returncode,
+                "returncode": returncode,
             }
         )
+        # A handoff or release may have landed while the resume failed: then the loop follows the baton.
+        if resumed and _conversation_gone(host, returncode, seconds) and _still_open_at(store, norm_ws, attached_gen):
+            # One replacement with the same prompt. The saved ID stays on the baton until the replacement
+            # has really started (Claude Code), or until the hook of a Codex replacement records a new one.
+            gone_sid = str(baton["session_id"])
+            fresh_sid = str(uuid.uuid4()) if host == "claude" else None
+            if status_stream is not None:
+                status_stream.write(
+                    f"[portula coord] saved conversation {gone_sid} could not be reopened; "
+                    f"starting a new {host} conversation\n"
+                )
+                status_stream.flush()
+            if tmux_target is not None:
+                try:
+                    tmux_set_status(tmux_target, repo=repo, baton=baton, env=env, note=NOT_REOPENED_NOTE)
+                except PortulaError as exc:
+                    if status_stream is not None:
+                        status_stream.write(f"[portula coord] status bar not updated: {exc}\n")
+            launch_baton = {**baton, "pending_prompt": prompt_to_send, "session_id": None}
+            child_env = build_child_env(launch_baton, state_root=config.roots.state_root, base_env=env)
+            attach_argv = build_host_argv(launch_baton, claude_session_id=fresh_sid, codex_alone=codex_alone)
+            returncode, seconds = _run_host(
+                [exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env
+            )
+            attachments.append(
+                {
+                    "generation": attached_gen,
+                    "host": host,
+                    "session_id": fresh_sid,
+                    "launch_mode": baton["launch_mode"],
+                    "argv": attach_argv,
+                    "returncode": returncode,
+                }
+            )
+            if host == "claude" and not _conversation_gone(host, returncode, seconds):
+                # It really started, and portula chose its ID: the new ID replaces the saved one, unless
+                # the hook has recorded another one meanwhile, which then stays.
+                store.replace_baton_session(
+                    workstream=norm_ws,
+                    expected_generation=attached_gen,
+                    expected_session_id=gone_sid,
+                    session_id=fresh_sid,
+                    now=now,
+                )
 
         latest = store.get_baton(norm_ws)
         if latest is None or latest["status"] == "released":
@@ -1627,6 +1702,9 @@ def handoff_execute(
         pre_baton_preview, state_root=config.roots.state_root, base_env=env
     )
 
+    if norm_resume is not None:
+        # Before any pre-create queues or creates anything; handoff_baton checks it again in its transaction.
+        store.check_resume_conversation(workstream=norm_ws, host=target_host, session_id=norm_resume)
     to_session_id: str | None = norm_resume
     pending_prompt: str | None = norm_prompt
     pre_created = False
