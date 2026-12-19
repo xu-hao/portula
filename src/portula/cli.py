@@ -17,13 +17,18 @@ from .coord import (
     handoff_execute,
     handoff_release,
     load_env_snapshot,
+    old_store_notices,
     resolve_tmux_target,
+    resolve_workstream,
     run_coord_loop,
 )
 from .files import refuse_symlink
 from .hooks import HOOK_EVENTS, run_hook
+from .state import expand_home
 from .store import BatonStore
-from .validation import DEFAULT_WORKSTREAM, HOSTS, PortulaError
+from .validation import HOSTS, PortulaError
+
+_WORKSTREAM_HELP = "Workstream name (default: this coordinator's own, else the repository's name)."
 
 
 def _make_common_parent() -> argparse.ArgumentParser:
@@ -33,14 +38,14 @@ def _make_common_parent() -> argparse.ArgumentParser:
         dest="config",
         default=argparse.SUPPRESS,
         metavar="PATH",
-        help="Path to a portula.toml (or a pyproject.toml with [tool.portula]) configuration file.",
+        help="Use this portula.toml (or pyproject.toml with [tool.portula]) instead of the user's.",
     )
     parent.add_argument(
         "--state-dir",
         dest="state_dir",
         default=argparse.SUPPRESS,
         metavar="PATH",
-        help="Override durable state directory (default: <git-common-dir>/portula or ./.portula).",
+        help="Override the state directory (default: ${XDG_STATE_HOME:-~/.local/state}/portula).",
     )
     parent.add_argument(
         "--now",
@@ -107,8 +112,8 @@ def build_parser() -> argparse.ArgumentParser:
     coord_parser.add_argument("--host", choices=HOSTS, default=None, help="Explicit host to launch.")
     coord_parser.add_argument(
         "--workstream",
-        default=DEFAULT_WORKSTREAM,
-        help=f"Coordinator workstream name (default: {DEFAULT_WORKSTREAM}).",
+        default=None,
+        help=_WORKSTREAM_HELP,
     )
     coord_parser.add_argument("--prompt", default=None, help="Optional initial prompt for a new baton.")
     coord_parser.add_argument(
@@ -132,8 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     attach_parser.add_argument(
         "--workstream",
-        default=DEFAULT_WORKSTREAM,
-        help=f"Coordinator workstream name (default: {DEFAULT_WORKSTREAM}).",
+        default=None,
+        help=_WORKSTREAM_HELP,
     )
     attach_parser.add_argument(
         "--no-loop",
@@ -150,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # portula _coord-run (internal: the coordinator loop executed inside the tmux pane)
     coord_run_parser = subparsers.add_parser("_coord-run", parents=[common])
-    coord_run_parser.add_argument("--workstream", default=DEFAULT_WORKSTREAM)
+    coord_run_parser.add_argument("--workstream", default=None)
     coord_run_parser.add_argument("--no-loop", action="store_true", default=False)
     coord_run_parser.add_argument("--tmux-socket", default=None)
     coord_run_parser.add_argument("--tmux-session", default=None)
@@ -190,8 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     handoff_parser.add_argument(
         "--workstream",
-        default=DEFAULT_WORKSTREAM,
-        help=f"Coordinator workstream name (default: {DEFAULT_WORKSTREAM}).",
+        default=None,
+        help=_WORKSTREAM_HELP,
     )
     prompt_group = handoff_parser.add_mutually_exclusive_group()
     prompt_group.add_argument("--prompt", default=None, help="Short successor prompt text.")
@@ -258,6 +263,7 @@ def _format_config_text(config: Config) -> str:
     data = config.to_dict()
     lines = [
         f"config_path: {data['config_path'] or '(none)'}",
+        f"ignored_config_path: {data['ignored_config_path'] or '(none)'}",
         f"capture_root: {data['capture_root']}",
         f"state_root: {data['state_root']}",
     ]
@@ -296,6 +302,8 @@ def _format_baton_text(baton: Mapping[str, object]) -> str:
         bits.append(f"session={baton['session_id']}")
     if baton["pending_prompt"]:
         bits.append("pending_prompt=yes")
+    if baton["start_dir"]:
+        bits.append(f"start_dir={baton['start_dir']}")
     return " ".join(bits) + "\n"
 
 
@@ -304,10 +312,12 @@ def _format_status_text(status: Mapping[str, object]) -> str:
     historical_sessions = status["historical_sessions"]
     batons = status["coordinator_batons"]
     handoffs = status["handoffs"]
+    damaged = status["damaged_workstreams"]
     assert isinstance(active_sessions, list)
     assert isinstance(historical_sessions, list)
     assert isinstance(batons, list)
     assert isinstance(handoffs, list)
+    assert isinstance(damaged, list)
 
     lines = [
         f"capture_root: {status['capture_root']}",
@@ -319,6 +329,9 @@ def _format_status_text(status: Mapping[str, object]) -> str:
             lines.append("  " + _format_baton_text(b).rstrip())
     else:
         lines.append("  (none)")
+    if damaged:
+        lines.append(f"damaged_workstreams ({len(damaged)}):")
+        lines.extend(f"  {d['error']}" for d in damaged)
     lines.append(f"active_sessions ({len(active_sessions)}):")
     if active_sessions:
         for s in active_sessions:
@@ -402,13 +415,11 @@ def _format_handoff_result_text(result: Mapping[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _read_prompt_file(raw_path: str, cwd: Path) -> str:
+def _read_prompt_file(raw_path: str, cwd: Path, env: Mapping[str, str]) -> str:
     text_path = raw_path.strip()
     if not text_path:
         raise PortulaError("--prompt-file: expected a non-empty path")
-    candidate = Path(text_path).expanduser()
-    if not candidate.is_absolute():
-        candidate = cwd / candidate
+    candidate = cwd / expand_home(text_path, env)
     refuse_symlink(candidate, label="prompt-file")
     if not candidate.exists():
         raise PortulaError(f"--prompt-file: file not found: {candidate}")
@@ -422,7 +433,10 @@ def _read_prompt_file(raw_path: str, cwd: Path) -> str:
 
 def _working_directory(env: Mapping[str, str]) -> Path:
     """Keep the shell's logical cwd when it identifies the actual directory."""
-    physical = Path.cwd()
+    try:
+        physical = Path.cwd()
+    except OSError as exc:
+        raise PortulaError(f"the current folder no longer exists or cannot be read: {exc}") from exc
     logical = Path(env.get("PWD", ""))
     if logical.is_absolute():
         try:
@@ -490,6 +504,18 @@ def main(
             env=env_map,
         )
         store = BatonStore(config.roots)
+        notices: list[str] = []
+        if args.command in ("status", "coord", "attach", "handoff"):
+            notices.extend(old_store_notices(config, env=env_map))
+        if config.ignored_config_path is not None and args.config is None and args.command in (
+            "config", "coord", "handoff",
+        ):
+            notices.append(
+                f"{config.ignored_config_path} is not read: settings come from the user's "
+                "portula.toml, or from the file given with --config"
+            )
+        for notice in notices:
+            err_stream.write(f"portula: note: {notice}\n")
 
         if args.command == "config" and args.config_command == "show":
             if args.as_json:
@@ -499,18 +525,21 @@ def main(
             return 0
 
         if args.command == "status":
-            status = store.status()
+            status = {**store.status(), "notices": notices}
             if args.as_json:
                 _write_json(out_stream, status)
             else:
                 out_stream.write(_format_status_text(status))
             return 0
 
+        workstream = resolve_workstream(
+            args.workstream, store=store, config=config, env=env_map, action=args.command
+        )
         if args.command == "coord":
             result = coord_start(
                 store=store,
                 config=config,
-                workstream=args.workstream,
+                workstream=workstream,
                 host=args.host,
                 prompt=args.prompt,
                 no_attach=args.no_attach,
@@ -529,10 +558,9 @@ def main(
             result = coord_attach(
                 store=store,
                 config=config,
-                workstream=args.workstream,
+                workstream=workstream.name,
                 no_loop=args.no_loop,
                 print_only=args.as_json or args.print_command,
-                cwd=start_dir,
                 env=env_map,
             )
             if args.as_json:
@@ -548,7 +576,7 @@ def main(
             if args.tmux_socket is not None and args.tmux_session is not None:
                 tmux_target = resolve_tmux_target(
                     state_root=config.roots.state_root,
-                    workstream=args.workstream,
+                    workstream=workstream.name,
                     env=env_map,
                     action="_coord-run",
                 )
@@ -557,8 +585,7 @@ def main(
             result = run_coord_loop(
                 store=store,
                 config=config,
-                workstream=args.workstream,
-                cwd=start_dir,
+                workstream=workstream.name,
                 env=env_map,
                 loop=not args.no_loop,
                 now=args.now,
@@ -587,7 +614,7 @@ def main(
                 result = handoff_check(
                     store=store,
                     config=config,
-                    workstream=args.workstream,
+                    workstream=workstream.name,
                     expected_generation=args.expected_generation,
                     force=args.force,
                     cwd=start_dir,
@@ -616,7 +643,7 @@ def main(
                     )
                 result = handoff_release(
                     store=store,
-                    workstream=args.workstream,
+                    workstream=workstream.name,
                     expected_generation=args.expected_generation,
                     reason=args.reason,
                     env=env_map,
@@ -632,14 +659,14 @@ def main(
                 return 0
 
             prompt_text = (
-                _read_prompt_file(args.prompt_file, start_dir)
+                _read_prompt_file(args.prompt_file, start_dir, env_map)
                 if args.prompt_file is not None
                 else args.prompt
             )
             result = handoff_execute(
                 store=store,
                 config=config,
-                workstream=args.workstream,
+                workstream=workstream.name,
                 to_host=args.to,
                 auto=args.auto,
                 prompt=prompt_text,

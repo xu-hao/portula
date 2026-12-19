@@ -15,7 +15,6 @@ DELEGATED_ROLES: tuple[str, ...] = (
 )
 HOSTS: tuple[str, ...] = ("codex", "claude", "agy")
 SESSION_STATUSES: tuple[str, ...] = ("active", "released")
-DEFAULT_WORKSTREAM = "default"
 BATON_STATUSES: tuple[str, ...] = ("pending_launch", "active", "released")
 BATON_LAUNCH_MODES: tuple[str, ...] = ("tmux", "agy-ls", "codex-queue")
 HANDOFF_TRIGGERS: tuple[str, ...] = ("start", "manual", "low-credit", "attach-override")
