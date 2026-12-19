@@ -5,6 +5,7 @@ from pathlib import Path
 import pwd
 import shutil
 import sys
+import tempfile
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -100,7 +101,7 @@ sys.addaudithook(_audit)
 def private_home(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
-    """Give every test its own HOME and XDG folders, and fail it if it reaches for the real ones."""
+    """Give every test its own HOME, XDG, and temporary folders, and fail it if it reaches for the real HOME."""
     global _active_tmp
     for name in list(os.environ):
         if name.startswith(_STRIP_PREFIXES):
@@ -115,6 +116,10 @@ def private_home(
         ("XDG_CACHE_HOME", ".cache"),
     ):
         monkeypatch.setenv(name, str(home / sub))
+    temporary = tmp_path / "_tmp"
+    temporary.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temporary))
+    monkeypatch.setattr(tempfile, "tempdir", None)  # gettempdir() caches its first answer
     _violations.clear()
     _active_tmp = tmp_path_factory.getbasetemp()
     try:
