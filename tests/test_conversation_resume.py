@@ -627,3 +627,72 @@ def test_a_store_held_by_another_sqlite_writer_is_given_up_within_the_hook_limit
         holder.wait()
     assert (code, json.loads(out), err) == (0, {}, "")
     assert elapsed < 10  # the hook limit is 2 seconds; the SQLite wait used to be 30
+
+
+# --- handoff to a conversation of another workstream ------------------------------------------
+
+
+def handoff_rows(repo: Path) -> int:
+    import sqlite3
+
+    with sqlite3.connect(str(store_for(repo).db_path)) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM coordinator_handoffs").fetchone()[0])
+
+
+@pytest.mark.parametrize("how", ["open", "earlier"])
+def test_a_handoff_to_another_workstreams_conversation_is_refused_and_changes_nothing(
+    repo: Path, pane: Pane, how: str
+) -> None:
+    host = "claude"
+    env_ops = start_baton(repo, workstream="ops", host=host)
+    pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
+    if how == "earlier":
+        store_for(repo).handoff_baton(workstream="ops", to_host="codex")
+    env_other = start_baton(repo, workstream="other", host=host)
+    before, rows = baton_in(repo, "other"), handoff_rows(repo)
+    ((code, out, err),) = pane.run(
+        env_other,
+        Pane.portula("handoff", "--to", "codex", "--resume-session-id", "conv-1", "--prompt", "Continue."),
+        cwd=repo,
+    )
+    assert code != 0
+    assert "conv-1" in err and "'ops'" in err and "--resume-session-id" in err
+    assert baton_in(repo, "other") == before
+    assert handoff_rows(repo) == rows
+
+
+def test_a_handoff_back_to_a_conversation_this_workstream_held_still_works(repo: Path, pane: Pane) -> None:
+    host = "claude"
+    env_ops = start_baton(repo, workstream="ops", host=host)
+    pane.run(env_ops, hook_step(host, "conv-1"), cwd=repo)
+    store = store_for(repo)
+    store.handoff_baton(workstream="ops", to_host="codex")
+    env_codex = coord.build_baton_env_vars(baton_in(repo, "ops"), state_root=store.roots.state_root)
+    ((code, out, err),) = pane.run(
+        env_codex,
+        Pane.portula("handoff", "--to", host, "--resume-session-id", "conv-1"),
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    assert baton_in(repo, "ops")["session_id"] == "conv-1"
+
+
+def test_a_pre_create_for_another_workstreams_conversation_queues_nothing(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portula.validation import PortulaError
+
+    store_for(repo).start_baton(
+        workstream="ops", host="claude", start_dir=repo, status="active", session_id="conv-1"
+    )
+    start_baton(repo, workstream="other", host="claude")
+    queued: list[object] = []
+    terminal = {k: v for k, v in os.environ.items() if not k.startswith("PORTULA_")}
+    monkeypatch.setattr(coord, "codex_runs_alone", lambda env: False)
+    monkeypatch.setattr(coord, "precreate_codex_queue", lambda **kwargs: queued.append(kwargs))
+    with pytest.raises(PortulaError, match="conv-1"):
+        coord.handoff_execute(
+            store=store_for(repo), config=load_config(start_dir=repo), workstream="other", to_host="codex",
+            prompt="Continue.", resume_session_id="conv-1", pre_create=True, cwd=repo, env=terminal,
+        )
+    assert queued == []
