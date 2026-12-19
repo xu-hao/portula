@@ -7,8 +7,9 @@ host by relaunching it in the same pane with a short successor prompt. With the
 optional agroute router installed, it picks the host from the router's quota
 snapshot and can hand off automatically when the active host runs low.
 
-- **Stdlib-only** Python 3.11+ package and console command `portula`; SQLite state
-  shared by a repository's worktrees.
+- **Stdlib-only** Python 3.11+ package and console command `portula`; one private
+  SQLite store for the user, so a workstream can span repositories and several can run
+  side by side.
 - **Plugin** for all three hosts with a `session-start` hook (plus Antigravity
   `pre-invocation`) that tells a session its role and baton state, and one skill,
   `coordinator-handoff`, for low-credit handoff at clean turn boundaries.
@@ -28,8 +29,9 @@ Detach with `Ctrl+] d`, return with `portula attach`, and inspect every workstre
 with `portula status`. With a quota command available, `portula handoff --check`
 and `portula handoff --auto` decide from host headroom, hysteresis, and cooldown.
 
-portula keeps its own state and ignores coordinator state written by agrein; see
-[the CLI reference](docs/cli.md#state-from-agrein).
+portula keeps its own state in `${XDG_STATE_HOME:-~/.local/state}/portula/`. It does not
+import state from [portula 0.1.0](docs/cli.md#state-from-portula-010) or
+[agrein](docs/cli.md#state-from-agrein).
 
 ## Documentation
 

@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** one workstream can span several repositories. portula keeps one private
+  store for the user, `${XDG_STATE_HOME:-~/.local/state}/portula/`, instead of one in
+  each repository, so `coord`, `attach`, `handoff`, and `status` act on the same batons
+  from any folder (#7).
+  - Without `--workstream`, the name is the repository's name instead of `default`, or a
+    coordinator's own workstream inside its session. portula asks for a name outside a
+    repository and when the name is taken by a workstream started elsewhere.
+  - The start folder is recorded with the baton (`start_dir` and `start_repository` in
+    JSON), and every holder starts there. If it is gone, portula reports it and starts
+    nothing.
+  - Settings come from `${XDG_CONFIG_HOME:-~/.config}/portula/portula.toml`, or from
+    `--config`. A repository's `portula.toml` or `[tool.portula]` is reported but no
+    longer read.
+  - One tmux server runs every workstream. The status bar shows the workstream first.
+  - The `session-start` hook treats only the session that `portula coord` launched as the
+    coordinator, also after `/clear` or `/new`. An agent that the coordinator starts
+    inherits its environment but is not a coordinator, and cannot hand off or release the
+    baton. Agents are recognized by the program names `claude`, `codex`, and `agy`, so a
+    launcher that uses another name, or a host that starts a worker under its own name,
+    can be misread. Ordinary sessions are not recorded and get no context.
+  - Codex coordinators run with `--no-daemon`, where that Codex has it, because Codex's
+    shared background server mixes the environments of different terminals.
+    `portula handoff --to codex --pre-create` then leaves the prompt to the pane instead of
+    using `codex queue`, which needs that server.
+  - A process that has a coordinator's environment but does not run in its pane cannot hand
+    off or release the baton.
+  - State from portula 0.1.0 is not imported or changed. While a repository's old store
+    holds an open baton, portula prints the command that releases it.
+  - The quota command for `portula handoff --check` and `--auto` runs in the workstream's
+    start folder instead of the current one.
+- Concurrent `portula coord` calls for one workstream start one coordinator and re-attach
+  the others, and starting one workstream no longer waits for another.
+- `portula coord --force-new` replaces a damaged workstream record without touching other
+  workstreams.
+- `portula status --json` adds `damaged_workstreams` and `notices`, and
+  `portula config show --json` adds `ignored_config_path`.
+
+### Fixed
+
+- Two workstreams such as `a.b` and `a_b-2e7336dc` no longer share a tmux session, where
+  starting one ended the other. portula also checks that a session belongs to the
+  workstream before it attaches to, reuses, or ends it (#7).
+- `portula handoff` works in a Claude Code coordinator after `/clear` (#7).
+- A state directory that cannot be written is reported instead of ending in a traceback,
+  and the error for a symlinked one names `--state-dir` (#7).
+- A first command that failed, such as `portula handoff --release` without a baton, no
+  longer leaves a store that every later command fails to read (#7).
+- A repository that Git cannot read, or a missing `git`, is reported instead of being
+  treated as a folder outside any repository (#7).
+
 ## 0.1.0 (2026-12-18)
 
 ### Fixed

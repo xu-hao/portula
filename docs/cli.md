@@ -5,36 +5,95 @@ third-party runtime dependencies). It needs Linux and `tmux`.
 
 ## Durable state
 
-By default, every linked `git worktree` of a repository shares one SQLite store at
-`<git-common-dir>/portula/portula.sqlite3`, anchored by
-`<git-common-dir>/portula-project.json` and `<state_root>/store.json`. Outside a Git
-repository, state defaults to `<cwd>/.portula/portula.sqlite3`, with local identity
-`<cwd>/.portula/portula-project.json`.
+portula keeps one SQLite store for the user, at
+`${XDG_STATE_HOME:-~/.local/state}/portula/portula.sqlite3`. It holds every
+workstream, whatever repository it was started in, so a workstream name means the same
+workstream in every folder. An empty or relative `XDG_STATE_HOME` is ignored, and `~`
+is always the caller's `HOME`; without an absolute `HOME`, portula asks for
+`--state-dir`.
 
 Override the state root with `--state-dir PATH`, `PORTULA_STATE_DIR`, or `state_dir`
 in the configuration (precedence: CLI flag > environment variable > configuration >
-default). Symlinks (including those in a linked worktree's `gitdir:` and `commondir`
-paths, in `GIT_DIR` or `GIT_COMMON_DIR` overrides, and in ancestors of the state
-directory), unrelated non-empty directories, unclaimed databases, and stores belonging
-to another project are rejected fail-closed. First use and store claiming serialize on
-`store.lock` before the project identity lock, so concurrent initialization waits and
-foreign projects cannot share an override. Read-only commands such as `portula status`
-never create a missing store.
+default). A different state root is a separate set of workstreams with its own tmux
+server.
+
+The state root is created with mode `0700` and every file in it with `0600`. portula
+refuses, without changing anything:
+
+- a symlink at the state root, in any folder above it, or at one of its files (if a
+  folder such as `~/.local/state` is a symlink, name the real one with `--state-dir` or
+  `PORTULA_STATE_DIR`);
+- a state root that another user owns, or that its group or others can write to (run
+  `chmod 700` on it if its contents are yours);
+- an unrelated non-empty directory, or a database without portula's `store.json`.
+
+First use serializes on `store.lock`, so several processes can create the store at
+once. A command that cannot get that lock within 30 seconds exits with an error.
+Read-only commands such as `portula status` never create a missing store.
+
+A damaged workstream record is listed by `portula status` under `damaged_workstreams` and
+stops only commands for that workstream. To recover it, run
+`portula coord --workstream NAME --force-new` in the folder the workstream should use from
+now on. That replaces the damaged record, ends the workstream's tmux session if there is
+one, and continues after the last generation in the handoff log, so an earlier
+coordinator cannot act on the new baton. No other workstream changes.
 
 The store holds three tables:
 
 - `coordinator_baton`: one row per workstream (`workstream`, `generation`, `host`,
   `session_id`, `launch_mode`, `status`, `pending_prompt`, `reason`, `previous_host`,
-  `previous_session_id`, `last_handoff_at`, `created_at`, `updated_at`).
+  `previous_session_id`, `last_handoff_at`, `created_at`, `updated_at`, `start_dir`,
+  `start_repository`).
 - `coordinator_handoffs`: the append-only handoff log of every `start`, `manual`,
   `low-credit`, and `attach-override` transition.
-- `sessions`: host sessions recorded by the `session-start` hook (`host`,
+- `sessions`: coordinator and delegated sessions recorded by the `session-start` hook (`host`,
   `session_id`, `role`, `status`), used to check who may hand off or release a baton
   and to release the outgoing coordinator's row on handoff. A baton leaving a
   coordinator session (handoff, release, or `--force-new` override) also records when
   in an internal `baton_released_at` column, which `portula status` does not show. A
   database from an older release gains the column in place on its first write, with
   every already released coordinator row marked.
+
+### Workstreams, names, and start folders
+
+A workstream is a group of related work with exactly one coordinator. It can span
+repositories, and several workstreams can run side by side, each with its own baton and
+tmux session.
+
+- **Name.** `--workstream NAME` selects a workstream from any folder, inside or outside
+  a repository. Names are case-sensitive and match exactly. Without `--workstream`,
+  a command inside a coordinator acts on that coordinator's own workstream; anywhere
+  else the name is the repository's: the folder that holds its `.git` (or the bare
+  repository's name without `.git`), which is the same in all its linked worktrees.
+- **When the name is required.** portula asks for `--workstream NAME` outside a
+  repository, when the repository's name cannot be a workstream name (for example, it
+  contains a space), and when an open workstream of that name was started outside this
+  repository. Once that workstream is released, the name is free again.
+- **Start folder.** `portula coord` records the folder it starts a new baton from. The
+  coordinator and every successor start there, wherever `attach`, `coord`, or `handoff`
+  is run from. Only a new baton (after a release, or with `--force-new`) changes it.
+- **Missing start folder.** If the folder was deleted, moved, replaced by a symlink, or
+  was a worktree that has been removed, starting a session and handing off exit with an
+  error and change nothing; portula never picks another folder. Restore the folder, or
+  run `portula coord --workstream NAME --force-new` in the folder to use from now on.
+  Attaching to a session that is still running, `--check`, and `--release` keep working.
+
+### State from portula 0.1.0
+
+portula 0.1.0 kept a store in each repository (`<git-common-dir>/portula/`) or folder
+(`.portula/`). It is not imported, changed, or deleted: portula reads a temporary private
+copy of its database, so no file in it changes. A folder without a store in it is ignored. While such a store in the
+current repository still holds an open baton, `coord`, `attach`, `handoff`, and
+`status` print a note with the command that releases it:
+
+```sh
+portula handoff --release --workstream default --state-dir <git-common-dir>/portula
+```
+
+Run it in a plain terminal, exit the old coordinator, and start a new one with
+`portula coord`. A 0.1.0 store that you name with `--state-dir`, `PORTULA_STATE_DIR`, or
+`state_dir` can still be used. Its batons have no start folder, so starting a session
+for one needs `--force-new`.
 
 ### State from agrein
 
@@ -45,12 +104,19 @@ with agrein's. To move a running agrein coordinator, finish or release it with
 `agrein handoff --release`, then start a new baton with `portula coord`; the new
 workstream starts at generation 1.
 
-## Configuration: `portula.toml` or `[tool.portula]`
+## Configuration: `portula.toml`
 
-Place an optional `portula.toml` at the repository root, or a `[tool.portula]` table
-in the repository's `pyproject.toml`, or pass `--config PATH` (a `pyproject.toml`
-path reads its `[tool.portula]` table). `portula.toml` takes precedence over
-`[tool.portula]`; a `pyproject.toml` without `[tool.portula]` is ignored.
+Settings come from one file, because a workstream does not belong to one repository:
+
+1. the file given with `--config PATH`, if any (a `pyproject.toml` path reads its
+   `[tool.portula]` table);
+2. otherwise the user's `${XDG_CONFIG_HOME:-~/.config}/portula/portula.toml`, if it exists;
+3. otherwise the defaults below.
+
+Files are never merged. A repository's `portula.toml` or `[tool.portula]` table, which
+0.1.0 read, is no longer read: `coord`, `handoff`, and `config show` say so when they
+find one. Move its settings to the user's file, or pass it with `--config`. A symlink in
+place of the user's file is refused.
 
 ```toml
 # Optional override (relative paths resolve from the configuration file's directory).
@@ -66,7 +132,7 @@ min_target_headroom_pct = 25.0
 cooldown_seconds = 1800
 ```
 
-In `pyproject.toml` the same keys live under `[tool.portula]` and
+In a `pyproject.toml` given with `--config` the same keys live under `[tool.portula]` and
 `[tool.portula.coord]`. Unknown keys, invalid types, duplicate `host_priority`
 entries, out-of-range percentages (`[0, 100]`), and negative cooldowns fail closed.
 
@@ -74,20 +140,22 @@ entries, out-of-range percentages (`[0, 100]`), and negative cooldowns fail clos
 
 All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `--json`:
 
-- `portula status [--json]` — summarize coordinator batons, active and historical
-  sessions, and the handoff log without creating files.
-- `portula config show [--json]` — show the resolved configuration path, state root,
-  and `[coord]` settings.
+- `portula status [--json]` — summarize every workstream's baton and start folder, active
+  and historical sessions, and the handoff log without creating files. `--json` also has
+  `damaged_workstreams` and `notices` (the notes printed on stderr).
+- `portula config show [--json]` — show the resolved configuration path, any
+  repository file that is ignored, the state root, and the `[coord]` settings.
 - `portula coord [--host {agy,claude,codex}] [--workstream NAME] [--prompt TEXT] [--no-attach] [--force-new] [--json]` —
-  start or re-attach a single-baton coordinator for `workstream` (default
-  `default`) inside its isolated tmux session. Requires `tmux` on `PATH` (fails
+  start or re-attach a single-baton coordinator for the workstream (see
+  [names](#workstreams-names-and-start-folders)) inside its isolated tmux session. Requires `tmux` on `PATH` (fails
   closed otherwise). Re-attaches when an active or pending baton exists (refusing
   a conflicting `--host` or `--prompt` unless `--force-new` is passed); otherwise
   selects the explicit `--host` or the healthiest host from `[coord].quota_cmd`,
   checks the host executable exists, and records a `coordinator_baton` row plus a
   `coordinator_handoffs` entry. It then starts the detached tmux session
   (killing any session left by a replaced or released baton) and attaches this
-  terminal. `--no-attach` starts the session detached and prints the tmux attach
+  terminal. Of several concurrent calls for one workstream, one starts it and the others
+  re-attach. `--no-attach` starts the session detached and prints the tmux attach
   command.
 - `portula attach [--workstream NAME] [--no-loop] [--print-command] [--json]` —
   attach to the workstream's tmux session, recreating it from the persisted
@@ -104,7 +172,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
 - `portula hook {session-start,pre-invocation} [--host {agy,claude,codex}]` — read a
   host hook payload on stdin and print host-native JSON (see below).
 
-Errors print `portula: <message>` on stderr and exit `1`.
+Errors print `portula: <message>` on stderr and exit `1`. Notes print
+`portula: note: <message>` on stderr and do not change the exit status.
 
 ## Single-baton coordinator and automatic handoff
 
@@ -113,7 +182,15 @@ manual handoffs. When you opt into `portula coord`, `portula.sqlite3` tracks one
 alongside an append-only `coordinator_handoffs` audit log. All baton writes run
 inside `BEGIN IMMEDIATE` with compare-and-swap on `expected_generation` (and
 caller `(host, session_id)` validation) so concurrent handoffs fail closed
-without split-brain.
+without split-brain. An agent session that the coordinator started cannot hand off or
+release the baton, although it inherits the coordinator's environment. Neither can any
+other process that has this environment but does not run in the coordinator's pane, such
+as an agent that was detached from it, or a session of a Codex background server that the
+coordinator's child started. Agents are recognized by program name, with the limit
+described under [session hooks](#session-hooks). The coordinator
+still can after `/clear`, and a plain terminal always can. If a host runs its tools in a
+sandbox that hides other processes, portula cannot see which session runs the command and
+goes by the environment and the session ID alone.
 
 ### Isolated tmux session
 
@@ -121,18 +198,21 @@ without split-brain.
 tmux server, never your own:
 
 - **Socket:** `tmux -L portula-<hash>`, where `<hash>` is the first 12 hex digits
-  of the SHA-256 of the resolved state root, so each repository gets its own
-  server. Sessions are named `portula-<workstream>`; characters other than
-  letters, digits, `_`, and `-` become `_` plus a short hash suffix.
+  of the SHA-256 of the resolved state root, so the user has one server with one
+  session per workstream. Sessions are named `portula-<workstream>`. In a name with
+  characters other than letters, digits, `_`, and `-`, those become `_` and `+<hash>` is
+  added, so two workstreams never share a session name. Each session also records its
+  workstream in the tmux option `@portula-workstream`; portula never attaches to, reuses,
+  or kills a session that was not started for the same workstream, and reports it instead.
 - **Config:** `<state-root>/tmux.conf`, rewritten atomically on each launch
   (symlinks are refused; `~/.tmux.conf` is never read or written). It sets
   `tmux-256color` with RGB, extended keys (CSI u where tmux supports it), passthrough,
   focus events, clipboard, mouse, a 10 ms escape time, and 50 000 lines of
   history.
 - **Session starts:** `portula coord` and `portula attach` that need to start a
-  session take an exclusive lock on `<state-root>/coord-start.lock` (mode `0600`,
-  symlinks refused, never deleted), so only one caller per state root starts a
-  session at a time. A caller that cannot get the lock within 20 seconds exits
+  session take an exclusive lock on `<state-root>/coord-start.<session>.lock` (mode
+  `0600`, symlinks refused, never deleted), so only one caller per workstream starts a
+  session at a time and other workstreams never wait. A caller that cannot get the lock within 20 seconds exits
   with an error naming the file; retry it once the other call has finished.
   Attaching to a session that is already running does not take the lock.
 - **Keys:** the prefix is `Ctrl+]` (`Ctrl+] d` detaches, `Ctrl+] Ctrl+]` sends a
@@ -140,13 +220,14 @@ tmux server, never your own:
   `TMUX_PANE` are removed before running tmux, so `portula coord` and
   `portula attach` also work from inside another tmux session.
 - **Status bar:** a top bar shows
-  `[portula coord] <repo> · ws:<workstream> · gen:<N> · <host>` and
+  `[portula coord] ws:<workstream> · <folder> · gen:<N> · <host>` (the folder is the start
+  folder's repository or worktree) and
   `detach: Ctrl+] d`, updated each time the pane launches a host. `#` and `%`
   in repository or workstream names are escaped, so they render literally
   instead of expanding as tmux formats or dates.
 - **Environment:** the pane receives the environment of the `portula coord` or
   `portula attach` call that starts its session (except `TMUX`, `TMUX_PANE`,
-  `TERM*`, and host session IDs), even when the repository's tmux server is
+  `TERM*`, and host session IDs), even when the tmux server is
   already running, so `claude`, `codex`, and `agy` resolve from the same `PATH`.
   It is handed over in a private (`0600`) file in the state root, which the pane
   deletes as it starts; values are never passed as tmux arguments, where other
@@ -179,9 +260,16 @@ visible top-level `systemMessage`. Every baton launches with
   and later resumes with `claude --resume <uuid> -n ...`, so the prompt box and
   the `/resume` picker show the managed coordinator. `--pre-create` is a no-op
   for Claude (`pre_created = false`) because the pane launches it directly.
-- **Codex (`codex`):** launches via `codex [prompt]` or resumes an existing
-  session via `codex resume <session_id> [prompt]`. With `--pre-create` and
-  `--resume-session-id`, wakes the existing thread with
+- **Codex (`codex`):** launches via `codex --no-daemon [prompt]` or resumes an existing
+  session via `codex resume --no-daemon <session_id> [prompt]`. By default Codex
+  terminals share one background server, which runs the hooks and tools of all of them
+  with the environment of the terminal that started it. A coordinator there could get
+  another workstream's environment, and portula could not tell it from other sessions.
+  portula looks for the option in `codex --help` at each launch and leaves it out for an
+  older Codex without it. `--pre-create` uses `codex queue`, which needs the shared
+  server, so it is skipped (`pre_created = false`) and the pane delivers the prompt
+  itself. Only for a Codex without `--no-daemon` does `--pre-create` with
+  `--resume-session-id` run
   `codex queue --thread <session_id> --message <prompt> --resume`.
 - **Antigravity (`agy`):** launches interactively via `agy -i=<prompt>` (or
   `agy`) and re-attaches via `agy -r <session_id>` (appending `-i=<prompt>`
@@ -196,7 +284,10 @@ visible top-level `systemMessage`. Every baton launches with
 and `portula handoff --to` never invoke a quota command. When `--auto`, `--check`,
 or implicit host selection runs, `portula` invokes `[coord].quota_cmd` (or
 auto-detected `agr usage show --json` when on `PATH`) and strictly validates
-`agroute-usage-snapshot-v1`:
+`agroute-usage-snapshot-v1`. For `--auto` and `--check` the command runs in the
+workstream's start folder, so the answer does not depend on where you run portula; if that
+folder is gone, and when `portula coord` chooses a host for a new baton, it runs in the
+current folder:
 
 - The active host is low-credit when `eligible_as_host_native` is `false` or
   `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
@@ -217,21 +308,39 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
 (`hooks/hooks.json`) and `session-start` plus `pre-invocation` for Antigravity
 (`hooks.json`). There are no tool-call hooks.
 
-- **`session-start`** records the host session in `sessions` (role from
-  `PORTULA_ROLE`, default `workstream-coordinator`) when the directory is a Git
-  repository, a configuration file exists, a store already exists, or a state
-  directory is set explicitly. It returns `portula: role=<role>` as session context
-  and, inside a managed coordinator, appends `portula coord: managed coordinator
-  workstream=<ws> generation=<N> host=<host>` (also shown to Claude Code users as a
-  visible message). For Claude Code and Codex it appends `PORTULA_SESSION_ID` and
-  `PORTULA_ROLE` to `CLAUDE_ENV_FILE` when the host provides one. A resumed
-  coordinator session is marked active again, unless its baton has left it (it handed
-  off, released, or was overridden) and it has not been handed the baton again: it then
-  stays released, even after later coordinators have used the workstream. Recorded
-  delegated roles are never promoted.
+- **`session-start`** acts on two kinds of session and records them in `sessions`:
+  - *Coordinators*, which only `portula coord` creates: the session runs in the host
+    process that `portula coord` launched for an open baton of the same generation and
+    host, or an open baton names its session ID. The hook finds that process by going up
+    from its own in `/proc`, so a new session in the same process (`/clear` in Claude
+    Code, `/new` in Codex) is still the coordinator, and an agent that the coordinator
+    starts is not, whichever of them starts first. Agents are told apart by the program
+    names `claude`, `codex`, and `agy`, which has a limit: an agent started through a
+    launcher that runs it under another name can be taken for the coordinator, and a host
+    that starts a worker process under its own name can be taken for such an agent, so
+    that the coordinator gets no role and cannot hand off. A plain terminal still can. After `/clear` the baton keeps the
+    session ID that Claude Code was launched with, so if the pane exits,
+    `portula attach` resumes that earlier conversation. The hook returns `portula: role=workstream-coordinator;
+    portula coord: managed coordinator workstream=<ws> generation=<N> host=<host>` as
+    session context (the second part is also shown to Claude Code users as a visible
+    message). A coordinator resumed after its baton left it (it handed off, released, or
+    was overridden) is no longer one, unless it was handed the baton again.
+  - *Delegated sessions*, started with `PORTULA_ROLE` set to `epic-coordinator`,
+    `leaf-worker`, or `reviewer`. The hook returns `portula: role=<role>`. A recorded
+    delegated role is never promoted.
+
+  Any other session is ordinary: it is not recorded, gets no context, and never creates
+  the store. For Claude Code and Codex the hook appends `PORTULA_SESSION_ID`, and
+  `PORTULA_ROLE` if the session has a role, to `CLAUDE_ENV_FILE` when the host provides
+  one, so that `portula handoff` can refuse a session that does not hold the baton.
 - **`pre-invocation`** (Antigravity only) re-injects the same context on the first
   invocation of a turn for known sessions, at most once per change, tracking what it
   sent in `<artifact-dir>/scratch/.portula_hook_state.json`.
+
+Codex runs a plugin's hooks only after you trust them: open `/hooks` in Codex and
+approve portula's, again after an update changes them. Until then a Codex coordinator
+runs and can hand off, but it is not told its role, workstream, or generation, and its
+session is not recorded in `portula status`.
 
 The host is taken from `--host` or inferred from the payload, the recorded
 sessions, and the environment. Hooks fail open: malformed input or any error prints

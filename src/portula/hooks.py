@@ -9,11 +9,13 @@ import os
 from pathlib import Path
 import re
 
-from .config import Config, load_config
+from .config import load_config
 from .files import atomic_write
+from .process import launch_origin
 from .state import _check_non_symlink_path
 from .store import BatonStore
 from .validation import (
+    DELEGATED_ROLES,
     ROLES,
     PortulaError,
     normalize_generation,
@@ -177,8 +179,8 @@ def format_role_summary(session: Mapping[str, object]) -> str:
     return f"portula: role={session['role']}"
 
 
-def managed_coord_summary(env: Mapping[str, str]) -> str | None:
-    """Describe the ``portula coord`` baton a managed TUI holds, or ``None`` when unmanaged."""
+def managed_baton(store: BatonStore, env: Mapping[str, str]) -> dict[str, object] | None:
+    """Return the open baton this process was launched for by ``portula coord``, if it still is."""
     if env.get("PORTULA_COORD_MANAGED") != "1":
         return None
     try:
@@ -187,9 +189,46 @@ def managed_coord_summary(env: Mapping[str, str]) -> str | None:
         baton_host = normalize_host(env.get("PORTULA_HOST"))
     except (PortulaError, ValueError):
         return None
+    baton = store.get_baton(workstream)
+    if baton is None or baton["status"] == "released":
+        return None
+    return baton if (baton["generation"], baton["host"]) == (generation, baton_host) else None
+
+
+def _coordinated_baton(
+    store: BatonStore,
+    host: str,
+    session_id: str,
+    *,
+    env: Mapping[str, str],
+) -> tuple[bool, dict[str, object] | None]:
+    """Return whether this session is a coordinator, and the managed baton it runs under.
+
+    Only ``portula coord`` makes a coordinator: an open baton names the session, or the session
+    runs in the very host process that was launched for an open baton. Its environment alone
+    proves nothing, because every session the coordinator starts inherits it.
+    """
+    managed = managed_baton(store, env)
+    if (
+        managed is not None
+        and managed["host"] == host
+        and (
+            managed["session_id"] == session_id
+            or launch_origin(str(managed["workstream"])) == "launched"
+        )
+    ):
+        return True, managed
+    named = any(
+        (b["host"], b["session_id"]) == (host, session_id) and b["status"] != "released"
+        for b in store.list_batons()
+    )
+    return named, None
+
+
+def _managed_summary(baton: Mapping[str, object]) -> str:
     return (
-        f"portula coord: managed coordinator workstream={workstream} "
-        f"generation={generation} host={baton_host}"
+        f"portula coord: managed coordinator workstream={baton['workstream']} "
+        f"generation={baton['generation']} host={baton['host']}"
     )
 
 
@@ -220,12 +259,12 @@ def _read_json_dict(path: Path) -> dict[str, object] | None:
 def _append_claude_env(
     env_map: Mapping[str, str],
     session_id: str,
-    role: str,
+    role: str | None,
     *,
     base_dir: Path,
 ) -> None:
     env_file = env_map.get("CLAUDE_ENV_FILE")
-    if not env_file or not env_file.strip() or role not in ROLES:
+    if not env_file or not env_file.strip() or role not in (None, *ROLES):
         return
     if not _SAFE_ENV_SESSION_RE.fullmatch(session_id):
         return
@@ -235,7 +274,9 @@ def _append_claude_env(
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as handle:
-            handle.write(f"export PORTULA_SESSION_ID={session_id}\nexport PORTULA_ROLE={role}\n")
+            handle.write(f"export PORTULA_SESSION_ID={session_id}\n")
+            if role is not None:
+                handle.write(f"export PORTULA_ROLE={role}\n")
     except OSError:
         return
 
@@ -257,12 +298,10 @@ def _context_output(host: str, event_name: str, summary: str, *, managed: str | 
 
 
 def _handle_session_start(
-    config: Config,
     store: BatonStore,
     host: str,
     payload: Mapping[str, object],
     *,
-    explicit_state_dir: bool,
     base_dir: Path,
     env: Mapping[str, str],
     now: str | None,
@@ -271,12 +310,17 @@ def _handle_session_start(
     if sid is None:
         return {}
 
-    existing = store.get_session(host=host, session_id=sid) if store.db_path.exists() else None
-    if existing is not None:
-        if existing["status"] == "active" or existing["role"] != "workstream-coordinator":
-            # Delegated roles are never promoted or reactivated on resume.
-            session = existing
-        else:
+    raw_role = (env.get("PORTULA_ROLE") or "").strip()
+    env_role = normalize_role(raw_role, field="PORTULA_ROLE") if raw_role else None
+    session = store.get_session(host=host, session_id=sid)
+    managed: dict[str, object] | None = None
+    if session is not None and session["role"] != "workstream-coordinator":
+        pass  # Delegated roles are never promoted or reactivated on resume.
+    elif session is None and env_role in DELEGATED_ROLES:
+        session = store.register_session(host=host, session_id=sid, role=str(env_role), now=now)
+    else:
+        coordinates, managed = _coordinated_baton(store, host, sid, env=env)
+        if coordinates and (session is None or session["status"] != "active"):
             # A coordinator whose baton left it stays released unless it was handed the baton again.
             session = store.register_session(
                 host=host,
@@ -285,27 +329,19 @@ def _handle_session_start(
                 unless_baton_superseded=True,
                 now=now,
             )
-    else:
-        should_init = (
-            config.roots.git_common_dir is not None
-            or config.config_path is not None
-            or config.roots.database_path.exists()
-            or explicit_state_dir
-        )
-        if not should_init:
+        if not coordinates or session is None or session["status"] != "active":
+            # An ordinary session has no role. Its ID still lets `portula handoff` refuse it.
+            if host in ("claude", "codex"):
+                _append_claude_env(env, sid, None, base_dir=base_dir)
             return {}
-        env_role = env.get("PORTULA_ROLE")
-        role = (
-            normalize_role(env_role, field="PORTULA_ROLE")
-            if env_role and env_role.strip()
-            else "workstream-coordinator"
-        )
-        session = store.register_session(host=host, session_id=sid, role=role, now=now)
 
     if host in ("claude", "codex"):
         _append_claude_env(env, sid, str(session["role"]), base_dir=base_dir)
     return _context_output(
-        host, "SessionStart", format_role_summary(session), managed=managed_coord_summary(env)
+        host,
+        "SessionStart",
+        format_role_summary(session),
+        managed=_managed_summary(managed) if managed is not None else None,
     )
 
 
@@ -323,13 +359,17 @@ def _handle_pre_invocation(
     if type(inv_num) is not int or inv_num != 0:
         return {}
     sid = extract_session_id(payload)
-    if sid is None or not store.db_path.exists():
+    if sid is None:
         return {}
     session = store.get_session(host="agy", session_id=sid)
     if session is None:
         return {}
-
-    managed = managed_coord_summary(env)
+    managed: str | None = None
+    if session["role"] == "workstream-coordinator":
+        coordinates, baton = _coordinated_baton(store, host, sid, env=env)
+        if not coordinates or session["status"] != "active":
+            return {}
+        managed = _managed_summary(baton) if baton is not None else None
     digest_input = json.dumps(
         [sid, session["role"], session["status"], managed],
         separators=(",", ":"),
@@ -421,15 +461,12 @@ def run_hook(
         )
         store = BatonStore(config.roots)
         eff_host = infer_host(host, payload, env=env_map, store=store)
-        explicit_state_dir = state_dir is not None or bool((env_map.get("PORTULA_STATE_DIR") or "").strip())
 
         if event == "session-start":
             return _handle_session_start(
-                config,
                 store,
                 eff_host,
                 payload,
-                explicit_state_dir=explicit_state_dir,
                 base_dir=start_dir,
                 env=env_map,
                 now=now,
@@ -445,6 +482,6 @@ __all__ = [
     "extract_session_id",
     "format_role_summary",
     "infer_host",
-    "managed_coord_summary",
+    "managed_baton",
     "run_hook",
 ]

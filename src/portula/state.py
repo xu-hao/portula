@@ -1,4 +1,4 @@
-"""Worktree-aware project capture roots and durable state store identity."""
+"""The user's durable state store, and the repository a command runs from."""
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
@@ -8,26 +8,26 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
+import stat
 import subprocess
+import time
 from typing import TypeVar
 
 from .files import atomic_write, refuse_symlink
 from .validation import PortulaError
 
-PROJECT_FORMAT = "portula-project-v1"
-STORE_FORMAT = "portula-store-v1"
+STORE_FORMAT = "portula-store-v2"
+# portula 0.1.0 kept one store per project and recorded the project's identity in it.
+PROJECT_STORE_FORMAT = "portula-store-v1"
 DATABASE_NAME = "portula.sqlite3"
-COORD_START_LOCK_NAME = "coord-start.lock"
+LOCK_TIMEOUT = 30.0
+_LOCK_POLL = 0.05
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _T = TypeVar("_T")
 
 # Lock files may exist in an unclaimed store, but are not evidence that a directory is a store.
-_LOCK_ENTRIES: frozenset[str] = frozenset(
-    {"portula-project.lock", "store.lock", COORD_START_LOCK_NAME}
-)
-
-KNOWN_STORE_ENTRIES: frozenset[str] = frozenset(
+_LOCK_NAME_RE = re.compile(r"portula-project\.lock|store\.lock|coord-start(?:\.portula-[A-Za-z0-9_+-]+)?\.lock")
+_STORE_ENTRIES: frozenset[str] = frozenset(
     {
         DATABASE_NAME,
         f"{DATABASE_NAME}-wal",
@@ -35,24 +35,32 @@ KNOWN_STORE_ENTRIES: frozenset[str] = frozenset(
         f"{DATABASE_NAME}-journal",
         "store.json",
         "portula-project.json",
-        *_LOCK_ENTRIES,
     }
 )
 
 
 @dataclass
 class StateRoots:
-    """Resolved project capture root, state root, and project identity files."""
+    """The state root, and the project folder and repository the command runs from."""
 
     capture_root: Path
     state_root: Path
-    identity_path: Path
-    project_identity: str
     git_common_dir: Path | None
+    # The default root is always portula's own; any other may be a 0.1.0 store (see _check_private).
+    is_default: bool = False
+    # Why the repository could not be determined; raised only by what needs to know it.
+    project_error: PortulaError | None = None
+    lock_timeout: float = LOCK_TIMEOUT
 
     @property
     def database_path(self) -> Path:
         return self.state_root / DATABASE_NAME
+
+    def repository(self) -> Path | None:
+        """Return the Git common directory, ``None`` outside a repository, or raise why it is unknown."""
+        if self.project_error is not None:
+            raise self.project_error
+        return self.git_common_dir
 
 
 def _check_non_symlink_path(raw_path: Path, *, label: str = "state") -> Path:
@@ -83,8 +91,8 @@ def _git_pointer_target(path: Path, *, prefix: str = "") -> Path:
     return _check_non_symlink_path(path.parent / target)
 
 
-def _check_git_indirections(base: Path, git_env: Mapping[str, str]) -> None:
-    """Inspect the paths in Git's metadata files before rev-parse resolves them."""
+def _check_git_indirections(base: Path, git_env: Mapping[str, str]) -> bool:
+    """Inspect the paths in Git's metadata before rev-parse resolves them; return if there is any."""
     if raw_gitdir := git_env.get("GIT_DIR"):
         gitdir = Path(raw_gitdir)
     else:
@@ -93,17 +101,21 @@ def _check_git_indirections(base: Path, git_env: Mapping[str, str]) -> None:
             if gitdir.exists():
                 break
         else:
-            return
+            return False
 
     if gitdir.is_file():
         gitdir = _git_pointer_target(gitdir, prefix="gitdir: ")
     commondir = _check_non_symlink_path(gitdir / "commondir")
     if commondir.is_file():
         _git_pointer_target(commondir)
+    return True
 
 
 def git_path(root: Path, option: str, *, env: Mapping[str, str] | None = None) -> Path | None:
-    """Resolve a path returned by ``git rev-parse <option>`` or return ``None``."""
+    """Resolve a path returned by ``git rev-parse <option>``, or return ``None`` if there is none.
+
+    Raise ``PortulaError`` if Git cannot be run or refuses the repository.
+    """
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", option],
@@ -111,12 +123,14 @@ def git_path(root: Path, option: str, *, env: Mapping[str, str] | None = None) -
             text=True,
             timeout=5,
             check=False,
-            env=env,
+            env={**(os.environ if env is None else env), "LC_ALL": "C"},
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PortulaError(f"state: cannot run git in {root}: {exc}") from exc
     if result.returncode != 0:
-        return None
+        if "not a git repository" in result.stderr or "must be run in a work tree" in result.stderr:
+            return None
+        raise PortulaError(f"state: git cannot read the repository at {root}: {result.stderr.strip()}")
     output = result.stdout.strip()
     if not output:
         return None
@@ -129,8 +143,13 @@ def find_project_roots(
     """Return ``(capture_root, git_common_dir)`` for *start_dir* (default cwd)."""
     base = _check_non_symlink_path(Path(start_dir) if start_dir is not None else Path.cwd())
     git_env = _git_environment(base, env)
-    _check_git_indirections(base, git_env)
-    common = git_path(base, "--git-common-dir", env=git_env)
+    has_metadata = _check_git_indirections(base, git_env)
+    try:
+        common = git_path(base, "--git-common-dir", env=git_env)
+    except PortulaError:
+        if has_metadata:
+            raise
+        common = None
     if common is not None:
         toplevel = git_path(base, "--show-toplevel", env=git_env)
         capture_root = toplevel if toplevel is not None else base
@@ -139,33 +158,87 @@ def find_project_roots(
     return base, None
 
 
+def repository_name(git_common_dir: Path) -> str:
+    """Return the repository's name, which is the same in every one of its linked worktrees."""
+    name = git_common_dir.name
+    if name.startswith("."):  # `<name>/.git`, or a bare repository kept in a hidden folder
+        return git_common_dir.parent.name
+    return name.removesuffix(".git")
+
+
+def expand_home(raw: str, env: Mapping[str, str]) -> Path:
+    """Expand a leading ``~`` from *env*, so a caller's HOME always decides where its state is."""
+    if raw == "~" or raw.startswith("~/"):
+        return _home(env) / raw[2:]
+    return Path(raw).expanduser()
+
+
+def _home(env: Mapping[str, str]) -> Path:
+    home = Path(env.get("HOME") or "")
+    if not home.is_absolute():
+        raise PortulaError("state: HOME is not set to an absolute path; set it or pass --state-dir PATH")
+    return home
+
+
+def user_directory(env: Mapping[str, str], variable: str, fallback: str) -> Path:
+    """Return ``$variable/portula``, ignoring an empty or relative value as the XDG rules require."""
+    base = Path(env.get(variable) or "")
+    return (base if base.is_absolute() else _home(env) / fallback) / "portula"
+
+
+def _make_private_directory(path: Path) -> None:
+    """Create *path* and its missing parents as 0700, whatever the umask allows others."""
+    for component in (*reversed(path.parents), path):
+        if not component.exists():
+            component.mkdir(mode=0o700, exist_ok=True)
+
+
+def _flock(fd: int, operation: int, path: Path, timeout: float) -> None:
+    """Take a lock, giving up after *timeout* so one stuck process cannot hang every command."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise PortulaError(
+                    f"state: timed out after {timeout:g}s waiting for another portula process on {path}"
+                ) from None
+            time.sleep(_LOCK_POLL)
 
 
 @contextmanager
-def store_locked(raw_store: Path, capture_root: Path, *, write: bool = False) -> Iterator[Path]:
+def store_locked(roots: StateRoots, *, write: bool = False) -> Iterator[None]:
     """Lock the store before inspecting it; readers never create directories or locks.
 
-    Writers take this lock before the project identity lock, including when distinct
-    projects race to claim one override. Keep it until SQLite initialization commits.
+    Writers keep the lock until SQLite commits.
     """
-    store = _check_non_symlink_path(raw_store)
-    if capture_root.resolve().is_relative_to(store):
+    store = _check_non_symlink_path(roots.state_root)
+    if not roots.is_default and roots.capture_root.resolve().is_relative_to(store):
         raise PortulaError("state: directory must not equal or contain the project capture root")
-    if write:
-        store.mkdir(parents=True, exist_ok=True)
-    if store.exists() and not store.is_dir():
-        raise PortulaError(f"state: expected a directory at {store}")
     lock_path = store / "store.lock"
-    refuse_symlink(lock_path, label="state")
-    if not write and not lock_path.exists():
-        yield store
+    try:
+        if write:
+            _make_private_directory(store)
+        if store.exists() and not store.is_dir():
+            raise PortulaError(f"state: expected a directory at {store}")
+        refuse_symlink(lock_path, label="state")
+        if not write and not lock_path.exists():
+            fd = None
+        else:
+            flags = os.O_RDWR | os.O_CREAT if write else os.O_RDONLY
+            fd = os.open(lock_path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise PortulaError(f"state: cannot open the store at {store}: {exc}") from exc
+    if fd is None:
+        yield
         return
-    with lock_path.open("a+b" if write else "rb") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        try:
-            yield store
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    try:
+        _flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH, lock_path, roots.lock_timeout)
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -198,65 +271,53 @@ def _consistent_read(
     raise PortulaError("state: lock files kept changing during a read; retry the command")
 
 
-def validate_store_dir(raw_store: Path, capture_root: Path, *, locked: bool = False) -> Path:
-    """Validate *raw_store* as a safe portula state directory and return its resolved path."""
-    if not locked:
-        def read(stack: ExitStack) -> Path:
-            store = stack.enter_context(store_locked(raw_store, capture_root))
-            return validate_store_dir(store, capture_root, locked=True)
+def _check_private(store: Path, *, is_project_store: bool) -> None:
+    """Refuse a store that another user owns or could change."""
+    info = store.stat()
+    if info.st_uid != os.geteuid():
+        raise PortulaError(f"state: {store} belongs to another user")
+    # 0.1.0 created its stores with the umask's mode, often group-writable, and they must stay
+    # usable so that their batons can be released.
+    unsafe = stat.S_IWOTH if is_project_store else stat.S_IWOTH | stat.S_IWGRP
+    if info.st_mode & unsafe:
+        raise PortulaError(
+            f"state: other users can write to {store}; if its contents are yours, run `chmod 700` on it"
+        )
 
-        lock_path = _check_non_symlink_path(raw_store) / "store.lock"
-        with _consistent_read((lock_path,), read) as store:
-            return store
-    store = _check_non_symlink_path(raw_store, label="state")
-    resolved_capture = capture_root.resolve()
-    if resolved_capture.is_relative_to(store):
-        raise PortulaError("state: directory must not equal or contain the project capture root")
+
+def validate_store(roots: StateRoots) -> None:
+    """Check, under ``store_locked``, that the state root is absent, empty, or a safe portula store."""
+    store = _check_non_symlink_path(roots.state_root)
     if not store.exists():
-        return store
+        return
     if not store.is_dir():
         raise PortulaError(f"state: expected a directory at {store}")
-    names = {entry.name for entry in store.iterdir()}
+    try:
+        names = {entry.name for entry in store.iterdir()}
+    except OSError as exc:
+        raise PortulaError(f"state: cannot read {store}: {exc}") from exc
+    locks = {name for name in names if _LOCK_NAME_RE.fullmatch(name)}
     temporary_names = {
         name for name in names if "store.lock" in names and re.fullmatch(
             r"\.(?:store|portula-project)\.json\.[^.]+\.tmp", name
         )
     }
-    meaningful = names - _LOCK_ENTRIES - temporary_names
-    if meaningful and not (meaningful & (KNOWN_STORE_ENTRIES - _LOCK_ENTRIES)):
+    meaningful = names - locks - temporary_names
+    if meaningful and not (meaningful & _STORE_ENTRIES):
         raise PortulaError(f"state: refusing unrelated existing directory {store}")
     if DATABASE_NAME in names and "store.json" not in names:
         raise PortulaError(f"state: refusing unclaimed store at {store} (missing store.json)")
-    for entry_name in sorted(names & KNOWN_STORE_ENTRIES):
+    for entry_name in sorted(names & _STORE_ENTRIES | locks):
         refuse_symlink(store / entry_name, label="state")
     # Familiar filenames alone are insufficient evidence of a portula store.
-    read_store_project(store)
-    read_identity(store / "portula-project.json")
-    return store
+    store_format = read_store_format(store)
+    _check_private(
+        store, is_project_store=store_format == PROJECT_STORE_FORMAT and not roots.is_default
+    )
 
 
-def read_identity(identity_path: Path) -> str:
-    """Read the 32-hex project identity from *identity_path*, or return ``""`` if absent."""
-    refuse_symlink(identity_path, label="state")
-    if not identity_path.exists():
-        return ""
-    try:
-        value = json.loads(identity_path.read_bytes())
-    except (OSError, ValueError, UnicodeError) as exc:
-        raise PortulaError(f"state: invalid project identity at {identity_path}") from exc
-    if (
-        not isinstance(value, dict)
-        or set(value) != {"format", "id"}
-        or value["format"] != PROJECT_FORMAT
-        or not isinstance(value["id"], str)
-        or not _HEX32_RE.fullmatch(value["id"])
-    ):
-        raise PortulaError(f"state: invalid project identity at {identity_path}")
-    return value["id"]
-
-
-def read_store_project(state_root: Path) -> str | None:
-    """Read the claiming project ID from ``<state_root>/store.json`` if present."""
+def read_store_format(state_root: Path) -> str | None:
+    """Return the format recorded in ``<state_root>/store.json``, or ``None`` if it is absent."""
     store_json = state_root / "store.json"
     refuse_symlink(store_json, label="state")
     if not store_json.exists():
@@ -265,52 +326,32 @@ def read_store_project(state_root: Path) -> str | None:
         value = json.loads(store_json.read_bytes())
     except (OSError, ValueError, UnicodeError) as exc:
         raise PortulaError(f"state: invalid store identity at {store_json}") from exc
+    if value == {"format": STORE_FORMAT}:
+        return STORE_FORMAT
     if (
-        not isinstance(value, dict)
-        or set(value) != {"format", "project"}
-        or value["format"] != STORE_FORMAT
-        or not isinstance(value["project"], str)
-        or not _HEX32_RE.fullmatch(value["project"])
+        isinstance(value, dict)
+        and set(value) == {"format", "project"}
+        and value["format"] == PROJECT_STORE_FORMAT
+        and isinstance(value["project"], str)
+        and _HEX32_RE.fullmatch(value["project"])
     ):
-        raise PortulaError(f"state: invalid store identity at {store_json}")
-    return value["project"]
-
-
-def check_identity(roots: StateRoots) -> None:
-    """Verify that *roots.state_root* belongs to *roots.capture_root* (or is unclaimed)."""
-    # Read in the reverse of claim()'s write order, so seeing its store.json
-    # guarantees seeing the identity it wrote first.
-    store_project = read_store_project(roots.state_root)
-    identity = read_identity(roots.identity_path)
-    if roots.project_identity and roots.project_identity != identity:
-        raise PortulaError("state: this project's identity changed or is missing")
-    roots.project_identity = identity
-    if store_project is not None and store_project != identity:
-        raise PortulaError(
-            "state: store belongs to another project or lacks this project's "
-            f"identity: {roots.state_root}"
-        )
+        return PROJECT_STORE_FORMAT
+    raise PortulaError(f"state: invalid store identity at {store_json}")
 
 
 @contextmanager
 def read_locked(roots: StateRoots, inspect: Callable[[], _T]) -> Iterator[_T]:
     """Validate *roots* for reading and yield ``inspect()`` from the same consistent pass.
 
-    Creates nothing on disk. The identity lock is released before the ``with`` body; the
-    store lock, if the store has one, is held through it.
+    Creates nothing on disk. The store lock, if the store has one, is held through the body.
     """
-    known_identity = roots.project_identity
 
     def read(stack: ExitStack) -> _T:
-        roots.project_identity = known_identity  # Forget what a discarded pass observed.
-        stack.enter_context(store_locked(roots.state_root, roots.capture_root))
-        with identity_locked(roots, write=False):
-            validate_store_dir(roots.state_root, roots.capture_root, locked=True)
-            check_identity(roots)
+        stack.enter_context(store_locked(roots))
+        validate_store(roots)
         return inspect()
 
-    lock_paths = (roots.state_root / "store.lock", roots.identity_path.with_suffix(".lock"))
-    with _consistent_read(lock_paths, read) as result:
+    with _consistent_read((roots.state_root / "store.lock",), read) as result:
         yield result
 
 
@@ -319,90 +360,55 @@ def resolve_roots(
     *,
     state_dir: Path | str | None = None,
     config_state_dir: Path | None = None,
-    caller_cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> StateRoots:
     """Resolve and validate ``StateRoots`` without creating files on disk."""
     env_map = os.environ if env is None else env
     start = Path(start_dir) if start_dir is not None else Path.cwd()
-    capture_root, common = find_project_roots(start, env=env_map)
-    base_cwd = (caller_cwd if caller_cwd is not None else start).resolve()
-    if common is not None:
-        identity_path = common / "portula-project.json"
-        default_store = common / "portula"
-    else:
-        default_store = capture_root / ".portula"
-        identity_path = default_store / "portula-project.json"
+    project_error: PortulaError | None = None
+    try:
+        capture_root, common = find_project_roots(start, env=env_map)
+    except PortulaError as exc:
+        # A named workstream does not depend on the folder the command runs from.
+        capture_root, common, project_error = start.resolve(), None, exc
 
-    env_state = env_map.get("PORTULA_STATE_DIR")
-    if state_dir is not None:
-        text = str(state_dir).strip()
+    explicit = state_dir if state_dir is not None else (env_map.get("PORTULA_STATE_DIR") or None)
+    if explicit is not None:
+        text = str(explicit).strip()
         if not text:
-            raise PortulaError("state: --state-dir must be a non-empty path")
-        candidate = Path(text).expanduser()
-        raw_store = candidate if candidate.is_absolute() else (base_cwd / candidate)
-    elif env_state is not None and env_state != "":
-        text = env_state.strip()
-        if not text:
-            raise PortulaError("state: PORTULA_STATE_DIR must be a non-empty path")
-        candidate = Path(text).expanduser()
-        raw_store = candidate if candidate.is_absolute() else (base_cwd / candidate)
+            source = "--state-dir" if state_dir is not None else "PORTULA_STATE_DIR"
+            raise PortulaError(f"state: {source} must be a non-empty path")
+        raw_store = start.resolve() / expand_home(text, env_map)
     elif config_state_dir is not None:
         raw_store = config_state_dir
     else:
-        raw_store = default_store
+        raw_store = user_directory(env_map, "XDG_STATE_HOME", ".local/state")
 
-    if common is None:
-        refuse_symlink(capture_root / ".portula", label="state")
-
+    try:
+        state_root = _check_non_symlink_path(raw_store)
+    except PortulaError as exc:
+        raise PortulaError(
+            f"{exc}; portula keeps no state behind a symlink, so name a folder without one with "
+            f"--state-dir PATH or PORTULA_STATE_DIR (this one is really {os.path.realpath(raw_store)})"
+        ) from None
+    try:
+        default_root = user_directory(env_map, "XDG_STATE_HOME", ".local/state").resolve()
+    except PortulaError:
+        default_root = None
     roots = StateRoots(
         capture_root=capture_root,
-        state_root=_check_non_symlink_path(raw_store),
-        identity_path=identity_path,
-        project_identity="",
+        state_root=state_root,
         git_common_dir=common,
+        is_default=state_root == default_root,
+        project_error=project_error,
     )
     with read_locked(roots, lambda: None):
         return roots
 
 
-@contextmanager
-def identity_locked(roots: StateRoots, *, write: bool = True) -> Iterator[None]:
-    """Lock project identity after the store lock, shared for read-only discovery."""
-    lock_path = roots.identity_path.with_suffix(".lock")
-    _check_non_symlink_path(lock_path)
-    if not write and not lock_path.exists():
-        yield
-        return
-    if write:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b" if write else "rb") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
 def claim(roots: StateRoots) -> None:
-    """Claim *roots.state_root* for *roots.capture_root* under ``identity_locked``."""
-    validate_store_dir(roots.state_root, roots.capture_root, locked=True)
-    check_identity(roots)
-    if not roots.project_identity:
-        roots.project_identity = secrets.token_hex(16)
-        atomic_write(
-            roots.identity_path,
-            json.dumps({"format": PROJECT_FORMAT, "id": roots.project_identity}, sort_keys=True)
-            + "\n",
-            label="state",
-        )
-    refuse_symlink(roots.state_root, label="state")
-    roots.state_root.mkdir(parents=True, exist_ok=True)
+    """Mark the state root as a portula store, under ``store_locked(write=True)``."""
+    validate_store(roots)
     store_json = roots.state_root / "store.json"
     if not store_json.exists():
-        atomic_write(
-            store_json,
-            json.dumps({"format": STORE_FORMAT, "project": roots.project_identity}, sort_keys=True)
-            + "\n",
-            label="state",
-        )
+        atomic_write(store_json, json.dumps({"format": STORE_FORMAT}) + "\n", label="state")

@@ -1,15 +1,20 @@
 """Durable SQLite baton store (``<state_root>/portula.sqlite3``)."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import shlex
+import shutil
 import sqlite3
+import tempfile
 
 from .files import refuse_symlink
-from .state import StateRoots, claim, identity_locked, read_locked, store_locked
+from .state import StateRoots, claim, read_locked, store_locked
 from .validation import (
-    DEFAULT_WORKSTREAM,
+    BATON_STATUSES,
+    HOSTS,
     PortulaError,
     later_timestamp,
     normalize_generation,
@@ -38,7 +43,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE TABLE IF NOT EXISTS coordinator_baton (
-    workstream TEXT PRIMARY KEY DEFAULT 'default',
+    workstream TEXT PRIMARY KEY,
     generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
     host TEXT NOT NULL CHECK (host IN ('codex', 'claude', 'agy')),
     session_id TEXT,
@@ -50,7 +55,9 @@ CREATE TABLE IF NOT EXISTS coordinator_baton (
     previous_session_id TEXT,
     last_handoff_at TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    start_dir TEXT,
+    start_repository TEXT
 );
 
 CREATE TABLE IF NOT EXISTS coordinator_handoffs (
@@ -71,6 +78,10 @@ CREATE INDEX IF NOT EXISTS idx_coordinator_handoffs_workstream
 """
 
 
+class DamagedBatonError(PortulaError):
+    """One workstream's record cannot be used; the others still can."""
+
+
 @dataclass(frozen=True)
 class BatonSnapshot:
     """In-memory snapshot of the session and baton rows."""
@@ -78,6 +89,7 @@ class BatonSnapshot:
     sessions: list[dict[str, object]]
     coordinator_batons: list[dict[str, object]] = field(default_factory=list)
     handoffs: list[dict[str, object]] = field(default_factory=list)
+    damaged_workstreams: list[dict[str, str]] = field(default_factory=list)
 
     def session(self, host: str, session_id: str) -> dict[str, object] | None:
         for row in self.sessions:
@@ -102,6 +114,14 @@ def _migrate_session_columns(conn: sqlite3.Connection) -> None:
         WHERE role = 'workstream-coordinator' AND status = 'released'
         """
     )
+
+
+def _migrate_baton_columns(conn: sqlite3.Connection) -> None:
+    """Add the start folder to a 0.1.0 database, where it stays unknown for existing batons."""
+    present = {str(row["name"]) for row in conn.execute("PRAGMA table_info(coordinator_baton)")}
+    for column in ("start_dir", "start_repository"):
+        if column not in present:
+            conn.execute(f"ALTER TABLE coordinator_baton ADD COLUMN {column} TEXT")
 
 
 def _baton_left_session_in_tx(conn: sqlite3.Connection, *, host: str, session_id: str) -> bool:
@@ -145,9 +165,25 @@ def _session_dict(row: sqlite3.Row) -> dict[str, object]:
 
 
 def _baton_dict(row: sqlite3.Row) -> dict[str, object]:
+    """Return the baton in *row*, or raise ``DamagedBatonError`` naming the workstream."""
+    columns = row.keys()
+    start_dir = row["start_dir"] if "start_dir" in columns else None
+    for name, value, valid in (
+        ("generation", row["generation"], type(row["generation"]) is int and row["generation"] >= 1),
+        ("host", row["host"], row["host"] in HOSTS),
+        ("status", row["status"], row["status"] in BATON_STATUSES),
+        ("start_dir", start_dir, start_dir is None or os.path.isabs(str(start_dir))),
+    ):
+        if not valid:
+            name_argument = shlex.quote(str(row["workstream"]))
+            raise DamagedBatonError(
+                f"store: the record of workstream {row['workstream']!r} is damaged ({name}={value!r}); "
+                f"replace it by running `portula coord --workstream {name_argument} --force-new` in "
+                "the folder it should use from now on"
+            )
     return {
         "workstream": row["workstream"],
-        "generation": int(row["generation"]),
+        "generation": row["generation"],
         "host": row["host"],
         "session_id": row["session_id"],
         "launch_mode": row["launch_mode"],
@@ -159,14 +195,28 @@ def _baton_dict(row: sqlite3.Row) -> dict[str, object]:
         "last_handoff_at": row["last_handoff_at"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "start_dir": start_dir,
+        "start_repository": row["start_repository"] if "start_repository" in columns else None,
     }
+
+
+def _fetch_baton(conn: sqlite3.Connection, workstream: str) -> dict[str, object] | None:
+    row = conn.execute(
+        "SELECT * FROM coordinator_baton WHERE workstream = ?", (workstream,)
+    ).fetchone()
+    return _baton_dict(row) if row is not None else None
+
+
+def _decode_text(raw: bytes) -> str:
+    """Decode text without failing the whole query on one damaged value."""
+    return raw.decode("utf-8", errors="replace")
 
 
 def _handoff_dict(row: sqlite3.Row) -> dict[str, object]:
     return {
         "handoff_id": int(row["handoff_id"]),
         "workstream": row["workstream"],
-        "generation": int(row["generation"]),
+        "generation": row["generation"],
         "from_host": row["from_host"],
         "from_session_id": row["from_session_id"],
         "to_host": row["to_host"],
@@ -188,22 +238,66 @@ def read_snapshot_from_conn(conn: sqlite3.Connection | None) -> BatonSnapshot:
             "SELECT * FROM sessions ORDER BY rtrim(created_at, 'Z'), host, session_id"
         ).fetchall()
     ]
-    batons = [
-        _baton_dict(row)
-        for row in conn.execute("SELECT * FROM coordinator_baton ORDER BY workstream ASC").fetchall()
-    ]
+    batons: list[dict[str, object]] = []
+    damaged: list[dict[str, str]] = []
+    for row in conn.execute("SELECT * FROM coordinator_baton ORDER BY workstream ASC").fetchall():
+        try:
+            batons.append(_baton_dict(row))
+        except PortulaError as exc:
+            damaged.append({"workstream": str(row["workstream"]), "error": str(exc)})
     handoffs = [
         _handoff_dict(row)
         for row in conn.execute("SELECT * FROM coordinator_handoffs ORDER BY handoff_id ASC").fetchall()
     ]
-    return BatonSnapshot(sessions=sessions, coordinator_batons=batons, handoffs=handoffs)
+    return BatonSnapshot(
+        sessions=sessions, coordinator_batons=batons, handoffs=handoffs, damaged_workstreams=damaged
+    )
+
+
+def _copy_database(db_path: Path, folder: Path) -> Path:
+    """Copy a database and its journals to *folder*, all from one moment.
+
+    Opening the original, even read-only, would create or change files beside it. Reading it as
+    immutable would not, but would miss what is still only in its write-ahead log.
+    """
+    sources = [db_path.with_name(db_path.name + suffix) for suffix in ("", "-wal", "-journal")]
+
+    def versions() -> list[tuple[int, int, int] | None]:
+        found: list[tuple[int, int, int] | None] = []
+        for source in sources:
+            try:
+                info = source.stat()
+            except FileNotFoundError:
+                found.append(None)
+            else:
+                found.append((info.st_ino, info.st_size, info.st_mtime_ns))
+        return found
+
+    # portula changes a store only under its lock, which the caller holds. Other programs do not.
+    for _ in range(5):
+        before = versions()
+        try:
+            for source, version in zip(sources, before):
+                copy = folder / source.name
+                copy.unlink(missing_ok=True)
+                if version is not None:
+                    shutil.copyfile(source, copy, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if versions() == before:
+            return folder / db_path.name
+    raise PortulaError(f"store: {db_path} kept changing while it was read")
 
 
 class BatonStore:
-    """SQLite-backed coordinator session, baton, and handoff-log store."""
+    """SQLite-backed coordinator session, baton, and handoff-log store.
 
-    def __init__(self, roots: StateRoots) -> None:
+    With *untouched*, reads leave the store's folder exactly as it is.
+    """
+
+    def __init__(self, roots: StateRoots, *, untouched: bool = False) -> None:
         self.roots = roots
+        self._untouched = untouched
 
     @property
     def db_path(self) -> Path:
@@ -223,34 +317,59 @@ class BatonStore:
             if not database_exists:
                 yield None
                 return
-            conn: sqlite3.Connection | None = None
-            try:
-                conn = sqlite3.connect(
-                    self.db_path.as_uri() + "?mode=ro", uri=True, timeout=30.0, isolation_level=None,
-                )
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA busy_timeout = 30000")
-                conn.execute("PRAGMA query_only = ON")
+            if self._untouched:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="portula-") as folder:
+                        with self._open_readonly(
+                            _copy_database(self.db_path, Path(folder)), mode="rw"
+                        ) as copied:
+                            yield copied
+                except OSError as exc:
+                    raise PortulaError(f"store: cannot copy {self.db_path}: {exc}") from exc
+                return
+            with self._open_readonly(self.db_path, mode="ro") as conn:
                 yield conn
-            except sqlite3.Error as exc:
-                raise PortulaError(f"store: {self.db_path}: {exc}") from exc
-            finally:
-                if conn is not None:
-                    conn.close()
+
+    @contextmanager
+    def _open_readonly(self, path: Path, *, mode: str) -> Iterator[sqlite3.Connection | None]:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                f"{path.as_uri()}?mode={mode}", uri=True, timeout=30.0, isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.text_factory = _decode_text
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA query_only = ON")
+            # A first write that failed leaves a database without tables: nothing is recorded.
+            has_tables = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'coordinator_baton'"
+            ).fetchone()
+            yield conn if has_tables else None
+        except sqlite3.Error as exc:
+            raise PortulaError(f"store: {self.db_path}: {exc}") from exc
+        finally:
+            if conn is not None:
+                conn.close()
 
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
         """Serialize store claiming and schema creation before a WAL write transaction."""
-        with store_locked(self.roots.state_root, self.roots.capture_root, write=True):
-            with identity_locked(self.roots):
-                claim(self.roots)
+        with store_locked(self.roots, write=True):
+            claim(self.roots)
             _check_db_symlinks(self.db_path)
             if self.db_path.exists() and not self.db_path.is_file():
                 raise PortulaError(f"store: expected a regular database file at {self.db_path}")
+            try:
+                # SQLite would create it with the umask's mode; its journals inherit this one.
+                os.close(os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            except OSError as exc:
+                raise PortulaError(f"store: cannot open {self.db_path}: {exc}") from exc
             conn: sqlite3.Connection | None = None
             try:
                 conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
                 conn.row_factory = sqlite3.Row
+                conn.text_factory = _decode_text
                 conn.create_function("later_timestamp", 2, later_timestamp, deterministic=True)
                 conn.execute("PRAGMA busy_timeout = 30000")
                 conn.execute("PRAGMA journal_mode = WAL")
@@ -260,6 +379,7 @@ class BatonStore:
                     if statement.strip():
                         conn.execute(statement)
                 _migrate_session_columns(conn)
+                _migrate_baton_columns(conn)
                 yield conn
                 conn.commit()
             except sqlite3.Error as exc:
@@ -273,6 +393,11 @@ class BatonStore:
             finally:
                 if conn is not None:
                     conn.close()
+
+    def create(self) -> None:
+        """Create the store if it does not exist yet."""
+        with self.write_transaction():
+            pass
 
     def snapshot(self) -> BatonSnapshot:
         """Read all tables in one explicit, consistent SQLite transaction."""
@@ -349,17 +474,11 @@ class BatonStore:
             ).fetchone()
             return _session_dict(row) if row is not None else None
 
-    def get_baton(self, workstream: str = DEFAULT_WORKSTREAM) -> dict[str, object] | None:
+    def get_baton(self, workstream: str) -> dict[str, object] | None:
         """Fetch the single coordinator baton for *workstream*, or ``None`` if absent."""
         norm_ws = normalize_workstream(workstream)
         with self._connect_readonly() as conn:
-            if conn is None:
-                return None
-            row = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
-            return _baton_dict(row) if row is not None else None
+            return _fetch_baton(conn, norm_ws) if conn is not None else None
 
     def list_batons(self) -> list[dict[str, object]]:
         """List all coordinator batons sorted by workstream."""
@@ -385,14 +504,16 @@ class BatonStore:
     @staticmethod
     def _validate_baton_caller(
         conn: sqlite3.Connection,
-        existing: sqlite3.Row,
+        existing: Mapping[str, object],
         *,
         workstream: str,
         action: str,
         expected_generation: int | None,
         caller_host: str | None,
         caller_session_id: str | None,
-        caller_role: str | None = None,
+        caller_role: str | None,
+        caller_managed: bool,
+        caller_launched: bool,
     ) -> None:
         if expected_generation is not None and int(existing["generation"]) != expected_generation:
             raise PortulaError(
@@ -414,6 +535,8 @@ class BatonStore:
             existing["session_id"] is not None
             and caller_session_id is not None
             and caller_session_id != existing["session_id"]
+            # The launched host has another session ID after `/clear`.
+            and not caller_launched
         ):
             caller_label = (
                 f"{caller_host}:{caller_session_id}"
@@ -447,6 +570,12 @@ class BatonStore:
                         f"does not hold the baton for workstream {workstream!r} "
                         f"(held by {existing['host']!r})"
                     )
+            if existing["session_id"] is None and not caller_managed:
+                raise PortulaError(
+                    f"{action}: caller session {existing['host']}:{caller_session_id} is not the "
+                    f"coordinator that `portula coord` started for workstream {workstream!r}; run "
+                    "this command in that coordinator or in a plain terminal"
+                )
 
     @staticmethod
     def _release_outgoing_sessions_in_tx(
@@ -481,11 +610,37 @@ class BatonStore:
                 released.append(f"{host}:{sid}")
         return released
 
+    def _discard_damaged_baton_in_tx(
+        self, conn: sqlite3.Connection, *, workstream: str, timestamp: str
+    ) -> int:
+        """Delete a workstream's damaged record and return the last generation it can have had.
+
+        Generations must not be reused: an earlier coordinator may still run with its own.
+        """
+        row = conn.execute(
+            "SELECT * FROM coordinator_baton WHERE workstream = ?", (workstream,)
+        ).fetchone()
+        logged = conn.execute(
+            "SELECT generation FROM coordinator_handoffs WHERE workstream = ?", (workstream,)
+        ).fetchall()
+        generations = [
+            value
+            for value in (row["generation"], *(entry["generation"] for entry in logged))
+            if type(value) is int and 1 <= value < 2**62
+        ]
+        self._release_outgoing_sessions_in_tx(
+            conn, host=row["host"], session_ids=(row["session_id"],), timestamp=timestamp
+        )
+        conn.execute("DELETE FROM coordinator_baton WHERE workstream = ?", (workstream,))
+        return max(generations, default=1)
+
     def start_baton(
         self,
         *,
-        workstream: str = DEFAULT_WORKSTREAM,
+        workstream: str,
         host: str,
+        start_dir: Path,
+        start_repository: Path | None = None,
         session_id: str | None = None,
         launch_mode: str = "tmux",
         status: str = "pending_launch",
@@ -493,12 +648,11 @@ class BatonStore:
         reason: str | None = None,
         force_new: bool = False,
         now: str | None = None,
-        before_commit: Callable[[], object] | None = None,
     ) -> tuple[dict[str, object], dict[str, object]]:
         """Create or override a single-baton coordinator record and append a handoff-log row.
 
-        *before_commit* runs once the write is validated and before it becomes visible to
-        other processes; if it raises, the write is rolled back.
+        Every host that holds the baton starts in *start_dir*, which belongs to the repository
+        whose Git common directory is *start_repository* (``None`` outside a repository).
         """
         norm_ws = normalize_workstream(workstream)
         norm_host = normalize_host(host)
@@ -514,13 +668,21 @@ class BatonStore:
             )
         norm_prompt = normalize_prompt(pending_prompt, field="pending_prompt") if pending_prompt is not None else None
         norm_reason = normalize_reason(reason) if reason is not None else None
+        folder = str(start_dir.resolve())
+        repository = str(start_repository) if start_repository is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
+            lost_generation = 0
+            try:
+                existing = _fetch_baton(conn, norm_ws)
+            except DamagedBatonError:
+                if not force_new:
+                    raise
+                existing = None
+                lost_generation = self._discard_damaged_baton_in_tx(
+                    conn, workstream=norm_ws, timestamp=timestamp
+                )
             if existing is not None and existing["status"] != "released" and not force_new:
                 raise PortulaError(
                     f"coord: workstream {norm_ws!r} already has an active/pending baton on "
@@ -529,18 +691,18 @@ class BatonStore:
                 )
 
             if existing is None:
-                new_gen = 1
+                new_gen = lost_generation + 1
                 prev_host: str | None = None
                 prev_sid: str | None = None
                 last_handoff_at: str | None = None
-                trigger = "start"
+                trigger = "attach-override" if lost_generation else "start"
                 conn.execute(
                     """
                     INSERT INTO coordinator_baton (
                         workstream, generation, host, session_id, launch_mode,
                         status, pending_prompt, reason, previous_host, previous_session_id,
-                        last_handoff_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        last_handoff_at, created_at, updated_at, start_dir, start_repository
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         norm_ws,
@@ -556,6 +718,8 @@ class BatonStore:
                         last_handoff_at,
                         timestamp,
                         timestamp,
+                        folder,
+                        repository,
                     ),
                 )
             else:
@@ -572,7 +736,7 @@ class BatonStore:
                     SET generation = ?, host = ?, session_id = ?,
                         launch_mode = ?, status = ?, pending_prompt = ?, reason = ?,
                         previous_host = ?, previous_session_id = ?, last_handoff_at = ?,
-                        updated_at = ?
+                        updated_at = ?, start_dir = ?, start_repository = ?
                     WHERE workstream = ? AND generation = ?
                     """,
                     (
@@ -587,6 +751,8 @@ class BatonStore:
                         prev_sid,
                         last_handoff_at,
                         timestamp,
+                        folder,
+                        repository,
                         norm_ws,
                         old_gen,
                     ),
@@ -622,23 +788,18 @@ class BatonStore:
                     timestamp,
                 ),
             )
-            baton_row = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
+            updated = _fetch_baton(conn, norm_ws)
             audit_row = conn.execute(
                 "SELECT * FROM coordinator_handoffs WHERE handoff_id = ?",
                 (audit_cur.lastrowid,),
             ).fetchone()
-            assert baton_row is not None and audit_row is not None
-            if before_commit is not None:
-                before_commit()
-            return _baton_dict(baton_row), _handoff_dict(audit_row)
+            assert updated is not None and audit_row is not None
+            return updated, _handoff_dict(audit_row)
 
     def activate_baton(
         self,
         *,
-        workstream: str = DEFAULT_WORKSTREAM,
+        workstream: str,
         expected_generation: int,
         session_id: str | None = None,
         launch_mode: str | None = None,
@@ -657,10 +818,7 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
+            existing = _fetch_baton(conn, norm_ws)
             if existing is None or existing["status"] == "released":
                 raise PortulaError(f"attach: no active or pending baton for workstream {norm_ws!r}")
             if int(existing["generation"]) != norm_gen:
@@ -689,17 +847,14 @@ class BatonStore:
                 raise PortulaError(
                     f"attach: generation conflict for workstream {norm_ws!r} (expected {norm_gen})"
                 )
-            row = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
-            assert row is not None
-            return _baton_dict(row)
+            updated = _fetch_baton(conn, norm_ws)
+            assert updated is not None
+            return updated
 
     def handoff_baton(
         self,
         *,
-        workstream: str = DEFAULT_WORKSTREAM,
+        workstream: str,
         to_host: str,
         to_session_id: str | None = None,
         launch_mode: str = "tmux",
@@ -710,6 +865,8 @@ class BatonStore:
         caller_host: str | None = None,
         caller_session_id: str | None = None,
         caller_role: str | None = None,
+        caller_managed: bool = False,
+        caller_launched: bool = False,
         now: str | None = None,
     ) -> tuple[dict[str, object], dict[str, object], list[str]]:
         """Atomically transfer a coordinator baton using CAS and append a handoff-log row."""
@@ -749,10 +906,7 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
+            existing = _fetch_baton(conn, norm_ws)
             if existing is None or existing["status"] == "released":
                 raise PortulaError(f"handoff: no active coordinator baton for workstream {norm_ws!r}")
 
@@ -765,6 +919,8 @@ class BatonStore:
                 caller_host=norm_caller_host,
                 caller_session_id=norm_caller_sid,
                 caller_role=norm_caller_role,
+                caller_managed=caller_managed,
+                caller_launched=caller_launched,
             )
 
             old_gen = int(existing["generation"])
@@ -837,25 +993,24 @@ class BatonStore:
                 timestamp=timestamp,
             )
 
-            baton_row = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
+            updated = _fetch_baton(conn, norm_ws)
             audit_row = conn.execute(
                 "SELECT * FROM coordinator_handoffs WHERE handoff_id = ?",
                 (audit_cur.lastrowid,),
             ).fetchone()
-            assert baton_row is not None and audit_row is not None
-            return _baton_dict(baton_row), _handoff_dict(audit_row), released_sessions
+            assert updated is not None and audit_row is not None
+            return updated, _handoff_dict(audit_row), released_sessions
 
     def release_baton(
         self,
         *,
-        workstream: str = DEFAULT_WORKSTREAM,
+        workstream: str,
         expected_generation: int | None = None,
         caller_host: str | None = None,
         caller_session_id: str | None = None,
         caller_role: str | None = None,
+        caller_managed: bool = False,
+        caller_launched: bool = False,
         reason: str | None = None,
         now: str | None = None,
     ) -> tuple[dict[str, object], list[str]]:
@@ -879,10 +1034,7 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
+            existing = _fetch_baton(conn, norm_ws)
             if existing is None or existing["status"] == "released":
                 raise PortulaError(f"handoff: no active coordinator baton for workstream {norm_ws!r}")
 
@@ -895,6 +1047,8 @@ class BatonStore:
                 caller_host=norm_caller_host,
                 caller_session_id=norm_caller_sid,
                 caller_role=norm_caller_role,
+                caller_managed=caller_managed,
+                caller_launched=caller_launched,
             )
 
             old_gen = int(existing["generation"])
@@ -921,12 +1075,9 @@ class BatonStore:
                 timestamp=timestamp,
             )
 
-            baton_row = conn.execute(
-                "SELECT * FROM coordinator_baton WHERE workstream = ?",
-                (norm_ws,),
-            ).fetchone()
-            assert baton_row is not None
-            return _baton_dict(baton_row), released_sessions
+            updated = _fetch_baton(conn, norm_ws)
+            assert updated is not None
+            return updated, released_sessions
 
     def status(self) -> dict[str, object]:
         """Return the ``portula-status-v1`` summary of sessions, batons, and the handoff log."""
@@ -939,11 +1090,13 @@ class BatonStore:
             "historical_sessions": [s for s in snap.sessions if s["status"] != "active"],
             "coordinator_batons": list(snap.coordinator_batons),
             "handoffs": list(snap.handoffs),
+            "damaged_workstreams": list(snap.damaged_workstreams),
         }
 
 
 __all__ = [
     "BatonSnapshot",
     "BatonStore",
+    "DamagedBatonError",
     "read_snapshot_from_conn",
 ]
