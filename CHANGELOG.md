@@ -46,10 +46,11 @@
 - `portula attach` resumes the coordinator's own conversation on Codex and Antigravity, as it
   already did on Claude Code, and the latest one after `/new`, `/clear`, or a resume on all three
   hosts. The `session-start` hook records it on the baton, and never a helper's, a nested session's,
-  a session of another generation, and a conversation that another workstream's baton holds or held.
-  If Claude Code or Codex cannot reopen the saved conversation, attach keeps it on the baton (Claude
-  Code: until a replacement has really started; Codex: until its hook records a new conversation),
-  starts one new conversation with the same prompt, and says so in the pane and in the status bar.
+  a session of another generation, and a conversation that another workstream's baton holds or held;
+  `portula handoff --resume-session-id` refuses that conversation before anything changes. If Claude
+  Code or Codex cannot reopen the saved conversation, attach keeps it on the baton (Claude Code:
+  until a replacement has really started; Codex: until its hook records a new conversation), starts
+  one new conversation with the same prompt, and says so in the pane and in the status bar.
   Antigravity cannot report a gone conversation (#9).
 - Two workstreams such as `a.b` and `a_b-2e7336dc` no longer share a tmux session, where
   starting one ended the other. portula also checks that a session belongs to the

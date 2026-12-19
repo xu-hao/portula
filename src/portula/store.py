@@ -148,8 +148,10 @@ def _baton_left_session_in_tx(conn: sqlite3.Connection, *, host: str, session_id
     return marked is not None
 
 
-def _held_by_other_workstream_in_tx(conn: sqlite3.Connection, *, workstream: str, host: str, session_id: str) -> bool:
-    """Whether another workstream's baton holds this conversation, or held it.
+def _other_workstream_holding_in_tx(
+    conn: sqlite3.Connection, *, workstream: str, host: str, session_id: str
+) -> str | None:
+    """The other workstream whose baton holds or held this conversation, or None.
 
     Open and released batons of other workstreams keep their session ID, and the handoff log keeps
     every handoff, start and override, so a conversation that belonged to another workstream stays
@@ -157,24 +159,35 @@ def _held_by_other_workstream_in_tx(conn: sqlite3.Connection, *, workstream: str
     """
     holder = conn.execute(
         """
-        SELECT 1 FROM coordinator_baton
+        SELECT workstream FROM coordinator_baton
         WHERE workstream != ? AND host = ? AND session_id = ?
         LIMIT 1
         """,
         (workstream, host, session_id),
     ).fetchone()
     if holder is not None:
-        return True
+        return str(holder["workstream"])
     logged = conn.execute(
         """
-        SELECT 1 FROM coordinator_handoffs
+        SELECT workstream FROM coordinator_handoffs
         WHERE workstream != ?
           AND ((from_host = ? AND from_session_id = ?) OR (to_host = ? AND to_session_id = ?))
         LIMIT 1
         """,
         (workstream, host, session_id, host, session_id),
     ).fetchone()
-    return logged is not None
+    return str(logged["workstream"]) if logged is not None else None
+
+
+def _refuse_conversation_of_other_workstream_in_tx(
+    conn: sqlite3.Connection, *, workstream: str, host: str, session_id: str
+) -> None:
+    other = _other_workstream_holding_in_tx(conn, workstream=workstream, host=host, session_id=session_id)
+    if other is not None:
+        raise PortulaError(
+            f"handoff: conversation {session_id} belongs to workstream {other!r}; choose another "
+            "conversation with --resume-session-id, or leave the option out to start a new one"
+        )
 
 
 def _check_db_symlinks(db_path: Path) -> None:
@@ -465,9 +478,9 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
-            if workstream is not None and _held_by_other_workstream_in_tx(
+            if workstream is not None and _other_workstream_holding_in_tx(
                 conn, workstream=normalize_workstream(workstream), host=norm_host, session_id=norm_sid
-            ):
+            ) is not None:
                 return None
             if unless_baton_superseded:
                 current = conn.execute(
@@ -917,7 +930,9 @@ class BatonStore:
                 or existing["host"] != norm_host
             ):
                 return None
-            if _held_by_other_workstream_in_tx(conn, workstream=norm_ws, host=norm_host, session_id=norm_sid):
+            if _other_workstream_holding_in_tx(
+                conn, workstream=norm_ws, host=norm_host, session_id=norm_sid
+            ) is not None:
                 return None
             current = conn.execute(
                 "SELECT role FROM sessions WHERE host = ? AND session_id = ?", (norm_host, norm_sid)
@@ -998,6 +1013,16 @@ class BatonStore:
             )
             return _fetch_baton(conn, norm_ws)
 
+    def check_resume_conversation(self, *, workstream: str, host: str, session_id: str) -> None:
+        """Refuse a conversation that another workstream holds or held, before anything is launched or queued."""
+        norm_ws = normalize_workstream(workstream)
+        norm_host = normalize_host(host, field="to_host")
+        norm_sid = normalize_host_session_id(session_id, field="--resume-session-id")
+        with self.write_transaction() as conn:
+            _refuse_conversation_of_other_workstream_in_tx(
+                conn, workstream=norm_ws, host=norm_host, session_id=norm_sid
+            )
+
     def handoff_baton(
         self,
         *,
@@ -1069,6 +1094,10 @@ class BatonStore:
                 caller_managed=caller_managed,
                 caller_launched=caller_launched,
             )
+            if norm_to_sid is not None:
+                _refuse_conversation_of_other_workstream_in_tx(
+                    conn, workstream=norm_ws, host=norm_to_host, session_id=norm_to_sid
+                )
 
             old_gen = int(existing["generation"])
             new_gen = old_gen + 1

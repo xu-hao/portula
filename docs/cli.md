@@ -295,6 +295,9 @@ conversation that another workstream's baton holds, or held (open, released, or 
 log), is not recorded for this workstream either: the hook returns `{}` for it, and the
 check runs in the same write transaction. Returning to a conversation this workstream held
 keeps working, including one released by `/clear` or `/new`, and one it handed off and got back.
+`portula handoff --resume-session-id` refuses such a conversation before anything changes: the
+message names the ID and the other workstream. Choose another conversation, or leave the option
+out to start a new one.
 
 Attach resumes the recorded conversation with `claude --resume`, `codex resume --no-daemon`, or `agy
 -r`. If Claude Code or Codex exits with status 1 at once, the saved conversation could not be

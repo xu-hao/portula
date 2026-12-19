@@ -652,7 +652,7 @@ def test_a_handoff_to_another_workstreams_conversation_is_refused_and_changes_no
     before, rows = baton_in(repo, "other"), handoff_rows(repo)
     ((code, out, err),) = pane.run(
         env_other,
-        Pane.portula("handoff", "--to", "codex", "--resume-session-id", "conv-1", "--prompt", "Continue."),
+        Pane.portula("handoff", "--to", host, "--resume-session-id", "conv-1", "--prompt", "Continue."),
         cwd=repo,
     )
     assert code != 0
@@ -683,7 +683,7 @@ def test_a_pre_create_for_another_workstreams_conversation_queues_nothing(
     from portula.validation import PortulaError
 
     store_for(repo).start_baton(
-        workstream="ops", host="claude", start_dir=repo, status="active", session_id="conv-1"
+        workstream="ops", host="codex", start_dir=repo, status="active", session_id="conv-1"
     )
     start_baton(repo, workstream="other", host="claude")
     queued: list[object] = []

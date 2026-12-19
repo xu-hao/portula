@@ -1702,6 +1702,9 @@ def handoff_execute(
         pre_baton_preview, state_root=config.roots.state_root, base_env=env
     )
 
+    if norm_resume is not None:
+        # Before any pre-create queues or creates anything; handoff_baton checks it again in its transaction.
+        store.check_resume_conversation(workstream=norm_ws, host=target_host, session_id=norm_resume)
     to_session_id: str | None = norm_resume
     pending_prompt: str | None = norm_prompt
     pre_created = False
