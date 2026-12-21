@@ -332,12 +332,12 @@ def test_python_build_metadata_contract():
     import tomllib
 
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert data["build-system"] == {"requires": ["setuptools>=77"], "build-backend": "setuptools.build_meta"}
+    assert data["build-system"] == {"requires": ["flit_core>=3.12,<4"], "build-backend": "flit_core.buildapi"}
     assert data["project"]["requires-python"] == ">=3.11"
     assert data["project"]["dependencies"] == []
     extras = data["project"]["optional-dependencies"]
     assert set(extras) == {"test", "docs"}
-    assert set(extras["test"]) == {"pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "setuptools>=77"}
+    assert set(extras["test"]) == {"pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2"}
     assert set(extras["docs"]) == {"sphinx>=8", "myst-parser>=4", "furo"}
 
 
@@ -365,7 +365,7 @@ def write_wheel(wheel, version, metadata, private=()):
 
     members = {"portula/" + path.name: path.read_bytes() for path in (ROOT / "src" / "portula").glob("*") if path.is_file()}
     members[f"portula-{version}.dist-info/METADATA"] = metadata.encode()
-    members[f"portula-{version}.dist-info/entry_points.txt"] = b"[console_scripts]\nportula = portula.cli:main\n"
+    members[f"portula-{version}.dist-info/entry_points.txt"] = b"[console_scripts]\nportula=portula.cli:main\n"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, data in members.items():
             info = zipfile.ZipInfo(name)
@@ -384,7 +384,7 @@ def write_sdist(sdist, version, missing=None, private=None):
     prefix = f"portula-{version}"
     paths = [ROOT / name for name in ("AGENTS.md", "CLAUDE.md", "README.md",
                                       "CHANGELOG.md", "LICENSE", "pyproject.toml", ".howhard-description", "plugin.json",
-                                      "hooks.json", "MANIFEST.in", ".readthedocs.yaml", "agcoord.toml", "gardenia.toml")]
+                                      "hooks.json", ".readthedocs.yaml", "agcoord.toml", "gardenia.toml")]
     for folder in ("skills", "hooks", "docs", "scripts", "tests", "src/portula", ".agents", ".claude-plugin", ".antigravity-plugin"):
         paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file()
                      and "__pycache__" not in p.parts and "_build" not in p.parts)

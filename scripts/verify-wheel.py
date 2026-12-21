@@ -1,6 +1,7 @@
 """Verify built wheel and sdist artifacts in an isolated, stdlib-only venv."""
 
 import ast
+import configparser
 from email.parser import Parser
 import json
 import os
@@ -18,14 +19,14 @@ MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/p
 PACKAGE_DIRS = ("src", "skills", "hooks", "docs", "scripts", "tests", ".agents", ".claude-plugin", ".antigravity-plugin")
 PACKAGE_FILES = (
     "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "LICENSE",
-    "pyproject.toml", "MANIFEST.in", ".howhard-description", ".readthedocs.yaml", "plugin.json",
+    "pyproject.toml", ".howhard-description", ".readthedocs.yaml", "plugin.json",
     "hooks.json", "agcoord.toml", "gardenia.toml",
 )
 
 
 def check_project_metadata(root: Path = ROOT) -> None:
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["build-system"] == {"requires": ["setuptools>=77"], "build-backend": "setuptools.build_meta"}
+    assert data["build-system"] == {"requires": ["flit_core>=3.12,<4"], "build-backend": "flit_core.buildapi"}
     assert data["project"]["requires-python"] == ">=3.11"
     assert data["project"]["dependencies"] == []
     assert set(data["project"]["optional-dependencies"]) == {"test", "docs"}
@@ -119,8 +120,12 @@ def check_wheel(wheel: Path, expected: str) -> None:
             if line.startswith("Requires-Dist:") and "; extra ==" not in line
         ]
         assert runtime_deps == [], f"portula must be stdlib-only at runtime, got: {runtime_deps}"
-        entrypoints = archive.read(f"portula-{expected}.dist-info/entry_points.txt").decode("utf-8")
-        assert "portula = portula.cli:main" in entrypoints
+        # The entry points specification reads entry_points.txt as configparser does, with "=" as the only delimiter.
+        entry_points = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+        entry_points.optionxform = str
+        entry_points.read_string(archive.read(f"portula-{expected}.dist-info/entry_points.txt").decode("utf-8"))
+        groups = {group: dict(entry_points[group]) for group in entry_points.sections()}
+        assert groups == {"console_scripts": {"portula": "portula.cli:main"}}, f"Unexpected entry points: {groups}"
 
 
 def check_sdist(sdist: Path, expected: str) -> None:

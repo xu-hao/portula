@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- The sdist and wheel are built with `flit_core`, which gives every file in them mode 0644,
+  or 0755 for an executable script, whatever the umask and file modes of the build. With
+  setuptools, a build with umask 077 made files that only their owner could read, and
+  `scripts/verify-wheel.py` now refuses such archives. The sdist no longer contains
+  `MANIFEST.in`, `setup.cfg`, or `src/portula.egg-info/`, its `CLAUDE.md` is a symbolic link
+  to `AGENTS.md` as in the repository, and the wheel has no `top_level.txt` (#15).
+
 ## 0.2.0 (2026-12-19)
 
 ### Changed
