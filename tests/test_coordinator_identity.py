@@ -9,6 +9,7 @@ import time
 import pytest
 
 from coordinator_pane import HOSTS, Pane
+from portula import process
 from portula.store import BatonStore
 from test_hooks import repo, run, start_baton, store_for  # noqa: F401 (repo is a fixture)
 
@@ -73,6 +74,17 @@ def test_sessions_that_start_at_the_same_moment_are_told_apart(
     assert coordinators(store_for(repo)) == {"own"}
 
 
+def _in_child_pid_namespace() -> bool:
+    try:
+        return os.readlink("/proc/self/ns/pid") != process._INITIAL_PID_NAMESPACE
+    except OSError:
+        return True
+
+
+@pytest.mark.skipif(
+    _in_child_pid_namespace(),
+    reason="cannot prove no coordinator pane exists after exit inside a child PID namespace",
+)
 @pytest.mark.parametrize("host", HOSTS)
 def test_a_child_that_outlives_its_parent_is_no_coordinator_and_cannot_move_the_baton(
     repo: Path, pane: Pane, tmp_path: Path, host: str  # noqa: F811

@@ -9,7 +9,6 @@ tmpfs = "2G"
 tmpfs_inodes = 262144
 
 [run]
-no_overflow = true
 
 [run.resources]
 cpu = { default = 2 }

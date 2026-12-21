@@ -30,6 +30,12 @@ do not install the plugin or call a live agent. Run:
 bash scripts/check
 ```
 
+For portable `agc run` overflow checks (such as `python -m pytest -q`),
+`.agcoord/overflow.json` and `.agcoord/Dockerfile` declare a Python 3.12 toolchain image
+with `git`, `procps`, `tmux`, and the `test` and `docs` extras. The full gate (`[gate]`
+in `agcoord.toml`) remains local (`no_overflow = true`) because `scripts/check-plugins.py`
+invokes the workstation `claude` and `agy` validators.
+
 The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
 `python scripts/check-plugins.py`, and
 `python -m sphinx -W --keep-going -b html docs docs/_build/html`. Tests drive the

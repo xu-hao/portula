@@ -647,6 +647,8 @@ def test_no_command_changes_anything_in_a_0_1_0_store(world: World, command: str
 
 @pytest.mark.parametrize("leftover", ["empty", "lock-only", "unreadable"])
 def test_a_folder_without_a_0_1_0_store_is_not_one(world: World, leftover: str) -> None:
+    if leftover == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 0 directory permissions")
     folder = world.app / ".git/portula"
     folder.mkdir()
     folder.chmod(0o775)
