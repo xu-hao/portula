@@ -73,10 +73,22 @@ def read_checkout_version(root: Path = ROOT) -> str:
     raise RuntimeError(f"Could not find string __version__ in {init_path}")
 
 
+def unreadable(members: list[tuple[str, int, bool]]) -> list[str]:
+    """Name, with its mode, each archive member that others cannot read; a directory also needs search permission."""
+    named = []
+    for name, mode, is_dir in members:
+        needed = 0o005 if is_dir else 0o004
+        if mode & needed != needed:
+            named.append(f"{name} ({mode & 0o7777:04o})")
+    return named
+
+
 def check_wheel(wheel: Path, expected: str) -> None:
     if not wheel.is_file():
         raise FileNotFoundError(f"Expected built wheel at {wheel}")
     with zipfile.ZipFile(wheel) as archive:
+        private = unreadable([(info.filename, info.external_attr >> 16, info.is_dir()) for info in archive.infolist()])
+        assert not private, f"Files in {wheel.name} that others cannot read: {', '.join(private)}"
         names = set(archive.namelist())
         for member in (
             "portula/__init__.py",
@@ -116,6 +128,8 @@ def check_sdist(sdist: Path, expected: str) -> None:
         raise FileNotFoundError(f"Expected built sdist at {sdist}")
     prefix = f"portula-{expected}"
     with tarfile.open(sdist) as archive:
+        private = unreadable([(member.name, member.mode, member.isdir()) for member in archive.getmembers()])
+        assert not private, f"Files in {sdist.name} that others cannot read: {', '.join(private)}"
         names = set(archive.getnames())
         for path in sorted(expected_sdist_paths()):
             assert f"{prefix}/{path}" in names, f"Missing {path} in sdist"

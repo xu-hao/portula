@@ -354,14 +354,77 @@ def test_wheel_verifier_rejects_wrong_metadata(tmp_path, change):
     else:
         metadata += "Requires-Dist: dependency\n"
     wheel = tmp_path / "test.whl"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        for path in (ROOT / "src" / "portula").glob("*"):
-            if path.is_file():
-                archive.writestr("portula/" + path.name, path.read_bytes())
-        archive.writestr("portula-0.6.0.dist-info/METADATA", metadata)
-        archive.writestr("portula-0.6.0.dist-info/entry_points.txt", "[console_scripts]\nportula = portula.cli:main\n")
+    write_wheel(wheel, "0.6.0", metadata)
     with pytest.raises(AssertionError):
         verifier.check_wheel(wheel, "0.6.0")
+
+
+def write_wheel(wheel, version, metadata, private=()):
+    """Write a wheel of the checkout's modules; everyone can read its members except ``private`` (0600)."""
+    import zipfile
+
+    members = {"portula/" + path.name: path.read_bytes() for path in (ROOT / "src" / "portula").glob("*") if path.is_file()}
+    members[f"portula-{version}.dist-info/METADATA"] = metadata.encode()
+    members[f"portula-{version}.dist-info/entry_points.txt"] = b"[console_scripts]\nportula = portula.cli:main\n"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, data in members.items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (0o100600 if name in private else 0o100644) << 16
+            archive.writestr(info, data)
+
+
+def write_sdist(sdist, version, missing=None, private=None):
+    """Write a complete disposable sdist of the checkout, minus ``missing``.
+
+    Everyone can read its members, whatever the modes of the checkout's files, except ``private``:
+    a file gets mode 0600 and the top directory 0700.
+    """
+    import tarfile
+
+    prefix = f"portula-{version}"
+    paths = [ROOT / name for name in ("AGENTS.md", "CLAUDE.md", "README.md",
+                                      "CHANGELOG.md", "LICENSE", "pyproject.toml", ".howhard-description", "plugin.json",
+                                      "hooks.json", "MANIFEST.in", ".readthedocs.yaml", "agcoord.toml", "gardenia.toml")]
+    for folder in ("skills", "hooks", "docs", "scripts", "tests", "src/portula", ".agents", ".claude-plugin", ".antigravity-plugin"):
+        paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file()
+                     and "__pycache__" not in p.parts and "_build" not in p.parts)
+
+    def set_mode(member):
+        member.mode = 0o600 if member.name == private else 0o755 if member.mode & 0o100 else 0o644
+        return member
+
+    with tarfile.open(sdist, "w:gz", dereference=True) as archive:
+        top = tarfile.TarInfo(prefix)
+        top.type = tarfile.DIRTYPE
+        top.mode = 0o700 if private == prefix else 0o755
+        archive.addfile(top)
+        for path in paths:
+            name = path.relative_to(ROOT).as_posix()
+            if name != missing:
+                archive.add(path, arcname=f"{prefix}/{name}", recursive=False, filter=set_mode)
+
+
+@pytest.mark.parametrize("private", ["portula/cli.py", "{prefix}.dist-info/METADATA"])
+def test_wheel_verifier_rejects_files_others_cannot_read(tmp_path, private):
+    verifier = verifier_module()
+    version = verifier.read_checkout_version()
+    private = private.format(prefix=f"portula-{version}")
+    metadata = f"Version: {version}\nRequires-Python: >=3.11\nProvides-Extra: test\nProvides-Extra: docs\n"
+    wheel = tmp_path / "test.whl"
+    write_wheel(wheel, version, metadata, private={private})
+    with pytest.raises(AssertionError, match=re.escape(f"that others cannot read: {private} (0600)")):
+        verifier.check_wheel(wheel, version)
+
+
+@pytest.mark.parametrize(("private", "mode"), [("{prefix}/README.md", "0600"), ("{prefix}", "0700")])
+def test_sdist_verifier_rejects_files_others_cannot_read(tmp_path, private, mode):
+    verifier = verifier_module()
+    version = verifier.read_checkout_version()
+    private = private.format(prefix=f"portula-{version}")
+    sdist = tmp_path / "test.tar.gz"
+    write_sdist(sdist, version, private=private)
+    with pytest.raises(AssertionError, match=re.escape(f"that others cannot read: {private} ({mode})")):
+        verifier.check_sdist(sdist, version)
 
 
 @pytest.mark.parametrize("missing", [
@@ -375,21 +438,9 @@ def test_wheel_verifier_rejects_wrong_metadata(tmp_path, change):
     "src/portula/validation.py",
 ])
 def test_sdist_verifier_rejects_any_missing_package_file(tmp_path, missing):
-    import tarfile
-
     sdist = tmp_path / "test.tar.gz"
     # A complete disposable archive, minus one real file, avoids rebuilding in tests.
-    paths = [ROOT / name for name in ("AGENTS.md", "CLAUDE.md", "README.md",
-                                      "CHANGELOG.md", "LICENSE", "pyproject.toml", ".howhard-description", "plugin.json",
-                                      "hooks.json", "MANIFEST.in", ".readthedocs.yaml", "agcoord.toml", "gardenia.toml")]
-    for folder in ("skills", "hooks", "docs", "scripts", "tests", "src/portula", ".agents", ".claude-plugin", ".antigravity-plugin"):
-        paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file()
-                     and "__pycache__" not in p.parts and "_build" not in p.parts)
-    with tarfile.open(sdist, "w:gz", dereference=True) as archive:
-        for path in paths:
-            name = path.relative_to(ROOT).as_posix()
-            if name != missing:
-                archive.add(path, arcname="portula-0.6.0/" + name, recursive=False)
+    write_sdist(sdist, "0.6.0", missing=missing)
     with pytest.raises(AssertionError, match=re.escape(missing)):
         verifier_module().check_sdist(sdist, "0.6.0")
 
