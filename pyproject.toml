@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["flit_core>=3.12,<4"]
+build-backend = "flit_core.buildapi"
 
 [project]
 name = "portula"
@@ -43,7 +43,7 @@ Issues = "https://github.com/xu-hao/portula/issues"
 Changelog = "https://github.com/xu-hao/portula/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-test = ["pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "setuptools>=77"]
+test = ["pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "flit_core>=3.12,<4"]
 docs = ["sphinx>=8", "myst-parser>=4", "furo"]
 
 [dependency-groups]
@@ -52,23 +52,19 @@ dev = [
   "PyYAML>=6",
   "markdown-it-py>=3",
   "build>=1.2",
-  "setuptools>=77",
+  "flit_core>=3.12,<4",
   "sphinx>=8",
   "myst-parser>=4",
   "furo",
 ]
 
-[tool.setuptools]
-package-dir = {"" = "src"}
-
-[tool.setuptools.dynamic]
-version = {attr = "portula.__version__"}
-
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-portula = ["py.typed"]
+[tool.flit.sdist]
+include = [
+  "CLAUDE.md", "AGENTS.md", "CHANGELOG.md", ".howhard-description", ".readthedocs.yaml",
+  "agcoord.toml", "gardenia.toml", "plugin.json", "hooks.json",
+  ".agents/", ".claude-plugin/", ".antigravity-plugin/", "hooks/", "skills/", "docs/", "scripts/", "tests/",
+]
+exclude = ["docs/_build/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,15 +1,18 @@
 """Verify built wheel and sdist artifacts in an isolated, stdlib-only venv."""
 
 import ast
+import configparser
 from email.parser import Parser
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import tomllib
+from typing import NamedTuple
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,32 +21,66 @@ MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/p
 PACKAGE_DIRS = ("src", "skills", "hooks", "docs", "scripts", "tests", ".agents", ".claude-plugin", ".antigravity-plugin")
 PACKAGE_FILES = (
     "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "LICENSE",
-    "pyproject.toml", "MANIFEST.in", ".howhard-description", ".readthedocs.yaml", "plugin.json",
+    "pyproject.toml", ".howhard-description", ".readthedocs.yaml", "plugin.json",
     "hooks.json", "agcoord.toml", "gardenia.toml",
 )
 
 
 def check_project_metadata(root: Path = ROOT) -> None:
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["build-system"] == {"requires": ["setuptools>=77"], "build-backend": "setuptools.build_meta"}
+    assert data["build-system"] == {"requires": ["flit_core>=3.12,<4"], "build-backend": "flit_core.buildapi"}
     assert data["project"]["requires-python"] == ">=3.11"
     assert data["project"]["dependencies"] == []
     assert set(data["project"]["optional-dependencies"]) == {"test", "docs"}
 
 
-def expected_sdist_paths() -> set[str]:
-    """Compare the archive against every tracked package file, including references."""
-    if (ROOT / ".git").exists():
-        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
-        return set(PACKAGE_FILES) | {name for name in files if name.split("/", 1)[0] in PACKAGE_DIRS}
-    # Verification also works from an unpacked source distribution.
-    return set(PACKAGE_FILES) | {
-        path.relative_to(ROOT).as_posix() for directory in PACKAGE_DIRS
-        for path in (ROOT / directory).rglob("*") if path.is_file()
-        and "__pycache__" not in path.parts and "_build" not in path.parts
-        and not path.name.endswith((".pyc", ".pyo"))
-        and not any(part.endswith(".egg-info") for part in path.parts)
-    }
+class Entry(NamedTuple):
+    mode: int
+    kind: str
+    target: str = ""
+
+    def describe(self) -> str:
+        target = f" to {self.target!r}" if self.kind == "symlink" else ""
+        return f"{self.mode:04o} {self.kind}{target}"
+
+
+REGULAR = Entry(0o644, "regular file")
+EXECUTABLE = Entry(0o755, "regular file")
+DIRECTORY = Entry(0o755, "directory")
+
+
+def indexed_files() -> dict[str, Entry]:
+    """Read modes and symlink blobs from the index, independently of working-tree permissions."""
+    records = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=ROOT)
+    files = {}
+    for record in records.split(b"\0")[:-1]:
+        metadata, path = record.split(b"\t", 1)
+        mode, oid, stage = metadata.split()
+        assert stage == b"0", f"Unmerged index entry: {os.fsdecode(path)}"
+        if mode == b"120000":
+            target = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=ROOT)
+            entry = Entry(0o755, "symlink", os.fsdecode(target))
+        else:
+            entry = {b"100644": REGULAR, b"100755": EXECUTABLE}[mode]
+        files[os.fsdecode(path)] = entry
+    return files
+
+
+def include_directories(files: dict[str, Entry]) -> None:
+    for name in list(files):
+        for parent in Path(name).parents:
+            if parent != Path("."):
+                files.setdefault(parent.as_posix(), DIRECTORY)
+
+
+def check_members(archive: Path, members: list[tuple[str, Entry]], expected: dict[str, Entry]) -> None:
+    errors = []
+    for name, stored in members:
+        wanted = expected.get(name)
+        if stored != wanted:
+            description = wanted.describe() if wanted else "absent (untracked)"
+            errors.append(f"{name} ({stored.describe()}, expected {description})")
+    assert not errors, f"Invalid members in {archive.name}: {', '.join(errors)}"
 
 
 def read_checkout_version(root: Path = ROOT) -> str:
@@ -77,6 +114,29 @@ def check_wheel(wheel: Path, expected: str) -> None:
     if not wheel.is_file():
         raise FileNotFoundError(f"Expected built wheel at {wheel}")
     with zipfile.ZipFile(wheel) as archive:
+        dist_info = f"portula-{expected}.dist-info"
+        wanted = {path.removeprefix("src/"): entry for path, entry in indexed_files().items()
+                  if path.startswith("src/portula/")}
+        members = []
+        for info in archive.infolist():
+            name = info.filename.removesuffix("/")
+            mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(mode)
+            target = ""
+            if info.is_dir() and file_type in (0, stat.S_IFDIR):
+                kind = "directory"
+            elif not info.is_dir() and file_type in (0, stat.S_IFREG):
+                kind = "regular file"
+            elif not info.is_dir() and file_type == stat.S_IFLNK:
+                kind = "symlink"
+                target = os.fsdecode(archive.read(info))
+            else:
+                kind = "unsupported ZIP member type"
+            if name.startswith(dist_info + "/") and not {"", ".", ".."}.intersection(name.split("/")):
+                wanted[name] = DIRECTORY if info.is_dir() else REGULAR
+            members.append((name, Entry(stat.S_IMODE(mode), kind, target)))
+        include_directories(wanted)
+        check_members(wheel, members, wanted)
         names = set(archive.namelist())
         for member in (
             "portula/__init__.py",
@@ -107,8 +167,12 @@ def check_wheel(wheel: Path, expected: str) -> None:
             if line.startswith("Requires-Dist:") and "; extra ==" not in line
         ]
         assert runtime_deps == [], f"portula must be stdlib-only at runtime, got: {runtime_deps}"
-        entrypoints = archive.read(f"portula-{expected}.dist-info/entry_points.txt").decode("utf-8")
-        assert "portula = portula.cli:main" in entrypoints
+        # The entry points specification reads entry_points.txt as configparser does, with "=" as the only delimiter.
+        entry_points = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+        entry_points.optionxform = str
+        entry_points.read_string(archive.read(f"portula-{expected}.dist-info/entry_points.txt").decode("utf-8"))
+        groups = {group: dict(entry_points[group]) for group in entry_points.sections()}
+        assert groups == {"console_scripts": {"portula": "portula.cli:main"}}, f"Unexpected entry points: {groups}"
 
 
 def check_sdist(sdist: Path, expected: str) -> None:
@@ -116,8 +180,25 @@ def check_sdist(sdist: Path, expected: str) -> None:
         raise FileNotFoundError(f"Expected built sdist at {sdist}")
     prefix = f"portula-{expected}"
     with tarfile.open(sdist) as archive:
+        files = indexed_files()
+        wanted = {f"{prefix}/{path}": entry for path, entry in files.items()}
+        wanted[f"{prefix}/PKG-INFO"] = REGULAR
+        include_directories(wanted)
+        members = []
+        for member in archive:
+            if member.issym():
+                entry = Entry(member.mode, "symlink", member.linkname)
+            elif member.isdir():
+                entry = Entry(member.mode, "directory")
+            elif member.isreg():
+                entry = Entry(member.mode, "regular file")
+            else:
+                entry = Entry(member.mode, "unsupported tar member type")
+            members.append((member.name, entry))
+        check_members(sdist, members, wanted)
         names = set(archive.getnames())
-        for path in sorted(expected_sdist_paths()):
+        required = set(PACKAGE_FILES) | {path for path in files if path.split("/", 1)[0] in PACKAGE_DIRS}
+        for path in sorted(required):
             assert f"{prefix}/{path}" in names, f"Missing {path} in sdist"
         assert not any(name.startswith(f"{prefix}/docs/_build") for name in names), (
             "sdist must exclude docs/_build"

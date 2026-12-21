@@ -154,13 +154,9 @@ def test_markdown_link_check_observes_missing_files_and_ignores_code(tmp_path):
 
 def test_contributor_symlink_resolves_to_canonical_instructions():
     link = ROOT / "CLAUDE.md"
-    if (ROOT / "PKG-INFO").is_file() and not (ROOT / ".git").exists():
-        # Setuptools materializes symlinks as regular files in a source archive.
-        assert link.is_file()
-    else:
-        assert link.is_symlink()
-        assert link.readlink() == Path("AGENTS.md")
-        assert link.resolve() == ROOT / "AGENTS.md"
+    assert link.is_symlink()
+    assert link.readlink() == Path("AGENTS.md")
+    assert link.resolve() == ROOT / "AGENTS.md"
     assert link.read_bytes() == (ROOT / "AGENTS.md").read_bytes()
 
 
@@ -332,20 +328,37 @@ def test_python_build_metadata_contract():
     import tomllib
 
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert data["build-system"] == {"requires": ["setuptools>=77"], "build-backend": "setuptools.build_meta"}
+    assert data["build-system"] == {"requires": ["flit_core>=3.12,<4"], "build-backend": "flit_core.buildapi"}
     assert data["project"]["requires-python"] == ">=3.11"
     assert data["project"]["dependencies"] == []
     extras = data["project"]["optional-dependencies"]
     assert set(extras) == {"test", "docs"}
-    assert set(extras["test"]) == {"pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "setuptools>=77"}
+    assert set(extras["test"]) == {"pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "flit_core>=3.12,<4"}
     assert set(extras["docs"]) == {"sphinx>=8", "myst-parser>=4", "furo"}
 
 
-@pytest.mark.parametrize("change", ["python-floor", "test-extra", "docs-extra", "runtime-dependency"])
-def test_wheel_verifier_rejects_wrong_metadata(tmp_path, change):
-    import zipfile
+@pytest.fixture
+def archive_checkout(tmp_path, private_home):
+    if (ROOT / ".git").exists():
+        return ROOT
+    # The shipped suite has no index. Give its archive fixtures a disposable one.
+    checkout = tmp_path / "archive-index"
+    shutil.copytree(ROOT, checkout, symlinks=True, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "_build", ".pytest_cache"))
+    subprocess.run(["git", "init", "-q", checkout], check=True)
+    subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+    return checkout
 
-    verifier = verifier_module()
+
+@pytest.fixture
+def verifier(archive_checkout):
+    module = verifier_module()
+    module.ROOT = archive_checkout
+    return module
+
+
+@pytest.mark.parametrize("change", ["python-floor", "test-extra", "docs-extra", "runtime-dependency"])
+def test_wheel_verifier_rejects_wrong_metadata(tmp_path, change, verifier):
     metadata = "Version: 0.6.0\nRequires-Python: >=3.11\nProvides-Extra: test\nProvides-Extra: docs\n"
     if change == "python-floor":
         metadata = metadata.replace(">=3.11", ">=3.10")
@@ -354,14 +367,111 @@ def test_wheel_verifier_rejects_wrong_metadata(tmp_path, change):
     else:
         metadata += "Requires-Dist: dependency\n"
     wheel = tmp_path / "test.whl"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        for path in (ROOT / "src" / "portula").glob("*"):
-            if path.is_file():
-                archive.writestr("portula/" + path.name, path.read_bytes())
-        archive.writestr("portula-0.6.0.dist-info/METADATA", metadata)
-        archive.writestr("portula-0.6.0.dist-info/entry_points.txt", "[console_scripts]\nportula = portula.cli:main\n")
+    write_wheel(wheel, "0.6.0", metadata)
     with pytest.raises(AssertionError):
         verifier.check_wheel(wheel, "0.6.0")
+
+
+def write_wheel(wheel, version, metadata, modes=None):
+    """Write a wheel with explicit modes, including any extra test member."""
+    import zipfile
+
+    modes = modes or {}
+
+    members = {"portula/" + path.name: path.read_bytes() for path in (ROOT / "src" / "portula").glob("*") if path.is_file()}
+    members[f"portula-{version}.dist-info/METADATA"] = metadata.encode()
+    members[f"portula-{version}.dist-info/entry_points.txt"] = b"[console_scripts]\nportula=portula.cli:main\n"
+    for name in modes:
+        members.setdefault(name, b"")
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, data in members.items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (0o100000 | modes.get(name, 0o644)) << 16
+            archive.writestr(info, data)
+
+
+def write_sdist(sdist, version, missing=None, modes=None, links=None):
+    """Set every mode explicitly and optionally add or replace archive members."""
+    import tarfile
+
+    modes = dict(modes or {})
+    links = links or {}
+
+    prefix = f"portula-{version}"
+    paths = [ROOT / name for name in ("AGENTS.md", "CLAUDE.md", "README.md",
+                                      "CHANGELOG.md", "LICENSE", "pyproject.toml", ".howhard-description", "plugin.json",
+                                      "hooks.json", ".readthedocs.yaml", "agcoord.toml", "gardenia.toml")]
+    for folder in ("skills", "hooks", "docs", "scripts", "tests", "src/portula", ".agents", ".claude-plugin", ".antigravity-plugin"):
+        paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file()
+                     and "__pycache__" not in p.parts and "_build" not in p.parts)
+
+    def set_mode(member):
+        default = 0o755 if member.issym() or member.name == f"{prefix}/scripts/check" else 0o644
+        member.mode = modes.pop(member.name, default)
+        if member.name in links:
+            member.type = tarfile.SYMTYPE
+            member.linkname = links[member.name]
+            member.size = 0
+        return member
+
+    with tarfile.open(sdist, "w:gz") as archive:
+        top = tarfile.TarInfo(prefix)
+        top.type = tarfile.DIRTYPE
+        top.mode = modes.pop(prefix, 0o755)
+        archive.addfile(top)
+        for path in paths:
+            name = path.relative_to(ROOT).as_posix()
+            if name != missing:
+                archive.add(path, arcname=f"{prefix}/{name}", recursive=False, filter=set_mode)
+
+        for name, mode in modes.items():
+            member = tarfile.TarInfo(name)
+            member.mode = mode
+            archive.addfile(member)
+
+
+@pytest.mark.parametrize(("name", "mode", "expected"), [
+    ("portula/cli.py", 0o600, "0644"),
+    ("{prefix}.dist-info/METADATA", 0o600, "0644"),
+    ("portula/config.py", 0o2644, "0644"),
+    ("portula/cli.py", 0o755, "0644"),
+    ("portula/cli.py.bak", 0o644, "untracked"),
+])
+def test_wheel_member_contract(tmp_path, verifier, name, mode, expected):
+    version = verifier.read_checkout_version()
+    name = name.format(prefix=f"portula-{version}")
+    metadata = f"Version: {version}\nRequires-Python: >=3.11\nProvides-Extra: test\nProvides-Extra: docs\n"
+    wheel = tmp_path / "test.whl"
+    write_wheel(wheel, version, metadata, {name: mode})
+    with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*{mode:04o}.*{expected}"):
+        verifier.check_wheel(wheel, version)
+
+
+@pytest.mark.parametrize(("suffix", "mode", "expected"), [
+    ("/README.md", 0o600, "0644"),
+    ("", 0o700, "0755"),
+    ("", 0o704, "0755"),
+    ("/scripts/check", 0o644, "0755"),
+    ("/src/portula/config.py", 0o2644, "0644"),
+    ("/tests/stray.pyc", 0o644, "untracked"),
+])
+def test_sdist_member_contract(tmp_path, verifier, suffix, mode, expected):
+    version = verifier.read_checkout_version()
+    name = f"portula-{version}{suffix}"
+    sdist = tmp_path / "test.tar.gz"
+    write_sdist(sdist, version, modes={name: mode})
+    with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*{mode:04o}.*{expected}"):
+        verifier.check_sdist(sdist, version)
+
+
+@pytest.mark.parametrize(("path", "expected"), [("CLAUDE.md", "AGENTS.md"), ("README.md", "regular file")])
+def test_sdist_rejects_unexpected_symlink(tmp_path, verifier, path, expected):
+    version = verifier.read_checkout_version()
+    name = f"portula-{version}/{path}"
+    sdist = tmp_path / "test.tar.gz"
+    write_sdist(sdist, version, links={name: "LICENSE"})
+    with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*{expected}"):
+        verifier.check_sdist(sdist, version)
 
 
 @pytest.mark.parametrize("missing", [
@@ -374,24 +484,51 @@ def test_wheel_verifier_rejects_wrong_metadata(tmp_path, change):
     "src/portula/hooks.py",
     "src/portula/validation.py",
 ])
-def test_sdist_verifier_rejects_any_missing_package_file(tmp_path, missing):
-    import tarfile
-
+def test_sdist_verifier_rejects_any_missing_package_file(tmp_path, missing, verifier):
     sdist = tmp_path / "test.tar.gz"
     # A complete disposable archive, minus one real file, avoids rebuilding in tests.
-    paths = [ROOT / name for name in ("AGENTS.md", "CLAUDE.md", "README.md",
-                                      "CHANGELOG.md", "LICENSE", "pyproject.toml", ".howhard-description", "plugin.json",
-                                      "hooks.json", "MANIFEST.in", ".readthedocs.yaml", "agcoord.toml", "gardenia.toml")]
-    for folder in ("skills", "hooks", "docs", "scripts", "tests", "src/portula", ".agents", ".claude-plugin", ".antigravity-plugin"):
-        paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file()
-                     and "__pycache__" not in p.parts and "_build" not in p.parts)
-    with tarfile.open(sdist, "w:gz", dereference=True) as archive:
-        for path in paths:
-            name = path.relative_to(ROOT).as_posix()
-            if name != missing:
-                archive.add(path, arcname="portula-0.6.0/" + name, recursive=False)
+    write_sdist(sdist, "0.6.0", missing=missing)
     with pytest.raises(AssertionError, match=re.escape(missing)):
-        verifier_module().check_sdist(sdist, "0.6.0")
+        verifier.check_sdist(sdist, "0.6.0")
+
+
+
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="requires the committed source checkout")
+def test_committed_build_under_private_umask(tmp_path):
+    import stat
+    import tarfile
+    import zipfile
+
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "--no-local", ROOT, clone], umask=0o077, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT)
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone) == head
+    assert stat.S_IMODE((clone / "scripts/check").stat().st_mode) == 0o700
+    assert stat.S_IMODE((clone / "src/portula/cli.py").stat().st_mode) == 0o600
+
+    subprocess.run([sys.executable, "-m", "build", "--no-isolation"], cwd=clone, umask=0o077, check=True)
+    verifier = verifier_module()
+    verifier.ROOT = clone
+    version = verifier.read_checkout_version(clone)
+    sdist, = (clone / "dist").glob("*.tar.gz")
+    wheel, = (clone / "dist").glob("*.whl")
+    verifier.check_sdist(sdist, version)
+    verifier.check_wheel(wheel, version)
+
+    modes = {}
+    for record in subprocess.check_output(["git", "ls-files", "-sz"], cwd=clone).split(b"\0")[:-1]:
+        metadata, path = record.split(b"\t", 1)
+        modes[os.fsdecode(path)] = {b"100755": 0o755, b"100644": 0o644, b"120000": 0o755}[metadata.split()[0]]
+    with tarfile.open(sdist) as archive:
+        for member in archive:
+            path = member.name.removeprefix(f"portula-{version}/")
+            expected = 0o755 if member.isdir() else 0o644 if path == "PKG-INFO" else modes[path]
+            assert member.mode == expected, member.name
+    with zipfile.ZipFile(wheel) as archive:
+        for member in archive.infolist():
+            path = member.filename
+            expected = 0o644 if path.startswith(f"portula-{version}.dist-info/") else modes[f"src/{path}"]
+            assert stat.S_IMODE(member.external_attr >> 16) == expected, path
 
 
 @pytest.fixture

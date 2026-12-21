@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- The sdist and wheel use `flit_core`. A clean Git checkout produces files with mode
+  0644 and executable scripts with mode 0755, including under umask 077. The release
+  check compares archive paths, modes, and symlink targets with the Git index. It
+  rejects unexpected permissions (including special bits) and untracked files in the
+  sdist or wheel package. Generated distribution metadata is allowed. The sdist drops
+  `MANIFEST.in`, `setup.cfg`, and `src/portula.egg-info/`, and preserves `CLAUDE.md` as
+  a symlink to `AGENTS.md`. The wheel drops `top_level.txt` (#15).
+
 ## 0.2.0 (2026-12-19)
 
 ### Changed
