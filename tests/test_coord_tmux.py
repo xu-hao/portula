@@ -1519,4 +1519,5 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # In a container where pytest is PID 1, orphaned grandchildren stay zombies until exit.
+    return _process_start_time(pid) is not None

@@ -15,7 +15,7 @@ import sys
 
 import pytest
 
-from coordinator_pane import Pane
+from coordinator_pane import Pane, in_child_pid_namespace
 from portula import process
 from portula.process import launch_origin
 from test_coord_handoff import fake_tmux_bin, init_git_repo, run_cli, tmux_calls  # noqa: F401 (fixture)
@@ -187,6 +187,10 @@ def test_codex_coordinators_keep_their_own_workstreams_beside_a_shared_server(co
     assert "workstream=cdx " in first[0][1]
 
 
+@pytest.mark.skipif(
+    in_child_pid_namespace(),
+    reason="cannot prove no coordinator pane exists after exit inside a child PID namespace",
+)
 @pytest.mark.parametrize("action", [["--to", "claude"], ["--release"]], ids=["to", "release"])
 def test_an_ordinary_session_of_a_server_that_a_coordinator_started_cannot_act_as_it(
     codex: Codex, action: list[str]
@@ -264,6 +268,7 @@ def test_no_pane_above_is_certain_only_if_nothing_is_hidden(
         (proc / str(pid) / "stat").write_text(f"{pid} (a) b) S {parent} {pid} {pid} 0\n")
 
     add(1, 0, "bwrap" if case == "sandbox" else "init")
+    monkeypatch.setattr(process.os, "getppid", lambda: 200)
     if case != "unreadable":
         add(os.getppid(), 1, "codex", "app-server")
     if case == "container":  # the coordinator's pane can be seen, and is not above this process

@@ -11,6 +11,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from portula import process
+
 SRC = Path(__file__).resolve().parents[1] / "src"
 HOSTS = ("claude", "codex", "agy")
 
@@ -87,3 +89,11 @@ class Pane:
         )
         assert proc.returncode == 0, proc.stderr
         return [(code, out, err) for code, out, err in json.loads(proc.stdout)]
+
+
+def in_child_pid_namespace() -> bool:
+    """Whether tests run inside a child PID namespace where host PIDs above PID 1 are hidden."""
+    try:
+        return os.readlink("/proc/self/ns/pid") != process._INITIAL_PID_NAMESPACE
+    except OSError:
+        return True
