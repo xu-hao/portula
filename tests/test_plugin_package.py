@@ -373,11 +373,11 @@ def write_wheel(wheel, version, metadata, private=()):
             archive.writestr(info, data)
 
 
-def write_sdist(sdist, version, missing=None, private=None):
+def write_sdist(sdist, version, missing=None, private=None, top_mode=0o755):
     """Write a complete disposable sdist of the checkout, minus ``missing``.
 
     Everyone can read its members, whatever the modes of the checkout's files, except ``private``:
-    a file gets mode 0600 and the top directory 0700.
+    a private file gets mode 0600. The caller sets the top directory's mode.
     """
     import tarfile
 
@@ -396,7 +396,7 @@ def write_sdist(sdist, version, missing=None, private=None):
     with tarfile.open(sdist, "w:gz", dereference=True) as archive:
         top = tarfile.TarInfo(prefix)
         top.type = tarfile.DIRTYPE
-        top.mode = 0o700 if private == prefix else 0o755
+        top.mode = top_mode
         archive.addfile(top)
         for path in paths:
             name = path.relative_to(ROOT).as_posix()
@@ -416,13 +416,13 @@ def test_wheel_verifier_rejects_files_others_cannot_read(tmp_path, private):
         verifier.check_wheel(wheel, version)
 
 
-@pytest.mark.parametrize(("private", "mode"), [("{prefix}/README.md", "0600"), ("{prefix}", "0700")])
+@pytest.mark.parametrize(("private", "mode"), [("{prefix}/README.md", "0600"), ("{prefix}", "0700"), ("{prefix}", "0704")])
 def test_sdist_verifier_rejects_files_others_cannot_read(tmp_path, private, mode):
     verifier = verifier_module()
     version = verifier.read_checkout_version()
     private = private.format(prefix=f"portula-{version}")
     sdist = tmp_path / "test.tar.gz"
-    write_sdist(sdist, version, private=private)
+    write_sdist(sdist, version, private=private, top_mode=int(mode, 8) if private == f"portula-{version}" else 0o755)
     with pytest.raises(AssertionError, match=re.escape(f"that others cannot read: {private} ({mode})")):
         verifier.check_sdist(sdist, version)
 

@@ -35,7 +35,9 @@ The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-w
 `python -m sphinx -W --keep-going -b html docs docs/_build/html`. Tests drive the
 `portula` CLI with stub hosts, a stub quota command, and a private tmux server per
 test, and stop everything they start. `tests/conftest.py` gives each test its own `HOME`
-and `XDG_*` folders and fails a test that touches the real ones or runs a real host. The wheel check installs the built wheel in a
+and `XDG_*` folders and fails a test that touches the real ones or runs a real host. The release check inspects the permissions stored in both archives.
+Every file must be readable by others, and directories must also be searchable by others.
+The wheel check installs the built wheel in a
 clean stdlib-only virtual environment and smoke-tests the CLI; the plugin check runs
 the Claude Code and Antigravity validators without installing anything.
 
