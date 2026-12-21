@@ -32,9 +32,13 @@ bash scripts/check
 
 For portable `agc run` overflow checks (such as `python -m pytest -q`),
 `.agcoord/overflow.json` and `.agcoord/Dockerfile` declare a Python 3.12 toolchain image
-with `git`, `procps`, `tmux`, and the `test` and `docs` extras. The full gate (`[gate]`
-in `agcoord.toml`) remains local (`no_overflow = true`) because `scripts/check-plugins.py`
-invokes the workstation `claude` and `agy` validators.
+with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-root user
+`runner`. Portable `sphinx` and `build` overflow runs should write outputs under `/tmp`
+(for example `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` and
+`python -m build --no-isolation -o /tmp/dist`). The full gate (`[gate]` in
+`agcoord.toml`) remains local (`no_overflow = true`) because `scripts/check-plugins.py`
+invokes the workstation `claude` and `agy` validators and `scripts/verify-wheel.py` reads
+the Git index (omitted from overflow source layers).
 
 The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
 `python scripts/check-plugins.py`, and

@@ -15,7 +15,7 @@ import sys
 
 import pytest
 
-from coordinator_pane import Pane
+from coordinator_pane import Pane, in_child_pid_namespace
 from portula import process
 from portula.process import launch_origin
 from test_coord_handoff import fake_tmux_bin, init_git_repo, run_cli, tmux_calls  # noqa: F401 (fixture)
@@ -187,15 +187,8 @@ def test_codex_coordinators_keep_their_own_workstreams_beside_a_shared_server(co
     assert "workstream=cdx " in first[0][1]
 
 
-def _in_child_pid_namespace() -> bool:
-    try:
-        return os.readlink("/proc/self/ns/pid") != process._INITIAL_PID_NAMESPACE
-    except OSError:
-        return True
-
-
 @pytest.mark.skipif(
-    _in_child_pid_namespace(),
+    in_child_pid_namespace(),
     reason="cannot prove no coordinator pane exists after exit inside a child PID namespace",
 )
 @pytest.mark.parametrize("action", [["--to", "claude"], ["--release"]], ids=["to", "release"])
