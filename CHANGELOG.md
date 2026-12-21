@@ -4,12 +4,13 @@
 
 ### Changed
 
-- The sdist and wheel are built with `flit_core`, which gives every file in them mode 0644,
-  or 0755 for an executable script, whatever the umask and file modes of the build. With
-  setuptools, a build with umask 077 made files that only their owner could read, and
-  `scripts/verify-wheel.py` now refuses such archives. The sdist no longer contains
-  `MANIFEST.in`, `setup.cfg`, or `src/portula.egg-info/`, its `CLAUDE.md` is a symbolic link
-  to `AGENTS.md` as in the repository, and the wheel has no `top_level.txt` (#15).
+- The sdist and wheel use `flit_core`. A clean Git checkout produces files with mode
+  0644 and executable scripts with mode 0755, including under umask 077. The release
+  check compares archive paths, modes, and symlink targets with the Git index. It
+  rejects unexpected permissions (including special bits) and untracked files in the
+  sdist or wheel package. Generated distribution metadata is allowed. The sdist drops
+  `MANIFEST.in`, `setup.cfg`, and `src/portula.egg-info/`, and preserves `CLAUDE.md` as
+  a symlink to `AGENTS.md`. The wheel drops `top_level.txt` (#15).
 
 ## 0.2.0 (2026-12-19)
 
