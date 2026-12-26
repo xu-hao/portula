@@ -1047,3 +1047,147 @@ def test_all_five_org_formats_mobile_widths_and_mermaid_escaping(repo: Path) -> 
     assert reopened["node"]["status"] == "active"  # type: ignore[index]
     assert reopened["node"]["finished_at"] is None  # type: ignore[index]
     assert reopened["node"]["parent_node_id"] is None  # type: ignore[index]
+
+
+# ---------------------------------------------------------------------------
+# 6. Baton-node lifecycle guard and explicit helper role precedence
+# ---------------------------------------------------------------------------
+
+
+def test_org_update_refuses_status_role_and_workstream_drift_on_baton_nodes(repo: Path) -> None:
+    for ws, stamp in (("umbrella", "2026-12-21T09:00:00Z"), ("ops", "2026-12-21T09:01:00Z")):
+        run_json(
+            ["coord", "--workstream", ws, "--host", "claude", "--no-attach", "--now", stamp],
+            cwd=repo,
+        )
+
+    baton_status = store_for(repo).get_baton("ops")["status"]  # type: ignore[index]
+    assert baton_status in ("pending_launch", "active")
+    for status in ("done", "failed", "released", "active"):
+        code, out, err = run_cli(["org", "update", "ws:ops", "--status", status], cwd=repo)
+        assert (code, out) == (1, "")
+        assert "ws:ops" in err and "portula handoff --release" in err
+    # A refused status rejects the whole update, including the label that came with it.
+    code, _, err = run_cli(
+        ["org", "update", "ws:ops", "--status", "done", "--label", "must not stick"], cwd=repo
+    )
+    assert code == 1 and "portula handoff --release" in err
+    for flag, value in (("--role", "leaf-worker"), ("--workstream", "umbrella")):
+        code, out, err = run_cli(["org", "update", "ws:ops", flag, value], cwd=repo)
+        assert (code, out) == (1, "")
+        assert "ws:ops" in err
+
+    node = store_for(repo).get_org_node("ws:ops")
+    assert node is not None
+    assert (node["status"], node["role"], node["workstream"], node["label"], node["finished_at"]) == (
+        "active",  # every unreleased baton shows as an active node
+        "workstream-coordinator",
+        "ops",
+        None,
+        None,
+    )
+    assert store_for(repo).get_baton("ops")["status"] == baton_status  # type: ignore[index]
+
+    # Annotating and parenting the baton node stay allowed, as do values that restate the baton.
+    updated = run_json(
+        [
+            "org",
+            "update",
+            "ws:ops",
+            "--label",
+            "Ops workstream",
+            "--parent",
+            "ws:umbrella",
+            "--role",
+            "workstream-coordinator",
+            "--workstream",
+            "ops",
+            "--now",
+            "2026-12-21T09:02:00Z",
+        ],
+        cwd=repo,
+    )
+    assert updated["node"]["label"] == "Ops workstream"  # type: ignore[index]
+    assert updated["node"]["parent_node_id"] == "ws:umbrella"  # type: ignore[index]
+    assert updated["node"]["status"] == "active"  # type: ignore[index]
+    assert store_for(repo).get_baton("ops")["parent_workstream"] == "umbrella"  # type: ignore[index]
+
+    cleared = run_json(
+        ["org", "update", "ws:ops", "--clear-parent", "--now", "2026-12-21T09:03:00Z"], cwd=repo
+    )
+    assert cleared["node"]["parent_node_id"] is None  # type: ignore[index]
+    assert cleared["node"]["label"] == "Ops workstream"  # type: ignore[index]
+    assert store_for(repo).get_baton("ops")["parent_workstream"] is None  # type: ignore[index]
+
+
+def test_helper_discovery_honors_explicit_role_and_keeps_refined_role_on_refire(repo: Path) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        workstream="ops",
+        host="claude",
+        start_dir=repo,
+        session_id="claude-coord-1",
+        status="active",
+        now="2026-12-21T10:00:00Z",
+    )
+
+    def fire(agent_id: str, agent_type: str | None, env: dict[str, str], minute: int) -> dict[str, object]:
+        payload: dict[str, object] = {"session_id": "claude-coord-1", "agent_id": agent_id}
+        if agent_type is not None:
+            payload["agent_type"] = agent_type
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", "claude", "--now", f"2026-12-21T10:{minute:02d}:00Z"],
+            cwd=repo,
+            stdin_text=json.dumps(payload),
+            env=env,
+        )
+        assert (code, json.loads(out), err) == (0, {}, "")
+        node = store.get_org_node(f"claude:claude-coord-1:{agent_id}")
+        assert node is not None
+        return node
+
+    # An explicit PORTULA_ROLE wins over a delegated agent_type, leaf-worker included.
+    assert fire("a-leaf", "reviewer", {"PORTULA_ROLE": "leaf-worker"}, 1)["role"] == "leaf-worker"
+    assert fire("a-epic", "reviewer", {"PORTULA_ROLE": "epic-coordinator"}, 2)["role"] == (
+        "epic-coordinator"
+    )
+    # agent_type decides only when PORTULA_ROLE is unset, empty, or not a delegated role.
+    assert fire("a-unset", "reviewer", {}, 3)["role"] == "reviewer"
+    assert fire("a-empty", "reviewer", {"PORTULA_ROLE": "  "}, 4)["role"] == "reviewer"
+    assert fire("a-coord", "reviewer", {"PORTULA_ROLE": "workstream-coordinator"}, 5)["role"] == (
+        "reviewer"
+    )
+    assert fire("a-bogus", "reviewer", {"PORTULA_ROLE": "not-a-role"}, 6)["role"] == "reviewer"
+    assert fire("a-plain", "Explore", {}, 7)["role"] == "leaf-worker"
+
+    # A re-fired session-start with no explicit role keeps a role refined by an earlier hook or the CLI.
+    assert fire("a-unset", "Explore", {}, 8)["role"] == "reviewer"
+    assert fire("a-epic", None, {"PORTULA_ROLE": "workstream-coordinator"}, 9)["role"] == (
+        "epic-coordinator"
+    )
+    refined = run_json(
+        [
+            "org",
+            "update",
+            "claude:claude-coord-1:a-plain",
+            "--role",
+            "epic-coordinator",
+            "--label",
+            "Billing epic",
+            "--now",
+            "2026-12-21T10:10:00Z",
+        ],
+        cwd=repo,
+    )
+    assert refined["node"]["role"] == "epic-coordinator"  # type: ignore[index]
+    replayed = fire("a-plain", "Explore", {}, 11)
+    assert (replayed["role"], replayed["label"], replayed["parent_node_id"], replayed["status"]) == (
+        "epic-coordinator",
+        "Explore",
+        "ws:ops",
+        "active",
+    )
+
+    # An explicit role or delegated agent_type on a re-fire still replaces the recorded role.
+    assert fire("a-plain", "reviewer", {}, 12)["role"] == "reviewer"
+    assert fire("a-plain", "reviewer", {"PORTULA_ROLE": "leaf-worker"}, 13)["role"] == "leaf-worker"

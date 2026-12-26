@@ -1654,9 +1654,14 @@ class BatonStore:
         pid: int | None = None,
         label: str | None = None,
         status: str = "active",
+        keep_existing_role: bool = False,
         now: str | None = None,
     ) -> dict[str, object]:
-        """Create or update an ``org_nodes`` row with cycle checking."""
+        """Create or update an ``org_nodes`` row with cycle checking.
+
+        With *keep_existing_role*, *role* applies only to a new row: a row already
+        recorded keeps the role it has.
+        """
         norm_id = normalize_node_id(node_id, field="node_id")
         norm_source = normalize_org_source(source)
         if norm_source != "baton" and norm_id.startswith("ws:"):
@@ -1718,6 +1723,9 @@ class BatonStore:
                         eff_ws = None
             if eff_ws is None and existing is not None:
                 eff_ws = existing["workstream"]
+
+            if keep_existing_role and existing is not None:
+                norm_role = str(existing["role"])
 
             is_terminal = norm_status in ("done", "failed", "released")
             finished_at = timestamp if is_terminal else None
@@ -1845,6 +1853,11 @@ class BatonStore:
                 raise PortulaError(f"org update: unknown org node {norm_id!r}")
 
             if existing["source"] == "baton":
+                if norm_status is not None:
+                    raise PortulaError(
+                        f"org update: status of workstream baton node {norm_id!r} is managed by "
+                        "its baton; release it with `portula handoff --release`"
+                    )
                 if norm_role is not None and norm_role != "workstream-coordinator":
                     raise PortulaError(
                         f"org update: cannot change role of workstream baton node {norm_id!r}"
