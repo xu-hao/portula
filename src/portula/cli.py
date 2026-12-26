@@ -24,9 +24,22 @@ from .coord import (
 )
 from .files import refuse_symlink
 from .hooks import HOOK_EVENTS, run_hook
+from .org import (
+    build_org_view,
+    format_org_node_result_text,
+    org_done,
+    org_register,
+    org_update,
+    render_org_markdown,
+    render_org_mermaid,
+    render_org_mobile,
+    render_org_tree,
+    resolve_org_output_format,
+    validate_mobile_width,
+)
 from .state import expand_home
 from .store import BatonStore
-from .validation import HOSTS, PortulaError
+from .validation import HOSTS, ORG_FORMATS, ORG_NODE_STATUSES, ROLES, PortulaError
 
 _WORKSTREAM_HELP = "Workstream name (default: this coordinator's own, else the repository's name)."
 
@@ -60,6 +73,39 @@ def _make_common_parent() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="Emit machine-readable JSON on stdout.",
+    )
+    return parent
+
+
+def _make_org_tree_parent() -> argparse.ArgumentParser:
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument(
+        "--workstream",
+        dest="workstream",
+        default=argparse.SUPPRESS,
+        help="Scope the org hierarchy to this workstream's subtree.",
+    )
+    parent.add_argument(
+        "--all",
+        dest="include_all",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Include finished and released nodes alongside active and waiting ones.",
+    )
+    parent.add_argument(
+        "--format",
+        dest="org_format",
+        choices=ORG_FORMATS,
+        default=argparse.SUPPRESS,
+        help="Output renderer (tree for terminals; mobile, markdown, or mermaid for chat/Claude Mobile; json).",
+    )
+    parent.add_argument(
+        "--width",
+        dest="width",
+        type=int,
+        default=argparse.SUPPRESS,
+        metavar="COLS",
+        help="Maximum line width for --format mobile (default: 40, minimum: 28).",
     )
     return parent
 
@@ -114,6 +160,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--workstream",
         default=None,
         help=_WORKSTREAM_HELP,
+    )
+    coord_parser.add_argument(
+        "--parent",
+        default=None,
+        metavar="WORKSTREAM",
+        help="Optional parent workstream name in a multi-layer hierarchy.",
     )
     coord_parser.add_argument("--prompt", default=None, help="Optional initial prompt for a new baton.")
     coord_parser.add_argument(
@@ -233,6 +285,107 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass cooldown and hysteresis thresholds on --auto / --check.",
     )
 
+    # portula org [tree|register|update|done]
+    org_tree_common = _make_org_tree_parent()
+    org_parser = subparsers.add_parser(
+        "org",
+        parents=[common, org_tree_common],
+        help="Inspect or update the multi-layer coordinator and worker org hierarchy.",
+    )
+    org_parser.set_defaults(
+        org_command=None,
+        workstream=None,
+        include_all=False,
+        org_format=None,
+        width=None,
+    )
+    org_sub = org_parser.add_subparsers(dest="org_command", required=False)
+    org_sub.add_parser(
+        "tree",
+        parents=[common, org_tree_common],
+        help="Render the coordinator and worker org chart (terminal tree, mobile card, markdown, mermaid, or JSON).",
+    )
+
+    org_register_parser = org_sub.add_parser(
+        "register",
+        parents=[common],
+        help="Register or update an explicit coordinator or worker node in org_nodes.",
+    )
+    org_register_parser.add_argument(
+        "--role",
+        required=True,
+        help="Node role (" + ", ".join(ROLES) + ").",
+    )
+    org_register_parser.add_argument("--id", dest="node_id", default=None, metavar="NODE_ID", help="Explicit node ID.")
+    org_register_parser.add_argument(
+        "--parent",
+        dest="parent_node_id",
+        default=None,
+        metavar="NODE_ID",
+        help="Parent node ID (default: PORTULA_PARENT_NODE, else ws:<workstream> when managed).",
+    )
+    org_register_parser.add_argument(
+        "--workstream",
+        dest="workstream",
+        default=argparse.SUPPRESS,
+        help="Associated workstream name (inherited from parent or environment when omitted).",
+    )
+    org_register_parser.add_argument("--host", choices=HOSTS, default=None, help="Host client identifier.")
+    org_register_parser.add_argument("--session-id", dest="session_id", default=None, metavar="ID", help="Host session ID.")
+    org_register_parser.add_argument("--agent-id", dest="agent_id", default=None, metavar="ID", help="Subagent ID.")
+    org_register_parser.add_argument("--pid", type=int, default=None, metavar="PID", help="OS process ID.")
+    org_register_parser.add_argument("--label", default=None, metavar="TEXT", help="Human-readable task or ticket label.")
+    org_register_parser.add_argument(
+        "--status",
+        choices=ORG_NODE_STATUSES,
+        default="active",
+        help="Initial node status (default: active).",
+    )
+
+    org_update_parser = org_sub.add_parser(
+        "update",
+        parents=[common],
+        help="Update status, label, parent, role, or workstream on an existing org node.",
+    )
+    org_update_parser.add_argument("node_id", metavar="NODE_ID", help="Existing org node ID to update.")
+    org_update_parser.add_argument("--status", choices=ORG_NODE_STATUSES, default=None, help="Updated node status.")
+    org_update_parser.add_argument("--label", default=None, metavar="TEXT", help="Updated human-readable label.")
+    org_parent_group = org_update_parser.add_mutually_exclusive_group()
+    org_parent_group.add_argument(
+        "--parent",
+        dest="parent_node_id",
+        default=None,
+        metavar="NODE_ID",
+        help="New parent node ID (cycle-checked).",
+    )
+    org_parent_group.add_argument(
+        "--clear-parent",
+        action="store_true",
+        default=False,
+        help="Detach this node from its parent so it becomes a top-level root.",
+    )
+    org_update_parser.add_argument("--role", default=None, help="Updated role (" + ", ".join(ROLES) + ").")
+    org_update_parser.add_argument(
+        "--workstream",
+        dest="workstream",
+        default=argparse.SUPPRESS,
+        help="Updated workstream name.",
+    )
+
+    org_done_parser = org_sub.add_parser(
+        "done",
+        parents=[common],
+        help="Mark an existing delegated org node done (or failed with --failed).",
+    )
+    org_done_parser.add_argument("node_id", metavar="NODE_ID", help="Existing org node ID to finish.")
+    org_done_parser.add_argument(
+        "--failed",
+        action="store_true",
+        default=False,
+        help="Mark the node as failed instead of done.",
+    )
+    org_done_parser.add_argument("--label", default=None, metavar="TEXT", help="Optional final label.")
+
     # portula hook
     hook_parser = subparsers.add_parser(
         "hook",
@@ -298,6 +451,8 @@ def _format_baton_text(baton: Mapping[str, object]) -> str:
         f"status={baton['status']}",
         f"mode={baton['launch_mode']}",
     ]
+    if baton.get("parent_workstream"):
+        bits.append(f"parent={baton['parent_workstream']}")
     if baton["session_id"]:
         bits.append(f"session={baton['session_id']}")
     if baton["pending_prompt"]:
@@ -340,6 +495,10 @@ def _format_status_text(status: Mapping[str, object]) -> str:
         lines.append("  (none)")
     lines.append(f"historical_sessions: {len(historical_sessions)}")
     lines.append(f"handoffs: {len(handoffs)}")
+    org_nodes = status.get("org_nodes", [])
+    assert isinstance(org_nodes, list)
+    active_org = sum(1 for n in org_nodes if isinstance(n, Mapping) and n.get("status") == "active")
+    lines.append(f"org_nodes: {active_org} active, {len(org_nodes)} total")
     return "\n".join(lines) + "\n"
 
 
@@ -532,6 +691,85 @@ def main(
                 out_stream.write(_format_status_text(status))
             return 0
 
+        if args.command == "org":
+            subcmd = args.org_command
+            if subcmd in (None, "tree"):
+                fmt = resolve_org_output_format(args.org_format, as_json=args.as_json)
+                width = validate_mobile_width(args.width) if (fmt == "mobile" or args.width is not None) else 40
+                view = build_org_view(
+                    store,
+                    workstream=args.workstream,
+                    include_all=bool(args.include_all),
+                    now=args.now,
+                )
+                if fmt == "json":
+                    _write_json(out_stream, view)
+                elif fmt == "tree":
+                    out_stream.write(render_org_tree(view))
+                elif fmt == "mobile":
+                    out_stream.write(render_org_mobile(view, width=width))
+                elif fmt == "markdown":
+                    out_stream.write(render_org_markdown(view))
+                elif fmt == "mermaid":
+                    out_stream.write(render_org_mermaid(view))
+                return 0
+
+            if subcmd == "register":
+                reg_result = org_register(
+                    store,
+                    role=args.role,
+                    node_id=args.node_id,
+                    parent_node_id=args.parent_node_id,
+                    workstream=args.workstream,
+                    host=args.host,
+                    session_id=args.session_id,
+                    agent_id=args.agent_id,
+                    pid=args.pid,
+                    label=args.label,
+                    status=args.status,
+                    env=env_map,
+                    now=args.now,
+                )
+                if args.as_json:
+                    _write_json(out_stream, reg_result)
+                else:
+                    out_stream.write(format_org_node_result_text(reg_result))
+                return 0
+
+            if subcmd == "update":
+                upd_result = org_update(
+                    store,
+                    node_id=args.node_id,
+                    status=args.status,
+                    label=args.label,
+                    parent_node_id=args.parent_node_id,
+                    clear_parent=args.clear_parent,
+                    role=args.role,
+                    workstream=args.workstream,
+                    now=args.now,
+                )
+                if args.as_json:
+                    _write_json(out_stream, upd_result)
+                else:
+                    out_stream.write(format_org_node_result_text(upd_result))
+                return 0
+
+            if subcmd == "done":
+                done_result = org_done(
+                    store,
+                    node_id=args.node_id,
+                    failed=args.failed,
+                    label=args.label,
+                    now=args.now,
+                )
+                if args.as_json:
+                    _write_json(out_stream, done_result)
+                else:
+                    out_stream.write(format_org_node_result_text(done_result))
+                return 0
+
+            raise PortulaError(f"unhandled org subcommand: {subcmd}")
+
         workstream = resolve_workstream(
             args.workstream, store=store, config=config, env=env_map, action=args.command
         )
@@ -541,6 +779,7 @@ def main(
                 config=config,
                 workstream=workstream,
                 host=args.host,
+                parent=args.parent,
                 prompt=args.prompt,
                 no_attach=args.no_attach,
                 force_new=args.force_new,

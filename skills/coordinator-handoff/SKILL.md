@@ -51,6 +51,14 @@ coordinator.
    `portula attach --workstream <name>` resumes it later.
 5. **Release when the workstream is done:** run `portula handoff --release
    --reason "<summary>"` and exit; the pane closes instead of relaunching.
+6. **Answer org-chart requests in terminal-free or mobile chat sessions:** when
+   an owner asks in chat (for example from Claude Mobile, where there is no
+   interactive terminal or TUI viewport) to see the running coordinator and
+   worker org chart, run `portula org --format mobile` (fenced as `text` so lines
+   never wrap on a phone screen), `portula org --format markdown`, or
+   `portula org --format mermaid` (fenced as `mermaid` when the client renders
+   diagrams), adding `--all` when finished/released nodes are requested, and
+   render the output directly in your reply.
 
 `portula handoff --to <host>` transfers the baton to a named host without
 consulting quota. See [automatic low-credit handoff](references/automatic-handoff.md)

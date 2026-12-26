@@ -1,0 +1,1049 @@
+"""Behavioral tests for multi-layer coordinator/worker hierarchies, hooks, migrations, and `portula org`."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+
+import pytest
+
+from portula.cli import main as cli_main
+from portula.config import load_config
+from portula.coord import build_baton_env_vars
+from portula.store import BatonStore
+from test_coord_handoff import fake_tmux_bin, init_git_repo  # noqa: F401 (autouse fake_tmux_bin)
+
+_STRIP_PREFIXES = ("PORTULA_", "CLAUDE", "CODEX_", "AGY_", "ANTIGRAVITY_")
+
+V020_SCHEMA_SQL = """
+CREATE TABLE sessions (
+    host TEXT NOT NULL CHECK (host IN ('codex', 'claude', 'agy')),
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('workstream-coordinator', 'epic-coordinator', 'leaf-worker', 'reviewer')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'released')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    baton_released_at TEXT,
+    PRIMARY KEY (host, session_id)
+);
+
+CREATE TABLE coordinator_baton (
+    workstream TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+    host TEXT NOT NULL CHECK (host IN ('codex', 'claude', 'agy')),
+    session_id TEXT,
+    launch_mode TEXT NOT NULL DEFAULT 'tmux' CHECK (launch_mode IN ('tmux', 'agy-ls', 'codex-queue')),
+    status TEXT NOT NULL CHECK (status IN ('pending_launch', 'active', 'released')),
+    pending_prompt TEXT,
+    reason TEXT,
+    previous_host TEXT CHECK (previous_host IS NULL OR previous_host IN ('codex', 'claude', 'agy')),
+    previous_session_id TEXT,
+    last_handoff_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    start_dir TEXT,
+    start_repository TEXT
+);
+
+CREATE TABLE coordinator_handoffs (
+    handoff_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workstream TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    from_host TEXT CHECK (from_host IS NULL OR from_host IN ('codex', 'claude', 'agy')),
+    from_session_id TEXT,
+    to_host TEXT NOT NULL CHECK (to_host IN ('codex', 'claude', 'agy')),
+    to_session_id TEXT,
+    trigger TEXT NOT NULL CHECK (trigger IN ('start', 'manual', 'low-credit', 'attach-override')),
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def run_cli(
+    argv: list[str],
+    *,
+    cwd: Path,
+    stdin_text: str = "",
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(_STRIP_PREFIXES)}
+    if env:
+        clean.update(env)
+    code = cli_main(
+        argv,
+        stdin=io.StringIO(stdin_text),
+        stdout=out,
+        stderr=err,
+        env=clean,
+        cwd=cwd,
+    )
+    return code, out.getvalue(), err.getvalue()
+
+
+def run_json(
+    argv: list[str],
+    *,
+    cwd: Path,
+    stdin_text: str = "",
+    env: dict[str, str] | None = None,
+) -> dict[str, object]:
+    full_argv = argv if "--json" in argv else [*argv, "--json"]
+    code, out, err = run_cli(full_argv, cwd=cwd, stdin_text=stdin_text, env=env)
+    assert code == 0, err
+    return json.loads(out)
+
+
+def store_for(path: Path) -> BatonStore:
+    return BatonStore(load_config(start_dir=path).roots)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    return init_git_repo(tmp_path / "repo")
+
+
+# ---------------------------------------------------------------------------
+# 1. 0.2.0 SQLite in-place migration (sessions CHECK & coordinator_baton)
+# ---------------------------------------------------------------------------
+
+
+def test_v020_sqlite_store_reads_cleanly_and_migrates_sessions_and_batons_in_place(
+    repo: Path,
+) -> None:
+    store = store_for(repo)
+    state_root = store.roots.state_root
+    state_root.mkdir(parents=True, mode=0o700)
+    (state_root / "store.json").write_text('{"format": "portula-store-v2"}\n', encoding="utf-8")
+    (state_root / "store.json").chmod(0o600)
+
+    db_path = store.db_path
+    os.close(os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600))
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript(V020_SCHEMA_SQL)
+    conn.execute(
+        """
+        INSERT INTO sessions (host, session_id, role, status, created_at, updated_at, baton_released_at)
+        VALUES
+            ('claude', 'old-coord', 'workstream-coordinator', 'released',
+             '2026-12-19T01:00:00Z', '2026-12-19T02:00:00Z', '2026-12-19T02:00:00Z'),
+            ('codex', 'active-coord', 'workstream-coordinator', 'active',
+             '2026-12-19T02:00:00Z', '2026-12-19T02:05:00Z', NULL),
+            ('agy', 'worker-1', 'leaf-worker', 'active',
+             '2026-12-19T02:10:00Z', '2026-12-19T02:10:00Z', NULL)
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO coordinator_baton (
+            workstream, generation, host, session_id, launch_mode, status,
+            created_at, updated_at, start_dir, start_repository
+        ) VALUES (
+            'legacy', 2, 'codex', 'active-coord', 'tmux', 'active',
+            '2026-12-19T01:00:00Z', '2026-12-19T02:05:00Z', ?, ?
+        )
+        """,
+        (str(repo), str(repo / ".git")),
+    )
+    conn.commit()
+    conn.close()
+
+    # Read-only commands work before migration without creating `org_nodes`, synthesizing `ws:legacy`.
+    org_before = run_json(["org", "--now", "2026-12-19T02:15:00Z"], cwd=repo)
+    assert [n["node_id"] for n in org_before["nodes"]] == ["ws:legacy"]  # type: ignore[index]
+    status_before = run_json(["status"], cwd=repo)
+    assert status_before["coordinator_batons"][0]["parent_workstream"] is None  # type: ignore[index]
+    assert [n["node_id"] for n in status_before["org_nodes"]] == ["ws:legacy"]  # type: ignore[index]
+
+    check_conn = sqlite3.connect(db_path)
+    tables_before = {
+        row[0]
+        for row in check_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+    check_conn.close()
+    assert "org_nodes" not in tables_before
+
+    # First write upgrades `sessions` CHECK constraint, adds `parent_workstream`, and backfills `org_nodes`.
+    for role, sid, host in (
+        ("portfolio-coordinator", "pf-1", "claude"),
+        ("project-coordinator", "pj-1", "agy"),
+    ):
+        key = "conversationId" if host == "agy" else "session_id"
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", host, "--now", "2026-12-19T02:20:00Z"],
+            cwd=repo,
+            stdin_text=json.dumps({key: sid, "cwd": str(repo)}),
+            env={"PORTULA_ROLE": role},
+        )
+        assert code == 0, err
+        assert role in out
+
+    # Every pre-existing row (including `baton_released_at`) is preserved intact.
+    verify_conn = sqlite3.connect(db_path)
+    verify_conn.row_factory = sqlite3.Row
+    rows = {
+        (r["host"], r["session_id"]): dict(r)
+        for r in verify_conn.execute("SELECT * FROM sessions").fetchall()
+    }
+    verify_conn.close()
+    assert rows[("claude", "old-coord")]["baton_released_at"] == "2026-12-19T02:00:00Z"
+    assert rows[("claude", "old-coord")]["status"] == "released"
+    assert rows[("codex", "active-coord")]["status"] == "active"
+    assert rows[("agy", "worker-1")]["role"] == "leaf-worker"
+    assert rows[("claude", "pf-1")]["role"] == "portfolio-coordinator"
+    assert rows[("agy", "pj-1")]["role"] == "project-coordinator"
+
+    # Starting a child workstream with `--parent legacy` links under the backfilled `ws:legacy` node.
+    child = run_json(
+        [
+            "coord",
+            "--workstream",
+            "child-ws",
+            "--parent",
+            "legacy",
+            "--host",
+            "claude",
+            "--no-attach",
+            "--now",
+            "2026-12-19T02:25:00Z",
+        ],
+        cwd=repo,
+    )
+    assert child["baton"]["parent_workstream"] == "legacy"  # type: ignore[index]
+    org_after = run_json(["org", "--workstream", "legacy", "--now", "2026-12-19T02:30:00Z"], cwd=repo)
+    assert [(n["node_id"], n["depth"]) for n in org_after["nodes"]] == [  # type: ignore[index]
+        ("ws:legacy", 0),
+        ("ws:child-ws", 1),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 2. Parent/child workstreams (`portula coord --parent`) & cycle rejection
+# ---------------------------------------------------------------------------
+
+
+def test_parent_child_workstreams_reattach_conflicts_cycles_and_baton_sync(repo: Path) -> None:
+    # Self-parenting is refused before any state is written.
+    code, _, err = run_cli(
+        ["coord", "--workstream", "alpha", "--parent", "alpha", "--host", "claude", "--no-attach"],
+        cwd=repo,
+    )
+    assert code == 1 and "cannot be its own parent" in err
+    assert not store_for(repo).roots.state_root.exists()
+
+    umbrella = run_json(
+        [
+            "coord",
+            "--workstream",
+            "umbrella",
+            "--host",
+            "claude",
+            "--no-attach",
+            "--now",
+            "2026-12-20T10:00:00Z",
+        ],
+        cwd=repo,
+    )
+    assert umbrella["baton"]["parent_workstream"] is None  # type: ignore[index]
+
+    child = run_json(
+        [
+            "coord",
+            "--workstream",
+            "child",
+            "--parent",
+            "umbrella",
+            "--host",
+            "codex",
+            "--no-attach",
+            "--now",
+            "2026-12-20T10:01:00Z",
+        ],
+        cwd=repo,
+    )
+    assert child["baton"]["parent_workstream"] == "umbrella"  # type: ignore[index]
+
+    # Human-readable `coord` and `status` outputs show `parent=umbrella`.
+    code, coord_text, err = run_cli(
+        ["coord", "--workstream", "child", "--no-attach"],
+        cwd=repo,
+    )
+    assert code == 0 and "parent=umbrella" in coord_text, err
+
+    code, status_text, err = run_cli(["status"], cwd=repo)
+    assert code == 0 and "parent=umbrella" in status_text and "org_nodes: 2 active, 2 total" in status_text
+
+    # Re-attaching with the same `--parent` succeeds; a conflicting `--parent` fails closed.
+    reattached = run_json(
+        ["coord", "--workstream", "child", "--parent", "umbrella", "--no-attach"],
+        cwd=repo,
+    )
+    assert reattached["action"] == "reattach"
+    assert reattached["baton"]["parent_workstream"] == "umbrella"  # type: ignore[index]
+
+    code, _, err = run_cli(
+        ["coord", "--workstream", "child", "--parent", "other", "--no-attach"],
+        cwd=repo,
+    )
+    assert code == 1 and "omit --parent to re-attach or pass --force-new" in err
+
+    code, _, err = run_cli(
+        ["coord", "--workstream", "umbrella", "--parent", "other", "--no-attach"],
+        cwd=repo,
+    )
+    assert code == 1 and "omit --parent to re-attach or pass --force-new" in err
+
+    # Multi-hop cycle rejection: umbrella -> child -> leaf, then overriding umbrella --parent leaf fails.
+    run_json(
+        [
+            "coord",
+            "--workstream",
+            "leaf",
+            "--parent",
+            "child",
+            "--host",
+            "agy",
+            "--no-attach",
+            "--now",
+            "2026-12-20T10:02:00Z",
+        ],
+        cwd=repo,
+    )
+    code, _, err = run_cli(
+        [
+            "coord",
+            "--workstream",
+            "umbrella",
+            "--parent",
+            "leaf",
+            "--host",
+            "claude",
+            "--force-new",
+            "--no-attach",
+        ],
+        cwd=repo,
+    )
+    assert code == 1 and "cycle" in err
+    assert store_for(repo).get_baton("umbrella")["generation"] == 1  # type: ignore[index]
+
+    # Attach, handoff, and release preserve `parent_workstream` and synchronize `ws:child` in `org_nodes`.
+    run_json(
+        ["org", "update", "ws:child", "--label", "Child workstream", "--now", "2026-12-20T10:03:00Z"],
+        cwd=repo,
+    )
+    attached = run_json(["attach", "--workstream", "child", "--print-command"], cwd=repo)
+    assert attached["baton"]["parent_workstream"] == "umbrella"  # type: ignore[index]
+
+    handed = run_json(
+        [
+            "handoff",
+            "--workstream",
+            "child",
+            "--to",
+            "agy",
+            "--prompt",
+            "Continue child workstream.",
+            "--now",
+            "2026-12-20T10:04:00Z",
+        ],
+        cwd=repo,
+    )
+    assert handed["baton"]["parent_workstream"] == "umbrella"  # type: ignore[index]
+    ws_child_node = store_for(repo).get_org_node("ws:child")
+    assert ws_child_node is not None
+    assert ws_child_node["host"] == "agy"
+    assert ws_child_node["parent_node_id"] == "ws:umbrella"
+    assert ws_child_node["label"] == "Child workstream"
+    assert ws_child_node["status"] == "active"
+
+    run_json(
+        ["handoff", "--workstream", "child", "--release", "--now", "2026-12-20T10:05:00Z"],
+        cwd=repo,
+    )
+    released_node = store_for(repo).get_org_node("ws:child")
+    assert released_node is not None
+    assert released_node["status"] == "released"
+    assert released_node["finished_at"] == "2026-12-20T10:05:00Z"
+
+    # Notice: `ws:leaf` (active) sits under `ws:child` (released) -> default `portula org` keeps `ws:child`
+    # as connecting ancestor so `ws:leaf` stays attached to `ws:umbrella`!
+    tree_live = run_json(["org", "--now", "2026-12-20T10:06:00Z"], cwd=repo)
+    assert [n["node_id"] for n in tree_live["nodes"]] == ["ws:umbrella", "ws:child", "ws:leaf"]  # type: ignore[index]
+
+    # Once `leaf` is also released, neither `child` nor `leaf` appears without `--all`, while `--all` shows all 3.
+    run_json(
+        ["handoff", "--workstream", "leaf", "--release", "--now", "2026-12-20T10:07:00Z"],
+        cwd=repo,
+    )
+    tree_after_leaf = run_json(["org", "--now", "2026-12-20T10:08:00Z"], cwd=repo)
+    assert [n["node_id"] for n in tree_after_leaf["nodes"]] == ["ws:umbrella"]  # type: ignore[index]
+
+    tree_all = run_json(["org", "--all", "--now", "2026-12-20T10:08:00Z"], cwd=repo)
+    assert [n["node_id"] for n in tree_all["nodes"]] == ["ws:umbrella", "ws:child", "ws:leaf"]  # type: ignore[index]
+
+    # Starting `child` with `--force-new` and omitting `--parent` clears `parent_workstream`.
+    restarted = run_json(
+        [
+            "coord",
+            "--workstream",
+            "child",
+            "--host",
+            "claude",
+            "--force-new",
+            "--no-attach",
+            "--now",
+            "2026-12-20T10:09:00Z",
+        ],
+        cwd=repo,
+    )
+    assert restarted["baton"]["parent_workstream"] is None  # type: ignore[index]
+    assert store_for(repo).get_org_node("ws:child")["parent_node_id"] is None  # type: ignore[index]
+
+
+# ---------------------------------------------------------------------------
+# 3. `session-start` child & delegated discovery + baton security invariants
+# ---------------------------------------------------------------------------
+
+
+def test_untracked_helper_payloads_never_create_store_or_record_nodes(
+    repo: Path, tmp_path: Path
+) -> None:
+    env_file = tmp_path / "claude.env"
+    claude_helper = {"session_id": "untracked-1", "agent_id": "sub-1", "agent_type": "Explore"}
+    agy_helper = {
+        "conversationId": "agy-sub-1",
+        "parentConversationId": "agy-parent-1",
+        "rootConversationId": "agy-parent-1",
+    }
+
+    for host, payload in (("claude", claude_helper), ("agy", agy_helper)):
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", host],
+            cwd=repo,
+            stdin_text=json.dumps(payload),
+            env={"CLAUDE_ENV_FILE": str(env_file)},
+        )
+        assert (code, json.loads(out), err) == (0, {}, "")
+    assert not store_for(repo).roots.state_root.exists()
+    assert not env_file.exists()
+
+    # Even when a store exists for another workstream, unrelated ordinary subagents stay unrecorded.
+    run_json(
+        ["coord", "--workstream", "ops", "--host", "claude", "--no-attach", "--now", "2026-12-20T11:00:00Z"],
+        cwd=repo,
+    )
+    for host, payload in (("claude", claude_helper), ("agy", agy_helper)):
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", host],
+            cwd=repo,
+            stdin_text=json.dumps(payload),
+            env={"CLAUDE_ENV_FILE": str(env_file)},
+        )
+        assert (code, json.loads(out), err) == (0, {}, "")
+    assert [n["node_id"] for n in store_for(repo).list_org_nodes()] == ["ws:ops"]
+    assert not env_file.exists()
+
+
+def test_claude_and_agy_helper_discovery_preserves_baton_and_tracks_multi_layer_children(
+    repo: Path, tmp_path: Path
+) -> None:
+    store = store_for(repo)
+    claude_baton, _ = store.start_baton(
+        workstream="ops",
+        host="claude",
+        start_dir=repo,
+        session_id="claude-coord-1",
+        status="active",
+        now="2026-12-20T12:00:00Z",
+    )
+    claude_env = build_baton_env_vars(claude_baton, state_root=store.roots.state_root)
+    env_file = tmp_path / "claude.env"
+
+    # Claude subagent inside coordinator: inherits PORTULA_ROLE=workstream-coordinator, must NOT become
+    # workstream-coordinator, must NOT alter baton, must NOT touch CLAUDE_ENV_FILE, and prints {}.
+    code, out, err = run_cli(
+        ["hook", "session-start", "--host", "claude", "--now", "2026-12-20T12:01:00Z"],
+        cwd=repo,
+        stdin_text=json.dumps(
+            {
+                "session_id": "claude-coord-1",
+                "agent_id": "agent-exp",
+                "agent_type": "Explore",
+                "cwd": str(repo),
+            }
+        ),
+        env={**claude_env, "CLAUDE_ENV_FILE": str(env_file)},
+    )
+    assert (code, json.loads(out), err) == (0, {}, "")
+    assert not env_file.exists()
+    assert store.get_baton("ops")["session_id"] == "claude-coord-1"  # type: ignore[index]
+    assert store.get_baton("ops")["generation"] == 1  # type: ignore[index]
+    assert store.snapshot().sessions == []
+
+    explore_node = store.get_org_node("claude:claude-coord-1:agent-exp")
+    assert explore_node is not None
+    assert explore_node["parent_node_id"] == "ws:ops"
+    assert explore_node["workstream"] == "ops"
+    assert explore_node["role"] == "leaf-worker"
+    assert explore_node["label"] == "Explore"
+    assert explore_node["source"] == "hook"
+    assert explore_node["status"] == "active"
+
+    # Claude subagent with `agent_type="reviewer"` and custom `PORTULA_LABEL`.
+    code, out, err = run_cli(
+        ["hook", "session-start", "--host", "claude", "--now", "2026-12-20T12:02:00Z"],
+        cwd=repo,
+        stdin_text=json.dumps(
+            {
+                "session_id": "claude-coord-1",
+                "agent_id": "agent-rev",
+                "agent_type": "reviewer",
+            }
+        ),
+        env={"PORTULA_LABEL": "PR #21 review"},
+    )
+    assert (code, json.loads(out), err) == (0, {}, "")
+    rev_node = store.get_org_node("claude:claude-coord-1:agent-rev")
+    assert rev_node is not None
+    assert (rev_node["role"], rev_node["label"], rev_node["parent_node_id"]) == (
+        "reviewer",
+        "PR #21 review",
+        "ws:ops",
+    )
+
+    # Antigravity 3-layer hierarchy: ws:agy-ws -> agy:conv-epic -> agy:conv-leaf
+    agy_baton, _ = store.start_baton(
+        workstream="agy-ws",
+        host="agy",
+        start_dir=repo,
+        session_id="conv-root",
+        status="active",
+        now="2026-12-20T12:03:00Z",
+    )
+    agy_env = build_baton_env_vars(agy_baton, state_root=store.roots.state_root)
+
+    # Layer 1 helper: epic-coordinator spawned by conv-root
+    code, out, err = run_cli(
+        ["hook", "session-start", "--host", "agy", "--now", "2026-12-20T12:04:00Z"],
+        cwd=repo,
+        stdin_text=json.dumps(
+            {
+                "conversationId": "conv-epic",
+                "rootConversationId": "conv-root",
+                "cwd": str(repo),
+            }
+        ),
+        env={**agy_env, "PORTULA_ROLE": "epic-coordinator", "PORTULA_LABEL": "Epic #19"},
+    )
+    assert (code, json.loads(out), err) == (0, {}, "")
+
+    # Layer 2 helper: leaf-worker spawned by conv-epic (parentConversationId=conv-epic, rootConversationId=conv-root)
+    code, out, err = run_cli(
+        ["hook", "session-start", "--host", "agy", "--now", "2026-12-20T12:05:00Z"],
+        cwd=repo,
+        stdin_text=json.dumps(
+            {
+                "conversationId": "conv-leaf",
+                "parentConversationId": "conv-epic",
+                "rootConversationId": "conv-root",
+                "cwd": str(repo),
+            }
+        ),
+        env={"PORTULA_LABEL": "Ticket #20"},
+    )
+    assert (code, json.loads(out), err) == (0, {}, "")
+
+    # Baton on agy-ws remains untouched on conv-root.
+    assert store.get_baton("agy-ws")["session_id"] == "conv-root"  # type: ignore[index]
+    agy_tree = run_json(["org", "--workstream", "agy-ws", "--now", "2026-12-20T12:06:00Z"], cwd=repo)
+    assert [(n["node_id"], n["role"], n["depth"]) for n in agy_tree["nodes"]] == [  # type: ignore[index]
+        ("ws:agy-ws", "workstream-coordinator", 0),
+        ("agy:conv-epic", "epic-coordinator", 1),
+        ("agy:conv-leaf", "leaf-worker", 2),
+    ]
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "portfolio-coordinator",
+        "project-coordinator",
+        "epic-coordinator",
+        "leaf-worker",
+        "reviewer",
+    ],
+)
+def test_delegated_roles_register_in_org_nodes_and_cannot_move_batons(
+    repo: Path, role: str
+) -> None:
+    run_json(
+        ["coord", "--workstream", "ops", "--host", "codex", "--no-attach", "--now", "2026-12-20T13:00:00Z"],
+        cwd=repo,
+    )
+    sid = f"sid-{role}"
+    code, out, err = run_cli(
+        ["hook", "session-start", "--host", "codex", "--now", "2026-12-20T13:01:00Z"],
+        cwd=repo,
+        stdin_text=json.dumps({"thread_id": sid, "cwd": str(repo)}),
+        env={
+            "PORTULA_ROLE": role,
+            "PORTULA_BATON_WORKSTREAM": "ops",
+            "PORTULA_LABEL": f"Task for {role}",
+        },
+    )
+    assert code == 0, err
+    assert json.loads(out)["hookSpecificOutput"]["additionalContext"] == f"portula: role={role}"
+
+    node = store_for(repo).get_org_node(f"codex:{sid}")
+    assert node is not None
+    assert (node["role"], node["parent_node_id"], node["workstream"], node["label"]) == (
+        role,
+        "ws:ops",
+        "ops",
+        f"Task for {role}",
+    )
+
+    # None of the delegated roles (including portfolio/project coordinators) may hand off or release a baton.
+    code, _, err = run_cli(
+        ["handoff", "--workstream", "ops", "--to", "claude"],
+        cwd=repo,
+        env={"CODEX_THREAD_ID": sid},
+    )
+    assert code == 1 and role in err
+
+
+# ---------------------------------------------------------------------------
+# 4. `portula org` CLI (`tree`, `register`, `update`, `done`) & 5 formats
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["tree", "mobile", "markdown", "mermaid", "json"])
+def test_org_is_strictly_read_only_when_store_is_missing(
+    tmp_path: Path, fmt: str
+) -> None:
+    plain = tmp_path / "outside-git"
+    plain.mkdir()
+    for sub in ([], ["tree"]):
+        code, out, err = run_cli(["org", *sub, "--format", fmt], cwd=plain)
+        assert (code, err) == (0, "")
+        assert out.strip() != ""
+    assert not store_for(plain).roots.state_root.exists()
+
+
+def test_org_register_update_done_env_inference_and_validation(repo: Path) -> None:
+    # Conflicting `--json` + non-json `--format`, and `--width < 28` fail closed.
+    code, _, err = run_cli(["org", "--json", "--format", "mobile"], cwd=repo)
+    assert code == 1 and "cannot combine --json with --format mobile" in err
+
+    code, _, err = run_cli(["org", "--format", "mobile", "--width", "27"], cwd=repo)
+    assert code == 1 and "--width must be an integer >= 28" in err
+
+    # `ws:` prefix is reserved for batons.
+    code, _, err = run_cli(
+        ["org", "register", "--role", "workstream-coordinator", "--id", "ws:fake"],
+        cwd=repo,
+    )
+    assert code == 1 and "reserved for workstream batons" in err
+
+    # Build a full 6-layer org hierarchy:
+    # portfolio:root -> project:core -> ws:parent -> ws:child -> claude:epic-1 -> codex:worker-1 + claude:epic-1:rev-1
+    pf = run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "portfolio-coordinator",
+            "--id",
+            "portfolio:root",
+            "--host",
+            "claude",
+            "--label",
+            "Q4 Portfolio",
+            "--now",
+            "2026-12-20T14:00:00Z",
+        ],
+        cwd=repo,
+    )
+    assert pf["node"]["node_id"] == "portfolio:root"  # type: ignore[index]
+
+    pj = run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "project-coordinator",
+            "--id",
+            "project:core",
+            "--parent",
+            "portfolio:root",
+            "--host",
+            "agy",
+            "--label",
+            "portula core",
+            "--now",
+            "2026-12-20T14:01:00Z",
+        ],
+        cwd=repo,
+    )
+    assert pj["node"]["parent_node_id"] == "portfolio:root"  # type: ignore[index]
+
+    parent_coord = run_json(
+        [
+            "coord",
+            "--workstream",
+            "parent-ws",
+            "--host",
+            "claude",
+            "--no-attach",
+            "--now",
+            "2026-12-20T14:02:00Z",
+        ],
+        cwd=repo,
+    )
+    # Re-parent `ws:parent-ws` under `project:core`.
+    run_json(
+        [
+            "org",
+            "update",
+            "ws:parent-ws",
+            "--parent",
+            "project:core",
+            "--label",
+            "Release stream",
+            "--now",
+            "2026-12-20T14:02:30Z",
+        ],
+        cwd=repo,
+    )
+
+    child_coord = run_json(
+        [
+            "coord",
+            "--workstream",
+            "child-ws",
+            "--parent",
+            "parent-ws",
+            "--host",
+            "codex",
+            "--no-attach",
+            "--now",
+            "2026-12-20T14:03:00Z",
+        ],
+        cwd=repo,
+    )
+    managed_child_env = child_coord["attach_plan"]["env"]  # type: ignore[index]
+
+    # `org register` inside managed coordinator env infers `--parent ws:child-ws` and `--workstream child-ws`.
+    epic = run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "epic-coordinator",
+            "--host",
+            "claude",
+            "--session-id",
+            "epic-19",
+            "--label",
+            'Epic #19 (org & TUI) [phase 1] "core"',
+            "--now",
+            "2026-12-20T14:04:00Z",
+        ],
+        cwd=repo,
+        env=managed_child_env,  # type: ignore[arg-type]
+    )
+    assert epic["node"]["node_id"] == "claude:epic-19"  # type: ignore[index]
+    assert epic["node"]["parent_node_id"] == "ws:child-ws"  # type: ignore[index]
+    assert epic["node"]["workstream"] == "child-ws"  # type: ignore[index]
+
+    # `org register` with `PORTULA_PARENT_NODE` + `CODEX_THREAD_ID` infers host, session_id, parent, and workstream.
+    worker = run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "leaf-worker",
+            "--pid",
+            "4242",
+            "--label",
+            "Issue #20 <sqlite & mobile org chart> | VeryLongTicketIdentifierForMobileTruncationCheck",
+            "--now",
+            "2026-12-20T14:05:00Z",
+        ],
+        cwd=repo,
+        env={"PORTULA_PARENT_NODE": "claude:epic-19", "CODEX_THREAD_ID": "w-20"},
+    )
+    assert worker["node"]["node_id"] == "codex:w-20"  # type: ignore[index]
+    assert worker["node"]["parent_node_id"] == "claude:epic-19"  # type: ignore[index]
+    assert worker["node"]["workstream"] == "child-ws"  # type: ignore[index]
+    assert worker["node"]["pid"] == 4242  # type: ignore[index]
+
+    reviewer = run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "reviewer",
+            "--host",
+            "claude",
+            "--session-id",
+            "epic-19",
+            "--agent-id",
+            "rev-1",
+            "--parent",
+            "claude:epic-19",
+            "--status",
+            "waiting",
+            "--label",
+            "Reviewing PR #21 {gate}",
+            "--now",
+            "2026-12-20T14:06:00Z",
+        ],
+        cwd=repo,
+    )
+    assert reviewer["node"]["node_id"] == "claude:epic-19:rev-1"  # type: ignore[index]
+
+    # Cycle rejection in `org update`: portfolio:root cannot become a child of codex:w-20!
+    code, _, err = run_cli(
+        ["org", "update", "portfolio:root", "--parent", "codex:w-20"],
+        cwd=repo,
+    )
+    assert code == 1 and "cycle" in err
+
+    # Unknown node and empty `org update` fail closed.
+    code, _, err = run_cli(["org", "update", "missing:node", "--status", "done"], cwd=repo)
+    assert code == 1 and "unknown org node" in err
+    code, _, err = run_cli(["org", "update", "codex:w-20"], cwd=repo)
+    assert code == 1 and "specify at least one" in err
+
+    # Verify JSON snapshot structure (`portula-org-v1`).
+    now_ts = "2026-12-20T14:10:00Z"
+    snap = run_json(["org", "--now", now_ts], cwd=repo)
+    assert snap["format"] == "portula-org-v1"
+    assert snap["counts"] == {
+        "total": 7,
+        "active": 6,
+        "waiting": 1,
+        "done": 0,
+        "failed": 0,
+        "released": 0,
+    }
+    assert [(n["node_id"], n["depth"]) for n in snap["nodes"]] == [  # type: ignore[index]
+        ("portfolio:root", 0),
+        ("project:core", 1),
+        ("ws:parent-ws", 2),
+        ("ws:child-ws", 3),
+        ("claude:epic-19", 4),
+        ("codex:w-20", 5),
+        ("claude:epic-19:rev-1", 5),
+    ]
+    _ = parent_coord
+
+
+def test_all_five_org_formats_mobile_widths_and_mermaid_escaping(repo: Path) -> None:
+    run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "portfolio-coordinator",
+            "--id",
+            "portfolio:root",
+            "--host",
+            "claude",
+            "--label",
+            "Top Portfolio",
+            "--now",
+            "2026-12-20T14:00:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "coord",
+            "--workstream",
+            "parent-ws",
+            "--host",
+            "claude",
+            "--no-attach",
+            "--now",
+            "2026-12-20T14:01:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        ["org", "update", "ws:parent-ws", "--parent", "portfolio:root", "--now", "2026-12-20T14:01:30Z"],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "coord",
+            "--workstream",
+            "child-ws",
+            "--parent",
+            "parent-ws",
+            "--host",
+            "codex",
+            "--no-attach",
+            "--now",
+            "2026-12-20T14:02:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "epic-coordinator",
+            "--id",
+            "claude:epic-19-very-long-session-identifier",
+            "--parent",
+            "ws:child-ws",
+            "--host",
+            "claude",
+            "--label",
+            'Epic #19 (org) [TUI] "chat" {v1} <tag> | pipe',
+            "--now",
+            "2026-12-20T14:03:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "leaf-worker",
+            "--id",
+            "agy:worker-20-extremely-long-conversation-uuid-string",
+            "--parent",
+            "claude:epic-19-very-long-session-identifier",
+            "--host",
+            "agy",
+            "--label",
+            "Implement #20 multi-layer org chart for Claude Mobile",
+            "--now",
+            "2026-12-20T14:04:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "reviewer",
+            "--id",
+            "codex:rev-20",
+            "--parent",
+            "claude:epic-19-very-long-session-identifier",
+            "--host",
+            "codex",
+            "--status",
+            "waiting",
+            "--label",
+            "Independent review",
+            "--now",
+            "2026-12-20T14:05:00Z",
+        ],
+        cwd=repo,
+    )
+
+    now_ts = "2026-12-20T14:10:00Z"
+
+    # 1. `tree` format (default, and identical between `portula org` and `portula org tree`)
+    code, tree_out, err = run_cli(["org", "--now", now_ts], cwd=repo)
+    assert (code, err) == (0, "")
+    code2, tree_sub_out, err2 = run_cli(["org", "tree", "--now", now_ts], cwd=repo)
+    assert (code2, err2, tree_sub_out) == (0, "", tree_out)
+    assert "├─ " in tree_out and "└─ " in tree_out
+    assert "portfolio:root" in tree_out and "gen=1" in tree_out and "age=10m" in tree_out
+
+    # 2. `mobile` format across narrow phone widths (28, 32, 40, 56): every line <= width!
+    for width in (28, 32, 40, 56):
+        code, mob_out, err = run_cli(
+            ["org", "--format", "mobile", "--width", str(width), "--now", now_ts],
+            cwd=repo,
+        )
+        assert (code, err) == (0, "")
+        mob_lines = mob_out.splitlines()
+        assert len(mob_lines) >= 12
+        overlong = [(len(line), line) for line in mob_lines if len(line) > width]
+        assert overlong == [], f"Lines exceeded mobile width {width}: {overlong}"
+        assert "●" in mob_out and "◐" in mob_out
+
+    # 3. `markdown` format
+    code, md_out, err = run_cli(["org", "--format", "markdown", "--now", now_ts], cwd=repo)
+    assert (code, err) == (0, "")
+    assert md_out.startswith("- ● **portfolio:root**")
+    assert "    - ● **ws:child-ws**" in md_out
+    assert "`epic-coordinator`" in md_out
+
+    # 4. `mermaid` format: valid `flowchart TD`, deterministic `n0 --> n1` edges, and escaped special chars
+    code, mmd_out, err = run_cli(["org", "--format", "mermaid", "--now", now_ts], cwd=repo)
+    assert (code, err) == (0, "")
+    assert mmd_out.startswith("flowchart TD\n")
+    assert "n0 --> n1" in mmd_out and "class n0 active" in mmd_out and "class n5 waiting" in mmd_out
+    for line in mmd_out.splitlines():
+        match = re.fullmatch(r'  (n\d+)\["(.*)"\]', line)
+        if match:
+            inner = match.group(2)
+            without_br = inner.replace("<br/>", "")
+            # Inside `["..."]`, no raw unescaped `"`, `[`, `]`, `(`, `)`, `{`, `}`, `<`, `>`, or `|` may remain.
+            assert not any(ch in without_br for ch in '"[](){}<>|`'), inner
+            assert "#35;19" in inner or "#35;" in inner or "#" not in without_br
+
+    # 5. Lifecycle transitions (`org done`, `org done --failed`, reactivating clears `finished_at`)
+    done_res = run_json(
+        ["org", "done", "agy:worker-20-extremely-long-conversation-uuid-string", "--now", "2026-12-20T14:11:00Z"],
+        cwd=repo,
+    )
+    assert done_res["node"]["status"] == "done"  # type: ignore[index]
+    assert done_res["node"]["finished_at"] == "2026-12-20T14:11:00Z"  # type: ignore[index]
+
+    fail_res = run_json(
+        ["org", "done", "codex:rev-20", "--failed", "--label", "Check failed", "--now", "2026-12-20T14:12:00Z"],
+        cwd=repo,
+    )
+    assert fail_res["node"]["status"] == "failed"  # type: ignore[index]
+    assert fail_res["node"]["finished_at"] == "2026-12-20T14:12:00Z"  # type: ignore[index]
+    assert fail_res["node"]["label"] == "Check failed"  # type: ignore[index]
+
+    # Baton nodes refuse `org done` (they are released via `portula handoff --release`).
+    code, _, err = run_cli(["org", "done", "ws:child-ws"], cwd=repo)
+    assert code == 1 and "portula handoff --release" in err
+
+    # Default view hides `done` and `failed` leaves; `--all` shows `✓` and `✕`.
+    live_mob = run_cli(["org", "--format", "mobile", "--now", "2026-12-20T14:13:00Z"], cwd=repo)[1]
+    assert "✓" not in live_mob and "✕" not in live_mob
+    all_mob = run_cli(["org", "--all", "--format", "mobile", "--now", "2026-12-20T14:13:00Z"], cwd=repo)[1]
+    assert "✓" in all_mob and "✕" in all_mob
+
+    # Moving a finished node back to `active` clears `finished_at`; `--clear-parent` detaches it.
+    reopened = run_json(
+        [
+            "org",
+            "update",
+            "codex:rev-20",
+            "--status",
+            "active",
+            "--clear-parent",
+            "--now",
+            "2026-12-20T14:14:00Z",
+        ],
+        cwd=repo,
+    )
+    assert reopened["node"]["status"] == "active"  # type: ignore[index]
+    assert reopened["node"]["finished_at"] is None  # type: ignore[index]
+    assert reopened["node"]["parent_node_id"] is None  # type: ignore[index]

@@ -15,6 +15,9 @@ from .state import StateRoots, claim, read_locked, store_locked
 from .validation import (
     BATON_STATUSES,
     HOSTS,
+    ORG_NODE_SOURCES,
+    ORG_NODE_STATUSES,
+    ROLES,
     PortulaError,
     later_timestamp,
     normalize_generation,
@@ -22,7 +25,12 @@ from .validation import (
     normalize_host,
     normalize_host_session_id,
     normalize_identifier,
+    normalize_label,
     normalize_launch_mode,
+    normalize_node_id,
+    normalize_org_source,
+    normalize_org_status,
+    normalize_pid,
     normalize_prompt,
     normalize_reason,
     normalize_role,
@@ -34,7 +42,10 @@ _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     host TEXT NOT NULL CHECK (host IN ('codex', 'claude', 'agy')),
     session_id TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('workstream-coordinator', 'epic-coordinator', 'leaf-worker', 'reviewer')),
+    role TEXT NOT NULL CHECK (role IN (
+        'portfolio-coordinator', 'project-coordinator', 'workstream-coordinator',
+        'epic-coordinator', 'leaf-worker', 'reviewer'
+    )),
     status TEXT NOT NULL CHECK (status IN ('active', 'released')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -57,7 +68,8 @@ CREATE TABLE IF NOT EXISTS coordinator_baton (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     start_dir TEXT,
-    start_repository TEXT
+    start_repository TEXT,
+    parent_workstream TEXT
 );
 
 CREATE TABLE IF NOT EXISTS coordinator_handoffs (
@@ -75,6 +87,32 @@ CREATE TABLE IF NOT EXISTS coordinator_handoffs (
 
 CREATE INDEX IF NOT EXISTS idx_coordinator_handoffs_workstream
     ON coordinator_handoffs (workstream, generation);
+
+CREATE TABLE IF NOT EXISTS org_nodes (
+    node_id TEXT PRIMARY KEY,
+    parent_node_id TEXT,
+    workstream TEXT,
+    role TEXT NOT NULL CHECK (role IN (
+        'portfolio-coordinator', 'project-coordinator', 'workstream-coordinator',
+        'epic-coordinator', 'leaf-worker', 'reviewer'
+    )),
+    host TEXT CHECK (host IS NULL OR host IN ('codex', 'claude', 'agy')),
+    session_id TEXT,
+    agent_id TEXT,
+    pid INTEGER,
+    label TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'done', 'failed', 'released')),
+    source TEXT NOT NULL CHECK (source IN ('baton', 'hook', 'cli')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_nodes_workstream
+    ON org_nodes (workstream);
+
+CREATE INDEX IF NOT EXISTS idx_org_nodes_parent
+    ON org_nodes (parent_node_id);
 """
 
 
@@ -84,12 +122,13 @@ class DamagedBatonError(PortulaError):
 
 @dataclass(frozen=True)
 class BatonSnapshot:
-    """In-memory snapshot of the session and baton rows."""
+    """In-memory snapshot of the session, baton, handoff, and org-hierarchy rows."""
 
     sessions: list[dict[str, object]]
     coordinator_batons: list[dict[str, object]] = field(default_factory=list)
     handoffs: list[dict[str, object]] = field(default_factory=list)
     damaged_workstreams: list[dict[str, str]] = field(default_factory=list)
+    org_nodes: list[dict[str, object]] = field(default_factory=list)
 
     def session(self, host: str, session_id: str) -> dict[str, object] | None:
         for row in self.sessions:
@@ -116,12 +155,210 @@ def _migrate_session_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_session_roles(conn: sqlite3.Connection) -> None:
+    """Rebuild ``sessions`` in place if an older SQLite ``CHECK`` lacks multi-layer roles."""
+    master = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
+    ).fetchone()
+    if master is None:
+        return
+    raw_sql = str(master["sql"] or "")
+    if "'portfolio-coordinator'" in raw_sql:
+        return
+    conn.execute(
+        """
+        CREATE TABLE sessions_v3_new (
+            host TEXT NOT NULL CHECK (host IN ('codex', 'claude', 'agy')),
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN (
+                'portfolio-coordinator', 'project-coordinator', 'workstream-coordinator',
+                'epic-coordinator', 'leaf-worker', 'reviewer'
+            )),
+            status TEXT NOT NULL CHECK (status IN ('active', 'released')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            baton_released_at TEXT,
+            PRIMARY KEY (host, session_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO sessions_v3_new (
+            host, session_id, role, status, created_at, updated_at, baton_released_at
+        )
+        SELECT host, session_id, role, status, created_at, updated_at, baton_released_at
+        FROM sessions
+        """
+    )
+    conn.execute("DROP TABLE sessions")
+    conn.execute("ALTER TABLE sessions_v3_new RENAME TO sessions")
+
+
 def _migrate_baton_columns(conn: sqlite3.Connection) -> None:
-    """Add the start folder to a 0.1.0 database, where it stays unknown for existing batons."""
+    """Add newer nullable columns to databases created by 0.1.0 or 0.2.0."""
     present = {str(row["name"]) for row in conn.execute("PRAGMA table_info(coordinator_baton)")}
-    for column in ("start_dir", "start_repository"):
+    for column in ("start_dir", "start_repository", "parent_workstream"):
         if column not in present:
             conn.execute(f"ALTER TABLE coordinator_baton ADD COLUMN {column} TEXT")
+
+
+def _check_workstream_parent_cycle_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    workstream: str,
+    parent_workstream: str | None,
+) -> None:
+    """Refuse self-parenting or cycles across ``coordinator_baton.parent_workstream`` chains."""
+    if parent_workstream is None:
+        return
+    if parent_workstream == workstream:
+        raise PortulaError(f"coord: workstream {workstream!r} cannot be its own parent")
+    seen = {workstream}
+    cursor: str | None = parent_workstream
+    while cursor is not None:
+        if cursor in seen:
+            raise PortulaError(
+                f"coord: --parent {parent_workstream!r} would create a workstream parent cycle "
+                f"involving {workstream!r}"
+            )
+        seen.add(cursor)
+        row = conn.execute(
+            "SELECT parent_workstream FROM coordinator_baton WHERE workstream = ?",
+            (cursor,),
+        ).fetchone()
+        cursor = (
+            str(row["parent_workstream"])
+            if row is not None and row["parent_workstream"] is not None
+            else None
+        )
+
+
+def _check_org_parent_cycle_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    node_id: str,
+    parent_node_id: str | None,
+) -> None:
+    """Refuse self-parenting or ancestor cycles in ``org_nodes.parent_node_id``."""
+    if parent_node_id is None:
+        return
+    if parent_node_id == node_id:
+        raise PortulaError(f"org: node {node_id!r} cannot be its own parent")
+    seen = {node_id}
+    cursor: str | None = parent_node_id
+    while cursor is not None:
+        if cursor in seen:
+            raise PortulaError(
+                f"org: parent {parent_node_id!r} would create a hierarchy cycle involving {node_id!r}"
+            )
+        seen.add(cursor)
+        row = conn.execute(
+            "SELECT parent_node_id FROM org_nodes WHERE node_id = ?",
+            (cursor,),
+        ).fetchone()
+        cursor = (
+            str(row["parent_node_id"])
+            if row is not None and row["parent_node_id"] is not None
+            else None
+        )
+
+
+def _sync_baton_org_node_in_tx(
+    conn: sqlite3.Connection,
+    baton: Mapping[str, object],
+    *,
+    timestamp: str,
+    overwrite_parent: bool = False,
+) -> None:
+    """Synchronize the ``ws:<workstream>`` row in ``org_nodes`` with *baton*."""
+    workstream = str(baton["workstream"])
+    node_id = f"ws:{workstream}"
+    parent_ws = baton.get("parent_workstream")
+    default_parent = f"ws:{parent_ws}" if parent_ws is not None else None
+    is_released = baton["status"] == "released"
+    node_status = "released" if is_released else "active"
+
+    existing = conn.execute(
+        "SELECT parent_node_id, label, finished_at FROM org_nodes WHERE node_id = ?",
+        (node_id,),
+    ).fetchone()
+    if existing is None:
+        parent_node_id = default_parent
+        _check_org_parent_cycle_in_tx(conn, node_id=node_id, parent_node_id=parent_node_id)
+        conn.execute(
+            """
+            INSERT INTO org_nodes (
+                node_id, parent_node_id, workstream, role, host, session_id,
+                agent_id, pid, label, status, source, created_at, updated_at, finished_at
+            ) VALUES (?, ?, ?, 'workstream-coordinator', ?, ?, NULL, NULL, NULL, ?, 'baton', ?, ?, ?)
+            """,
+            (
+                node_id,
+                parent_node_id,
+                workstream,
+                baton["host"],
+                baton["session_id"],
+                node_status,
+                str(baton["created_at"]),
+                timestamp,
+                timestamp if is_released else None,
+            ),
+        )
+        return
+
+    parent_node_id = default_parent if overwrite_parent else existing["parent_node_id"]
+    _check_org_parent_cycle_in_tx(conn, node_id=node_id, parent_node_id=parent_node_id)
+    next_label = None if overwrite_parent else existing["label"]
+    next_finished = timestamp if is_released else None
+    conn.execute(
+        """
+        UPDATE org_nodes
+        SET parent_node_id = ?,
+            workstream = ?,
+            role = 'workstream-coordinator',
+            host = ?,
+            session_id = ?,
+            label = ?,
+            status = ?,
+            source = 'baton',
+            updated_at = later_timestamp(updated_at, ?),
+            finished_at = ?
+        WHERE node_id = ?
+        """,
+        (
+            parent_node_id,
+            workstream,
+            baton["host"],
+            baton["session_id"],
+            next_label,
+            node_status,
+            timestamp,
+            next_finished,
+            node_id,
+        ),
+    )
+
+
+def _backfill_baton_org_nodes(conn: sqlite3.Connection) -> None:
+    """Populate missing ``ws:<workstream>`` rows on first write to an upgraded 0.1.0/0.2.0 store."""
+    for row in conn.execute("SELECT * FROM coordinator_baton ORDER BY workstream ASC").fetchall():
+        try:
+            baton = _baton_dict(row)
+        except PortulaError:
+            continue
+        node_id = f"ws:{baton['workstream']}"
+        present = conn.execute(
+            "SELECT 1 FROM org_nodes WHERE node_id = ?",
+            (node_id,),
+        ).fetchone()
+        if present is None:
+            _sync_baton_org_node_in_tx(
+                conn,
+                baton,
+                timestamp=str(baton["updated_at"]),
+                overwrite_parent=False,
+            )
 
 
 def _baton_left_session_in_tx(conn: sqlite3.Connection, *, host: str, session_id: str) -> bool:
@@ -212,15 +449,28 @@ def _session_dict(row: sqlite3.Row) -> dict[str, object]:
     }
 
 
+def _is_valid_parent_workstream(workstream: object, parent: object) -> bool:
+    if parent is None:
+        return True
+    if not isinstance(parent, str) or parent == workstream:
+        return False
+    try:
+        return normalize_workstream(parent) == parent
+    except PortulaError:
+        return False
+
+
 def _baton_dict(row: sqlite3.Row) -> dict[str, object]:
     """Return the baton in *row*, or raise ``DamagedBatonError`` naming the workstream."""
     columns = row.keys()
     start_dir = row["start_dir"] if "start_dir" in columns else None
+    parent_ws = row["parent_workstream"] if "parent_workstream" in columns else None
     for name, value, valid in (
         ("generation", row["generation"], type(row["generation"]) is int and row["generation"] >= 1),
         ("host", row["host"], row["host"] in HOSTS),
         ("status", row["status"], row["status"] in BATON_STATUSES),
         ("start_dir", start_dir, start_dir is None or os.path.isabs(str(start_dir))),
+        ("parent_workstream", parent_ws, _is_valid_parent_workstream(row["workstream"], parent_ws)),
     ):
         if not valid:
             name_argument = shlex.quote(str(row["workstream"]))
@@ -245,6 +495,7 @@ def _baton_dict(row: sqlite3.Row) -> dict[str, object]:
         "updated_at": row["updated_at"],
         "start_dir": start_dir,
         "start_repository": row["start_repository"] if "start_repository" in columns else None,
+        "parent_workstream": parent_ws,
     }
 
 
@@ -275,10 +526,53 @@ def _handoff_dict(row: sqlite3.Row) -> dict[str, object]:
     }
 
 
+def _org_node_dict(row: sqlite3.Row) -> dict[str, object]:
+    raw_pid = row["pid"]
+    pid = int(raw_pid) if type(raw_pid) is int and raw_pid >= 1 else None
+    return {
+        "node_id": row["node_id"],
+        "parent_node_id": row["parent_node_id"],
+        "workstream": row["workstream"],
+        "role": row["role"],
+        "host": row["host"],
+        "session_id": row["session_id"],
+        "agent_id": row["agent_id"],
+        "pid": pid,
+        "label": row["label"],
+        "status": row["status"],
+        "source": row["source"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def _virtual_baton_org_node(baton: Mapping[str, object]) -> dict[str, object]:
+    """Synthesize a ``ws:<workstream>`` org node view when reading a pre-migration database."""
+    is_released = baton["status"] == "released"
+    parent_ws = baton.get("parent_workstream")
+    return {
+        "node_id": f"ws:{baton['workstream']}",
+        "parent_node_id": f"ws:{parent_ws}" if parent_ws is not None else None,
+        "workstream": baton["workstream"],
+        "role": "workstream-coordinator",
+        "host": baton["host"],
+        "session_id": baton["session_id"],
+        "agent_id": None,
+        "pid": None,
+        "label": None,
+        "status": "released" if is_released else "active",
+        "source": "baton",
+        "created_at": baton["created_at"],
+        "updated_at": baton["updated_at"],
+        "finished_at": baton["updated_at"] if is_released else None,
+    }
+
+
 def read_snapshot_from_conn(conn: sqlite3.Connection | None) -> BatonSnapshot:
-    """Load all sessions, coordinator batons, and handoff-log rows from *conn*."""
+    """Load all sessions, coordinator batons, handoff-log rows, and org nodes from *conn*."""
     if conn is None:
-        return BatonSnapshot(sessions=[], coordinator_batons=[], handoffs=[])
+        return BatonSnapshot(sessions=[], coordinator_batons=[], handoffs=[], org_nodes=[])
     # A whole second sorts before its fractional part once the common UTC suffix is removed.
     sessions = [
         _session_dict(row)
@@ -297,8 +591,37 @@ def read_snapshot_from_conn(conn: sqlite3.Connection | None) -> BatonSnapshot:
         _handoff_dict(row)
         for row in conn.execute("SELECT * FROM coordinator_handoffs ORDER BY handoff_id ASC").fetchall()
     ]
+    has_org_table = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'org_nodes'"
+        ).fetchone()
+        is not None
+    )
+    org_nodes: list[dict[str, object]] = []
+    if has_org_table:
+        for row in conn.execute(
+            "SELECT * FROM org_nodes ORDER BY rtrim(created_at, 'Z'), node_id ASC"
+        ).fetchall():
+            if (
+                row["role"] in ROLES
+                and row["status"] in ORG_NODE_STATUSES
+                and row["source"] in ORG_NODE_SOURCES
+                and (row["host"] is None or row["host"] in HOSTS)
+            ):
+                org_nodes.append(_org_node_dict(row))
+    seen_node_ids = {str(n["node_id"]) for n in org_nodes}
+    for baton in batons:
+        ws_node_id = f"ws:{baton['workstream']}"
+        if ws_node_id not in seen_node_ids:
+            org_nodes.append(_virtual_baton_org_node(baton))
+            seen_node_ids.add(ws_node_id)
+    org_nodes.sort(key=lambda n: (str(n["created_at"]).rstrip("Z"), str(n["node_id"])))
     return BatonSnapshot(
-        sessions=sessions, coordinator_batons=batons, handoffs=handoffs, damaged_workstreams=damaged
+        sessions=sessions,
+        coordinator_batons=batons,
+        handoffs=handoffs,
+        damaged_workstreams=damaged,
+        org_nodes=org_nodes,
     )
 
 
@@ -427,7 +750,9 @@ class BatonStore:
                     if statement.strip():
                         conn.execute(statement)
                 _migrate_session_columns(conn)
+                _migrate_session_roles(conn)
                 _migrate_baton_columns(conn)
+                _backfill_baton_org_nodes(conn)
                 yield conn
                 conn.commit()
             except sqlite3.Error as exc:
@@ -692,6 +1017,10 @@ class BatonStore:
             conn, host=row["host"], session_ids=(row["session_id"],), timestamp=timestamp
         )
         conn.execute("DELETE FROM coordinator_baton WHERE workstream = ?", (workstream,))
+        conn.execute(
+            "DELETE FROM org_nodes WHERE node_id = ? AND source = 'baton'",
+            (f"ws:{workstream}",),
+        )
         return max(generations, default=1)
 
     def start_baton(
@@ -701,6 +1030,7 @@ class BatonStore:
         host: str,
         start_dir: Path,
         start_repository: Path | None = None,
+        parent_workstream: str | None = None,
         session_id: str | None = None,
         launch_mode: str = "tmux",
         status: str = "pending_launch",
@@ -715,6 +1045,13 @@ class BatonStore:
         whose Git common directory is *start_repository* (``None`` outside a repository).
         """
         norm_ws = normalize_workstream(workstream)
+        norm_parent = (
+            normalize_workstream(parent_workstream, field="parent_workstream")
+            if parent_workstream is not None
+            else None
+        )
+        if norm_parent == norm_ws:
+            raise PortulaError(f"coord: workstream {norm_ws!r} cannot be its own parent")
         norm_host = normalize_host(host)
         norm_sid = (
             normalize_host_session_id(session_id, field="session_id")
@@ -749,6 +1086,9 @@ class BatonStore:
                     f"{existing['host']} (generation {existing['generation']}); "
                     "re-attach with `portula attach` or pass `--force-new` to override"
                 )
+            _check_workstream_parent_cycle_in_tx(
+                conn, workstream=norm_ws, parent_workstream=norm_parent
+            )
 
             if existing is None:
                 new_gen = lost_generation + 1
@@ -761,8 +1101,9 @@ class BatonStore:
                     INSERT INTO coordinator_baton (
                         workstream, generation, host, session_id, launch_mode,
                         status, pending_prompt, reason, previous_host, previous_session_id,
-                        last_handoff_at, created_at, updated_at, start_dir, start_repository
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        last_handoff_at, created_at, updated_at, start_dir, start_repository,
+                        parent_workstream
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         norm_ws,
@@ -780,6 +1121,7 @@ class BatonStore:
                         timestamp,
                         folder,
                         repository,
+                        norm_parent,
                     ),
                 )
             else:
@@ -796,7 +1138,8 @@ class BatonStore:
                     SET generation = ?, host = ?, session_id = ?,
                         launch_mode = ?, status = ?, pending_prompt = ?, reason = ?,
                         previous_host = ?, previous_session_id = ?, last_handoff_at = ?,
-                        updated_at = ?, start_dir = ?, start_repository = ?
+                        updated_at = ?, start_dir = ?, start_repository = ?,
+                        parent_workstream = ?
                     WHERE workstream = ? AND generation = ?
                     """,
                     (
@@ -813,6 +1156,7 @@ class BatonStore:
                         timestamp,
                         folder,
                         repository,
+                        norm_parent,
                         norm_ws,
                         old_gen,
                     ),
@@ -854,6 +1198,7 @@ class BatonStore:
                 (audit_cur.lastrowid,),
             ).fetchone()
             assert updated is not None and audit_row is not None
+            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=True)
             return updated, _handoff_dict(audit_row)
 
     def activate_baton(
@@ -909,6 +1254,7 @@ class BatonStore:
                 )
             updated = _fetch_baton(conn, norm_ws)
             assert updated is not None
+            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=False)
             return updated
 
     def adopt_coordinator_session(
@@ -978,7 +1324,11 @@ class BatonStore:
             row = conn.execute(
                 "SELECT * FROM sessions WHERE host = ? AND session_id = ?", (norm_host, norm_sid)
             ).fetchone()
-            assert row is not None
+            updated_baton = _fetch_baton(conn, norm_ws)
+            assert row is not None and updated_baton is not None
+            _sync_baton_org_node_in_tx(
+                conn, updated_baton, timestamp=timestamp, overwrite_parent=False
+            )
             return _session_dict(row)
 
     def replace_baton_session(
@@ -1023,7 +1373,12 @@ class BatonStore:
             self._release_outgoing_sessions_in_tx(
                 conn, host=str(existing["host"]), session_ids=(norm_expected,), timestamp=timestamp
             )
-            return _fetch_baton(conn, norm_ws)
+            updated_baton = _fetch_baton(conn, norm_ws)
+            assert updated_baton is not None
+            _sync_baton_org_node_in_tx(
+                conn, updated_baton, timestamp=timestamp, overwrite_parent=False
+            )
+            return updated_baton
 
     def check_resume_conversation(self, *, workstream: str, host: str, session_id: str) -> None:
         """Refuse a conversation that another workstream holds or held, before anything is launched or queued."""
@@ -1190,6 +1545,7 @@ class BatonStore:
                 (audit_cur.lastrowid,),
             ).fetchone()
             assert updated is not None and audit_row is not None
+            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=False)
             return updated, _handoff_dict(audit_row), released_sessions
 
     def release_baton(
@@ -1268,10 +1624,346 @@ class BatonStore:
 
             updated = _fetch_baton(conn, norm_ws)
             assert updated is not None
+            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=False)
             return updated, released_sessions
 
+    def get_org_node(self, node_id: str) -> dict[str, object] | None:
+        """Fetch one org-hierarchy node by *node_id* without creating a missing store."""
+        norm_id = normalize_node_id(node_id)
+        for node in self.snapshot().org_nodes:
+            if node["node_id"] == norm_id:
+                return node
+        return None
+
+    def list_org_nodes(self) -> list[dict[str, object]]:
+        """List all org-hierarchy nodes without creating a missing store."""
+        return list(self.snapshot().org_nodes)
+
+    def upsert_org_node(
+        self,
+        *,
+        node_id: str,
+        role: str,
+        source: str = "cli",
+        parent_node_id: str | None = None,
+        inherit_parent_workstream: bool = True,
+        workstream: str | None = None,
+        host: str | None = None,
+        session_id: str | None = None,
+        agent_id: str | None = None,
+        pid: int | None = None,
+        label: str | None = None,
+        status: str = "active",
+        now: str | None = None,
+    ) -> dict[str, object]:
+        """Create or update an ``org_nodes`` row with cycle checking."""
+        norm_id = normalize_node_id(node_id, field="node_id")
+        norm_source = normalize_org_source(source)
+        if norm_source != "baton" and norm_id.startswith("ws:"):
+            raise PortulaError(
+                f"org: node ID {norm_id!r} starts with 'ws:', which is reserved for workstream batons"
+            )
+        norm_role = normalize_role(role, allow_workstream=True)
+        norm_parent = (
+            normalize_node_id(parent_node_id, field="parent_node_id")
+            if parent_node_id is not None
+            else None
+        )
+        norm_ws = normalize_workstream(workstream) if workstream is not None else None
+        norm_host = normalize_host(host) if host is not None else None
+        norm_sid = (
+            normalize_identifier(session_id, field="session_id", max_len=256)
+            if session_id is not None
+            else None
+        )
+        norm_agent_id = (
+            normalize_identifier(agent_id, field="agent_id", max_len=256)
+            if agent_id is not None
+            else None
+        )
+        norm_pid = normalize_pid(pid) if pid is not None else None
+        norm_label = normalize_label(label) if label is not None else None
+        norm_status = normalize_org_status(status)
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM org_nodes WHERE node_id = ?",
+                (norm_id,),
+            ).fetchone()
+            if existing is not None and existing["source"] == "baton" and norm_source != "baton":
+                raise PortulaError(
+                    f"org: cannot overwrite workstream baton node {norm_id!r} via {norm_source!r}"
+                )
+
+            eff_parent = (
+                norm_parent
+                if (norm_source != "hook" or norm_parent is not None or existing is None)
+                else existing["parent_node_id"]
+            )
+            _check_org_parent_cycle_in_tx(conn, node_id=norm_id, parent_node_id=eff_parent)
+
+            eff_ws = norm_ws
+            if eff_ws is None and inherit_parent_workstream and eff_parent is not None:
+                prow = conn.execute(
+                    "SELECT workstream FROM org_nodes WHERE node_id = ?",
+                    (eff_parent,),
+                ).fetchone()
+                if prow is not None and prow["workstream"] is not None:
+                    eff_ws = str(prow["workstream"])
+                elif eff_parent.startswith("ws:"):
+                    try:
+                        eff_ws = normalize_workstream(eff_parent[3:])
+                    except PortulaError:
+                        eff_ws = None
+            if eff_ws is None and existing is not None:
+                eff_ws = existing["workstream"]
+
+            is_terminal = norm_status in ("done", "failed", "released")
+            finished_at = timestamp if is_terminal else None
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO org_nodes (
+                        node_id, parent_node_id, workstream, role, host, session_id,
+                        agent_id, pid, label, status, source, created_at, updated_at, finished_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        norm_id,
+                        eff_parent,
+                        eff_ws,
+                        norm_role,
+                        norm_host,
+                        norm_sid,
+                        norm_agent_id,
+                        norm_pid,
+                        norm_label,
+                        norm_status,
+                        norm_source,
+                        timestamp,
+                        timestamp,
+                        finished_at,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE org_nodes
+                    SET parent_node_id = ?,
+                        workstream = ?,
+                        role = ?,
+                        host = COALESCE(?, host),
+                        session_id = COALESCE(?, session_id),
+                        agent_id = COALESCE(?, agent_id),
+                        pid = COALESCE(?, pid),
+                        label = COALESCE(?, label),
+                        status = ?,
+                        source = ?,
+                        updated_at = later_timestamp(updated_at, ?),
+                        finished_at = ?
+                    WHERE node_id = ?
+                    """,
+                    (
+                        eff_parent,
+                        eff_ws,
+                        norm_role,
+                        norm_host,
+                        norm_sid,
+                        norm_agent_id,
+                        norm_pid,
+                        norm_label,
+                        norm_status,
+                        norm_source,
+                        timestamp,
+                        finished_at,
+                        norm_id,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM org_nodes WHERE node_id = ?",
+                (norm_id,),
+            ).fetchone()
+            assert row is not None
+            return _org_node_dict(row)
+
+    def update_org_node(
+        self,
+        node_id: str,
+        *,
+        status: str | None = None,
+        label: str | None = None,
+        parent_node_id: str | None = None,
+        clear_parent: bool = False,
+        role: str | None = None,
+        workstream: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, object]:
+        """Update attributes of an existing ``org_nodes`` row."""
+        if clear_parent and parent_node_id is not None:
+            raise PortulaError("org update: cannot combine --parent and --clear-parent")
+        if (
+            status is None
+            and label is None
+            and parent_node_id is None
+            and not clear_parent
+            and role is None
+            and workstream is None
+        ):
+            raise PortulaError(
+                "org update: specify at least one of --status, --label, --parent, "
+                "--clear-parent, --role, or --workstream"
+            )
+
+        norm_id = normalize_node_id(node_id, field="node_id")
+        norm_status = normalize_org_status(status, field="--status") if status is not None else None
+        norm_label = normalize_label(label, field="--label") if label is not None else None
+        norm_parent = (
+            normalize_node_id(parent_node_id, field="--parent")
+            if parent_node_id is not None
+            else None
+        )
+        norm_role = (
+            normalize_role(role, allow_workstream=True, field="--role")
+            if role is not None
+            else None
+        )
+        norm_ws = (
+            normalize_workstream(workstream, field="--workstream")
+            if workstream is not None
+            else None
+        )
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM org_nodes WHERE node_id = ?",
+                (norm_id,),
+            ).fetchone()
+            if existing is None:
+                raise PortulaError(f"org update: unknown org node {norm_id!r}")
+
+            if existing["source"] == "baton":
+                if norm_role is not None and norm_role != "workstream-coordinator":
+                    raise PortulaError(
+                        f"org update: cannot change role of workstream baton node {norm_id!r}"
+                    )
+                if norm_ws is not None and norm_ws != existing["workstream"]:
+                    raise PortulaError(
+                        f"org update: cannot change workstream of workstream baton node {norm_id!r}"
+                    )
+
+            if clear_parent:
+                next_parent: str | None = None
+            elif norm_parent is not None:
+                next_parent = norm_parent
+            else:
+                next_parent = existing["parent_node_id"]
+            _check_org_parent_cycle_in_tx(conn, node_id=norm_id, parent_node_id=next_parent)
+
+            if existing["source"] == "baton" and (clear_parent or norm_parent is not None):
+                baton_ws = str(existing["workstream"])
+                next_parent_ws: str | None = None
+                if next_parent is not None and next_parent.startswith("ws:"):
+                    next_parent_ws = normalize_workstream(next_parent[3:], field="--parent")
+                _check_workstream_parent_cycle_in_tx(
+                    conn, workstream=baton_ws, parent_workstream=next_parent_ws
+                )
+                conn.execute(
+                    "UPDATE coordinator_baton SET parent_workstream = ?, updated_at = later_timestamp(updated_at, ?) "
+                    "WHERE workstream = ?",
+                    (next_parent_ws, timestamp, baton_ws),
+                )
+
+            next_status = norm_status if norm_status is not None else str(existing["status"])
+            if norm_status is None:
+                next_finished = existing["finished_at"]
+            elif norm_status in ("done", "failed", "released"):
+                next_finished = timestamp
+            else:
+                next_finished = None
+
+            next_label = norm_label if norm_label is not None else existing["label"]
+            next_role = norm_role if norm_role is not None else str(existing["role"])
+            next_ws = norm_ws if norm_ws is not None else existing["workstream"]
+
+            conn.execute(
+                """
+                UPDATE org_nodes
+                SET parent_node_id = ?,
+                    workstream = ?,
+                    role = ?,
+                    label = ?,
+                    status = ?,
+                    updated_at = later_timestamp(updated_at, ?),
+                    finished_at = ?
+                WHERE node_id = ?
+                """,
+                (
+                    next_parent,
+                    next_ws,
+                    next_role,
+                    next_label,
+                    next_status,
+                    timestamp,
+                    next_finished,
+                    norm_id,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM org_nodes WHERE node_id = ?",
+                (norm_id,),
+            ).fetchone()
+            assert row is not None
+            return _org_node_dict(row)
+
+    def finish_org_node(
+        self,
+        node_id: str,
+        *,
+        failed: bool = False,
+        label: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, object]:
+        """Mark an existing non-baton ``org_nodes`` row as ``done`` or ``failed``."""
+        norm_id = normalize_node_id(node_id, field="node_id")
+        norm_label = normalize_label(label, field="--label") if label is not None else None
+        target_status = "failed" if failed else "done"
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM org_nodes WHERE node_id = ?",
+                (norm_id,),
+            ).fetchone()
+            if existing is None:
+                raise PortulaError(f"org done: unknown org node {norm_id!r}")
+            if existing["source"] == "baton":
+                raise PortulaError(
+                    f"org done: workstream baton node {norm_id!r} is managed by its baton; "
+                    "release it with `portula handoff --release`"
+                )
+            conn.execute(
+                """
+                UPDATE org_nodes
+                SET status = ?,
+                    label = COALESCE(?, label),
+                    updated_at = later_timestamp(updated_at, ?),
+                    finished_at = ?
+                WHERE node_id = ?
+                """,
+                (target_status, norm_label, timestamp, timestamp, norm_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM org_nodes WHERE node_id = ?",
+                (norm_id,),
+            ).fetchone()
+            assert row is not None
+            return _org_node_dict(row)
+
     def status(self) -> dict[str, object]:
-        """Return the ``portula-status-v1`` summary of sessions, batons, and the handoff log."""
+        """Return the ``portula-status-v1`` summary of sessions, batons, handoffs, and org nodes."""
         snap = self.snapshot()
         return {
             "format": "portula-status-v1",
@@ -1282,6 +1974,7 @@ class BatonStore:
             "coordinator_batons": list(snap.coordinator_batons),
             "handoffs": list(snap.handoffs),
             "damaged_workstreams": list(snap.damaged_workstreams),
+            "org_nodes": list(snap.org_nodes),
         }
 
 

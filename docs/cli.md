@@ -38,21 +38,30 @@ now on. That replaces the damaged record, ends the workstream's tmux session if 
 one, and continues after the last generation in the handoff log, so an earlier
 coordinator cannot act on the new baton. No other workstream changes.
 
-The store holds three tables:
+The store holds four tables:
 
 - `coordinator_baton`: one row per workstream (`workstream`, `generation`, `host`,
   `session_id`, `launch_mode`, `status`, `pending_prompt`, `reason`, `previous_host`,
   `previous_session_id`, `last_handoff_at`, `created_at`, `updated_at`, `start_dir`,
-  `start_repository`).
+  `start_repository`, `parent_workstream`).
 - `coordinator_handoffs`: the append-only handoff log of every `start`, `manual`,
   `low-credit`, and `attach-override` transition.
 - `sessions`: coordinator and delegated sessions recorded by the `session-start` hook (`host`,
   `session_id`, `role`, `status`), used to check who may hand off or release a baton
-  and to release the outgoing coordinator's row on handoff. A baton leaving a
-  coordinator session (handoff, release, or `--force-new` override) also records when
-  in an internal `baton_released_at` column, which `portula status` does not show. A
-  database from an older release gains the column in place on its first write, with
-  every already released coordinator row marked.
+  and to release the outgoing coordinator's row on handoff. Supported roles are
+  `portfolio-coordinator`, `project-coordinator`, `workstream-coordinator`,
+  `epic-coordinator`, `leaf-worker`, and `reviewer` (`workstream-coordinator` is
+  exclusive to `portula coord` batons). A baton leaving a coordinator session
+  (handoff, release, or `--force-new` override) also records when in an internal
+  `baton_released_at` column, which `portula status` does not show. A database from
+  0.1.0 or 0.2.0 gains new columns and the expanded role constraint in place on its
+  first write without losing rows or `baton_released_at`.
+- `org_nodes`: the cycle-free multi-layer hierarchy of workstream batons
+  (`ws:<workstream>`, `source = 'baton'`), hook-discovered subagents and delegated
+  sessions (`source = 'hook'`), and nodes registered explicitly through `portula org`
+  (`source = 'cli'`), recording `node_id`, `parent_node_id`, `workstream`, `role`,
+  `host`, `session_id`, `agent_id`, `pid`, `label`, `status` (`active`, `waiting`,
+  `done`, `failed`, `released`), `created_at`, `updated_at`, and `finished_at`.
 
 ### Workstreams, names, and start folders
 
@@ -140,23 +149,48 @@ entries, out-of-range percentages (`[0, 100]`), and negative cooldowns fail clos
 
 All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `--json`:
 
-- `portula status [--json]` — summarize every workstream's baton and start folder, active
-  and historical sessions, and the handoff log without creating files. `--json` also has
-  `damaged_workstreams` and `notices` (the notes printed on stderr).
+- `portula status [--json]` — summarize every workstream's baton (including
+  `parent=<workstream>` when linked), start folder, active and historical sessions,
+  handoff count, and active/total `org_nodes` count without creating files. `--json`
+  also has `org_nodes`, `damaged_workstreams`, and `notices` (the notes printed on
+  stderr).
 - `portula config show [--json]` — show the resolved configuration path, any
   repository file that is ignored, the state root, and the `[coord]` settings.
-- `portula coord [--host {agy,claude,codex}] [--workstream NAME] [--prompt TEXT] [--no-attach] [--force-new] [--json]` —
+- `portula coord [--host {agy,claude,codex}] [--workstream NAME] [--parent WORKSTREAM] [--prompt TEXT] [--no-attach] [--force-new] [--json]` —
   start or re-attach a single-baton coordinator for the workstream (see
   [names](#workstreams-names-and-start-folders)) inside its isolated tmux session. Requires `tmux` on `PATH` (fails
-  closed otherwise). Re-attaches when an active or pending baton exists (refusing
-  a conflicting `--host` or `--prompt` unless `--force-new` is passed); otherwise
-  selects the explicit `--host` or the healthiest host from `[coord].quota_cmd`,
-  checks the host executable exists, and records a `coordinator_baton` row plus a
+  closed otherwise). `--parent WORKSTREAM` links a new or `--force-new` workstream
+  under a parent workstream, refusing self-parenting and cycles across
+  `parent_workstream` links. Re-attaches when an active or pending baton exists
+  (refusing a conflicting `--host`, `--prompt`, or `--parent` unless `--force-new` is
+  passed); otherwise selects the explicit `--host` or the healthiest host from
+  `[coord].quota_cmd`, checks the host executable exists, and records a
+  `coordinator_baton` row, its synchronized `ws:<workstream>` `org_nodes` row, and a
   `coordinator_handoffs` entry. It then starts the detached tmux session
   (killing any session left by a replaced or released baton) and attaches this
   terminal. Of several concurrent calls for one workstream, one starts it and the others
   re-attach. `--no-attach` starts the session detached and prints the tmux attach
   command.
+- `portula org [tree] [--workstream NAME] [--all] [--format {tree,mobile,markdown,mermaid,json}] [--width COLS] [--json]` —
+  render the coordinator and worker hierarchy without creating a missing store. By
+  default shows `active` and `waiting` nodes (plus any ancestor needed to connect a
+  live descendant to its root); `--all` includes `done`, `failed`, and `released`
+  nodes, and `--workstream NAME` scopes to that workstream's subtree. `--format tree`
+  (default) renders a terminal tree (`├─ ` / `└─ `); `mobile` renders a narrow
+  multi-line card tree (`--width COLS`, default `40`, minimum `28`) so fenced code
+  blocks on mobile chat screens such as Claude Mobile never wrap horizontally;
+  `markdown` renders a nested Markdown list for proportional-font chat UIs; `mermaid`
+  emits a `flowchart TD` diagram with escaped node labels and status `classDef`
+  styles; `json` (also selected by `--json`) emits `portula-org-v1`.
+- `portula org register --role ROLE [--id NODE_ID] [--parent NODE_ID] [--workstream NAME] [--host {agy,claude,codex}] [--session-id ID] [--agent-id ID] [--pid PID] [--label TEXT] [--status {active,waiting,done,failed,released}] [--json]` —
+  register or update an explicit node (`source = 'cli'`), inferring omitted `--host`,
+  `--session-id`, `--parent` (`PORTULA_PARENT_NODE`, else `ws:<workstream>` when
+  managed), and `--workstream` from the environment.
+- `portula org update NODE_ID [--status STATUS] [--label TEXT] [--parent NODE_ID | --clear-parent] [--role ROLE] [--workstream NAME] [--json]` and
+  `portula org done NODE_ID [--failed] [--label TEXT] [--json]` — update attributes on
+  an existing org node (cycle-checking `--parent`, and setting `finished_at` on
+  `done`, `failed`, or `released` while clearing it if moved back to `active` or
+  `waiting`) or mark a delegated node `done` / `failed`.
 - `portula attach [--workstream NAME] [--no-loop] [--print-command] [--json]` —
   attach to the workstream's tmux session, recreating it from the persisted
   active or pending baton when it is not running. `--no-loop` applies when the
@@ -372,9 +406,22 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     session context (the second part is also shown to Claude Code users as a visible
     message). A coordinator resumed after its baton left it (it handed off, released, or
     was overridden) is no longer one, unless it was handed the baton again.
-  - *Delegated sessions*, started with `PORTULA_ROLE` set to `epic-coordinator`,
-    `leaf-worker`, or `reviewer`. The hook returns `portula: role=<role>`. A recorded
-    delegated role is never promoted.
+  - *Delegated sessions*, started with `PORTULA_ROLE` set to `portfolio-coordinator`,
+    `project-coordinator`, `epic-coordinator`, `leaf-worker`, or `reviewer`. The hook
+    returns `portula: role=<role>` and upserts `<host>:<session_id>` in `org_nodes`
+    (linking it to `PORTULA_PARENT_NODE` when set, or to `ws:<PORTULA_BATON_WORKSTREAM>`
+    when inherited from an open workstream, with `PORTULA_LABEL` as its label). A
+    recorded delegated role is never promoted, and cannot hand off or release a
+    workstream baton.
+  - *Tracked helper subagents* (`agent_id` on Claude Code, or `parentConversationId` /
+    `rootConversationId != conversationId` on Antigravity) when `portula.sqlite3`
+    already exists and the payload links to a tracked parent (`PORTULA_PARENT_NODE`,
+    `parentConversationId`, `rootConversationId`, parent `session_id`, or active
+    managed baton): the hook records the child in `org_nodes` (`source = 'hook'`,
+    `status = 'active'`, role from a valid delegated `PORTULA_ROLE` or `agent_type`
+    else `leaf-worker`, label from `PORTULA_LABEL` or `agent_type`) and still prints
+    `{}` without modifying `coordinator_baton`, `sessions`, or `CLAUDE_ENV_FILE`.
+    Untracked helper payloads never create a missing store or record nodes.
 
   Any other session is ordinary: it is not recorded, gets no context, and never creates
   the store. For Claude Code and Codex the hook appends `PORTULA_SESSION_ID`, and

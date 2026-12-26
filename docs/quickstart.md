@@ -70,7 +70,28 @@ portula attach --workstream billing   # from any repository or folder
 A name means the same workstream in every folder, so one workstream can cover several
 repositories. Its coordinator, and every host that takes over, starts in the folder where
 you first ran `portula coord`. Different workstreams run side by side and never affect
-each other.
+each other, or link into a parent/child hierarchy with `--parent`:
+
+```sh
+portula coord --workstream billing-api --parent billing --host codex
+```
+
+## Inspect the org chart (terminal and mobile chat)
+
+View the live multi-layer coordinator and worker hierarchy from any folder:
+
+```sh
+portula org                        # terminal tree (active and waiting nodes)
+portula org --all                  # include done, failed, and released nodes
+portula org --format mobile        # <= 40-column cards for Claude Mobile fenced blocks
+portula org --format markdown      # nested Markdown list for proportional-font chat
+portula org --format mermaid       # Mermaid flowchart TD diagram
+```
+
+Explicit layers above or below a workstream (such as `portfolio-coordinator`,
+`project-coordinator`, `epic-coordinator`, `leaf-worker`, or `reviewer`) can also be
+registered and closed through `portula org register`, `portula org update`, and
+`portula org done`.
 
 ## Hand off
 

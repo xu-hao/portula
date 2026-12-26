@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ from .config import load_config
 from .files import atomic_write
 from .process import launch_origin
 from .state import _check_non_symlink_path
-from .store import BatonStore, ConversationOfOtherWorkstream
+from .store import BatonSnapshot, BatonStore, ConversationOfOtherWorkstream
 from .validation import (
     DELEGATED_ROLES,
     ROLES,
@@ -21,6 +22,8 @@ from .validation import (
     normalize_generation,
     normalize_host,
     normalize_identifier,
+    normalize_label,
+    normalize_node_id,
     normalize_role,
     normalize_workstream,
 )
@@ -232,15 +235,19 @@ def _helper_payload(host: str, payload: Mapping[str, object]) -> bool:
 
     Claude Code gives hooks of a subagent agent_id. agent_type alone is also set by
     claude --agent for the main session, so it proves nothing. Antigravity gives a subagent
-    the ID of its top-level conversation as rootConversationId. Codex runs a subagent's hooks
-    with the parent session_id, which is the coordinator's own conversation, so nothing has to
-    be told apart.
+    parentConversationId and/or rootConversationId != conversationId. Codex runs a subagent's
+    hooks with the parent session_id, which is the coordinator's own conversation, so nothing
+    has to be told apart.
     """
     if host == "claude":
         return bool(str(payload.get("agent_id") or "").strip())
     if host == "agy":
+        conv_id = payload.get("conversationId")
+        parent = payload.get("parentConversationId")
+        if isinstance(parent, str) and parent.strip() != "" and parent != conv_id:
+            return True
         root = payload.get("rootConversationId")
-        return isinstance(root, str) and root.strip() != "" and root != payload.get("conversationId")
+        return isinstance(root, str) and root.strip() != "" and root != conv_id
     return False
 
 
@@ -253,6 +260,8 @@ def _may_record_session(host: str, payload: Mapping[str, object]) -> bool:
     Such a session still gets the role, and its session row is registered as a coordinator row.
     """
     if host == "agy":
+        if _helper_payload(host, payload):
+            return False
         root = payload.get("rootConversationId")
         return isinstance(root, str) and root == payload.get("conversationId")
     return True
@@ -337,6 +346,235 @@ def _context_output(host: str, event_name: str, summary: str, *, managed: str | 
     return output
 
 
+def _match_live_parent_node(
+    snap: BatonSnapshot,
+    *,
+    host: str,
+    session_id: str,
+    child_node_id: str,
+    require_null_agent: bool,
+) -> tuple[str, str | None] | None:
+    candidates = [
+        node
+        for node in snap.org_nodes
+        if node["host"] == host
+        and node["session_id"] == session_id
+        and node["node_id"] != child_node_id
+        and node["status"] in ("active", "waiting")
+        and (not require_null_agent or node.get("agent_id") is None)
+    ]
+    if candidates:
+        candidates.sort(
+            key=lambda n: (
+                0 if n["source"] == "baton" else 1,
+                str(n["updated_at"]).rstrip("Z"),
+                str(n["node_id"]),
+            )
+        )
+        # Prefer source='baton', and among non-baton rows pick the most recently updated.
+        baton_matches = [n for n in candidates if n["source"] == "baton"]
+        best = baton_matches[0] if baton_matches else candidates[-1]
+        ws = str(best["workstream"]) if best.get("workstream") is not None else None
+        return str(best["node_id"]), ws
+
+    for baton in snap.coordinator_batons:
+        if baton["host"] == host and baton["session_id"] == session_id and baton["status"] != "released":
+            ws_name = str(baton["workstream"])
+            return f"ws:{ws_name}", ws_name
+    return None
+
+
+def _record_helper_org_node(
+    store: BatonStore,
+    host: str,
+    payload: Mapping[str, object],
+    *,
+    env: Mapping[str, str],
+    now: str | None,
+) -> None:
+    """Record a tracked helper/subagent in ``org_nodes`` without touching batons or missing stores."""
+    if not store.db_path.is_file():
+        return
+
+    parent_sid = extract_session_id(payload)
+    agent_id: str | None = None
+    if host == "claude":
+        raw_agent = payload.get("agent_id")
+        agent_id = normalize_node_id(raw_agent, field="agent_id", max_len=256)
+        if parent_sid is not None and not any(ch.isspace() for ch in parent_sid):
+            node_id = f"claude:{parent_sid}:{agent_id}"
+            child_sid: str | None = parent_sid
+        else:
+            node_id = f"claude:agent:{agent_id}"
+            child_sid = None
+    elif host == "agy":
+        if parent_sid is None or any(ch.isspace() for ch in parent_sid):
+            return
+        node_id = f"agy:{parent_sid}"
+        child_sid = parent_sid
+    else:
+        return
+
+    snap = store.snapshot()
+    resolved_parent: tuple[str, str | None] | None = None
+
+    # 1. Explicit PORTULA_PARENT_NODE matching an existing org_nodes row.
+    raw_env_parent = (env.get("PORTULA_PARENT_NODE") or "").strip()
+    if raw_env_parent:
+        with contextlib.suppress(PortulaError):
+            cand_parent = normalize_node_id(raw_env_parent, field="PORTULA_PARENT_NODE")
+            if cand_parent != node_id:
+                for node in snap.org_nodes:
+                    if node["node_id"] == cand_parent:
+                        ws = str(node["workstream"]) if node.get("workstream") is not None else None
+                        resolved_parent = (cand_parent, ws)
+                        break
+
+    # 2. Antigravity parentConversationId, falling back to rootConversationId.
+    if resolved_parent is None and host == "agy":
+        for key in ("parentConversationId", "rootConversationId"):
+            raw_conv = payload.get(key)
+            if not (isinstance(raw_conv, str) and raw_conv.strip()):
+                continue
+            cand_conv = raw_conv.strip()
+            if cand_conv == child_sid:
+                continue
+            resolved_parent = _match_live_parent_node(
+                snap,
+                host="agy",
+                session_id=cand_conv,
+                child_node_id=node_id,
+                require_null_agent=False,
+            )
+            if resolved_parent is not None:
+                break
+
+    # 3. Claude Code parent session_id matching a top-level org_node or active baton.
+    if resolved_parent is None and host == "claude" and child_sid is not None:
+        resolved_parent = _match_live_parent_node(
+            snap,
+            host="claude",
+            session_id=child_sid,
+            child_node_id=node_id,
+            require_null_agent=True,
+        )
+
+    # 4. Managed baton in this coordinator process tree's environment.
+    if resolved_parent is None:
+        managed = managed_baton(store, env)
+        if managed is not None:
+            ws_name = str(managed["workstream"])
+            resolved_parent = (f"ws:{ws_name}", ws_name)
+
+    if resolved_parent is None:
+        return
+
+    parent_id, parent_ws = resolved_parent
+
+    role = "leaf-worker"
+    raw_env_role = (env.get("PORTULA_ROLE") or "").strip()
+    raw_agent_type = payload.get("agent_type")
+    if raw_env_role:
+        with contextlib.suppress(PortulaError):
+            role = normalize_role(raw_env_role, allow_workstream=False, field="PORTULA_ROLE")
+    if role == "leaf-worker" and isinstance(raw_agent_type, str) and raw_agent_type.strip():
+        with contextlib.suppress(PortulaError):
+            role = normalize_role(raw_agent_type, allow_workstream=False, field="agent_type")
+
+    label: str | None = None
+    raw_label = (env.get("PORTULA_LABEL") or "").strip()
+    if raw_label:
+        with contextlib.suppress(PortulaError):
+            label = normalize_label(raw_label, field="PORTULA_LABEL")
+    if label is None and isinstance(raw_agent_type, str) and raw_agent_type.strip():
+        with contextlib.suppress(PortulaError):
+            label = normalize_label(raw_agent_type, field="agent_type")
+
+    ppid = os.getppid()
+    pid = ppid if ppid > 1 else None
+
+    with contextlib.suppress(PortulaError):
+        store.upsert_org_node(
+            node_id=node_id,
+            role=role,
+            source="hook",
+            parent_node_id=parent_id,
+            inherit_parent_workstream=True,
+            workstream=parent_ws,
+            host=host,
+            session_id=child_sid,
+            agent_id=agent_id,
+            pid=pid,
+            label=label,
+            status="active",
+            now=now,
+        )
+
+
+def _record_delegated_org_node(
+    store: BatonStore,
+    *,
+    host: str,
+    session_id: str,
+    role: str,
+    env: Mapping[str, str],
+    now: str | None,
+) -> None:
+    """Record a top-level ``PORTULA_ROLE`` delegated session in ``org_nodes``."""
+    if any(ch.isspace() for ch in session_id):
+        return
+    node_id = f"{host}:{session_id}"
+    parent_id: str | None = None
+    workstream: str | None = None
+
+    raw_parent = (env.get("PORTULA_PARENT_NODE") or "").strip()
+    if raw_parent:
+        with contextlib.suppress(PortulaError):
+            cand = normalize_node_id(raw_parent, field="PORTULA_PARENT_NODE")
+            if cand != node_id:
+                parent_id = cand
+    if parent_id is None:
+        raw_baton_ws = (env.get("PORTULA_BATON_WORKSTREAM") or "").strip()
+        if raw_baton_ws:
+            with contextlib.suppress(PortulaError):
+                norm_ws = normalize_workstream(raw_baton_ws, field="PORTULA_BATON_WORKSTREAM")
+                baton = store.get_baton(norm_ws)
+                if baton is not None and baton["status"] != "released":
+                    parent_id = f"ws:{norm_ws}"
+                    workstream = norm_ws
+
+    if workstream is None:
+        raw_ws = (env.get("PORTULA_WORKSTREAM") or "").strip()
+        if raw_ws:
+            with contextlib.suppress(PortulaError):
+                workstream = normalize_workstream(raw_ws, field="PORTULA_WORKSTREAM")
+
+    label: str | None = None
+    raw_label = (env.get("PORTULA_LABEL") or "").strip()
+    if raw_label:
+        with contextlib.suppress(PortulaError):
+            label = normalize_label(raw_label, field="PORTULA_LABEL")
+
+    ppid = os.getppid()
+    pid = ppid if ppid > 1 else None
+
+    with contextlib.suppress(PortulaError):
+        store.upsert_org_node(
+            node_id=node_id,
+            role=role,
+            source="hook",
+            parent_node_id=parent_id,
+            inherit_parent_workstream=True,
+            workstream=workstream,
+            host=host,
+            session_id=session_id,
+            pid=pid,
+            label=label,
+            status="active",
+            now=now,
+        )
+
+
 def _handle_session_start(
     store: BatonStore,
     host: str,
@@ -346,8 +584,11 @@ def _handle_session_start(
     env: Mapping[str, str],
     now: str | None,
 ) -> dict[str, object]:
+    if _helper_payload(host, payload):
+        _record_helper_org_node(store, host, payload, env=env, now=now)
+        return {}
     sid = extract_session_id(payload)
-    if sid is None or _helper_payload(host, payload):
+    if sid is None:
         return {}
 
     raw_role = (env.get("PORTULA_ROLE") or "").strip()
@@ -358,6 +599,9 @@ def _handle_session_start(
         pass  # Delegated roles are never promoted or reactivated on resume.
     elif session is None and env_role in DELEGATED_ROLES:
         session = store.register_session(host=host, session_id=sid, role=str(env_role), now=now)
+        _record_delegated_org_node(
+            store, host=host, session_id=sid, role=str(env_role), env=env, now=now
+        )
     else:
         coordinates, managed = _coordinated_baton(store, host, sid, env=env)
         try:
