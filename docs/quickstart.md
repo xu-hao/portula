@@ -76,7 +76,7 @@ each other, or link into a parent/child hierarchy with `--parent`:
 portula coord --workstream billing-api --parent billing --host codex
 ```
 
-## Inspect the org chart (terminal and mobile chat)
+## Inspect the org chart (terminal, live view, and mobile chat)
 
 View the live multi-layer coordinator and worker hierarchy from any folder:
 
@@ -87,6 +87,17 @@ portula org --format mobile        # <= 40-column cards for Claude Mobile fenced
 portula org --format markdown      # nested Markdown list for proportional-font chat
 portula org --format mermaid       # Mermaid flowchart TD diagram
 ```
+
+Browse the same hierarchy and every workstream's baton in a live terminal view:
+
+```sh
+portula tui                        # org chart; v or Tab switches to the batons
+portula tui --workstream billing   # start scoped to one workstream's subtree
+```
+
+`Enter` opens everything about the selected row, `h` shows finished and released
+history, `w`, `f`, and `o` filter by workstream, role, and host, `m` previews the
+mobile and Mermaid renderings, and `?` lists the keys. The view only reads.
 
 Explicit layers above or below a workstream (such as `portfolio-coordinator`,
 `project-coordinator`, `epic-coordinator`, `leaf-worker`, or `reviewer`) can also be

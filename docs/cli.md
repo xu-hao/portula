@@ -1,7 +1,8 @@
 # CLI, state, and hooks
 
-`portula` is a stdlib-only Python 3.11+ package (console command `portula`, no
-third-party runtime dependencies). It needs Linux and `tmux`.
+`portula` is a Python 3.11+ package (console command `portula`). Its core CLI and
+hooks use the standard library only; its one runtime dependency, Textual, is imported
+only by [`portula tui`](#interactive-view-portula-tui). It needs Linux and `tmux`.
 
 ## Durable state
 
@@ -191,6 +192,12 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   an existing org node (cycle-checking `--parent`, and setting `finished_at` on
   `done`, `failed`, or `released` while clearing it if moved back to `active` or
   `waiting`) or mark a delegated node `done` / `failed`.
+- `portula tui [--workstream NAME] [--refresh-interval SECONDS]` — browse the org
+  chart and the workstream batons in an [interactive view](#interactive-view-portula-tui)
+  that reads the store every `--refresh-interval` seconds (default `1`, any number
+  above `0`) and never creates or changes it. `--workstream NAME` starts with the view
+  scoped to that workstream's subtree. It has no `--json`: use `portula org --json` or
+  `portula status --json`.
 - `portula attach [--workstream NAME] [--no-loop] [--print-command] [--json]` —
   attach to the workstream's tmux session, recreating it from the persisted
   active or pending baton when it is not running. `--no-loop` applies when the
@@ -208,6 +215,53 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
 
 Errors print `portula: <message>` on stderr and exit `1`. Notes print
 `portula: note: <message>` on stderr and do not change the exit status.
+
+## Interactive view: `portula tui`
+
+`portula tui` shows two tables, each with a detail pane for the selected row and a
+status line with the state root, the open and total batons, any damaged workstreams,
+and the time of the last read. It reads the store and asks tmux for its sessions off
+the keyboard loop, one read at a time, so the view stays responsive; rows change in
+place, and the cursor and scroll position stay where they are. It works from 80
+columns up.
+
+- **Org chart** (shown first): one row per org node in tree order, with `├─ `, `└─ `,
+  and `│  ` leading to each node under its parent, from a portfolio coordinator down
+  to leaf workers and reviewers, parent and child workstreams included. Columns:
+  `STATE`, `ROLE`, `HOST`, `WS` (workstream), `GEN` (the baton's generation), `NODE`,
+  `LABEL`, and `AGE`. As in `portula org`, only `active` and `waiting` nodes and the
+  ancestors that connect them are shown until history is turned on. The detail pane
+  has the node's ID, role, status, source (`baton`, `hook`, or `cli`), parent,
+  workstream and generation, host, session, agent and PID, label, and timestamps, and
+  the `portula attach --workstream NAME` command for a node that stands for an open
+  baton.
+- **Batons**: one row per workstream. Columns: `STATE` (`active`, `pending_launch`,
+  `released`, or `damaged`), `WORKSTREAM`, `PARENT`, `HOST`, `GEN`, `TMUX` (`alive`,
+  `dead`, `absent`, or `—` when tmux cannot tell or the session belongs to something
+  else), `FOLDER` (the start folder), `SWAPS` (handoffs since the workstream started),
+  and `AGE`. The detail pane has the baton's state, start folder, tmux socket and
+  session, attach command, and latest handoff.
+
+| Key | Action |
+| --- | --- |
+| `v`, `Tab` | Switch between the org chart and the batons. |
+| `Enter` | Everything about the selected row, kept current while open: a node with its ancestors, direct children, and baton; a workstream with its whole handoff log, oldest first. |
+| `h` | Show or hide history: `done`, `failed`, and `released` nodes, and released batons. |
+| `w` | Filter by workstream (its subtree, as `portula org --workstream`). |
+| `f` | Filter the org chart by role; matching nodes keep the ancestors that connect them. |
+| `o` | Filter by host. |
+| `m` | Preview the org chart as `portula org --format mobile` and `--format mermaid` print it for the current workstream and history filters, to read or copy into a chat. |
+| `r` | Read the store now. |
+| `?` | List the keys. |
+| `q` | Quit. |
+
+In a filter picker, type to narrow the choices, press `Tab` to reach the list, `Enter`
+to apply, and `Esc` to keep the current filter; typing `all` reaches the first entry,
+which lifts the filter.
+
+Without Textual (for example after `pip install --no-deps portula`), `portula tui`
+prints what is missing, names `portula org` as the scriptable view, and exits `2`.
+Every other command works without it.
 
 ## Single-baton coordinator and automatic handoff
 

@@ -7,11 +7,14 @@ host by relaunching it in the same pane with a short successor prompt. With the
 optional agroute router installed, it picks the host from the router's quota
 snapshot and can hand off automatically when the active host runs low.
 
-- **Stdlib-only** Python 3.11+ package and console command `portula`; one private
-  SQLite store for the user, so a workstream can span repositories, parent and child
-  workstreams can link into a multi-layer hierarchy, and `portula org` renders the
-  live coordinator and worker org chart for desktop terminals and mobile/web chat
-  clients (including Claude Mobile).
+- Python 3.11+ package and console command `portula` with a **stdlib-only** core CLI
+  and hooks; one private SQLite store for the user, so a workstream can span
+  repositories, parent and child workstreams can link into a multi-layer hierarchy,
+  and `portula org` renders the live coordinator and worker org chart for desktop
+  terminals and mobile/web chat clients (including Claude Mobile).
+- **`portula tui`**, an interactive, read-only terminal view of that org chart and of
+  every workstream baton, refreshed as they change. It is the one command that uses
+  [Textual](https://textual.textualize.io/), which is installed with portula.
 - **Plugin** for all three hosts with a `session-start` hook (plus Antigravity
   `pre-invocation`) that tells a session its role and baton state while recording
   tracked subagents and delegated sessions in the org chart, and one skill,
@@ -31,7 +34,7 @@ portula handoff --to codex --prompt "Continue from the latest ticket comment."
 Detach with `Ctrl+] d`, return with `portula attach`, inspect every workstream with
 `portula status`, and view the coordinator and worker hierarchy with `portula org`
 (or `portula org --format mobile` / `markdown` / `mermaid` inside a remote chat
-session). With a quota command available, `portula handoff --check` and
+session). `portula tui` shows the same hierarchy and the batons live in a terminal. With a quota command available, `portula handoff --check` and
 `portula handoff --auto` decide from host headroom, hysteresis, and cooldown.
 
 portula keeps its own state in `${XDG_STATE_HOME:-~/.local/state}/portula/`. It does not

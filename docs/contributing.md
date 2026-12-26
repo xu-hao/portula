@@ -50,8 +50,10 @@ It compares members with the Git index. Ordinary files must have mode 0644, exec
 files and directories must have mode 0755, and symlinks must retain the indexed target.
 Untracked files in the sdist or wheel package (for example, editor backups or bytecode)
 fail the check. Generated distribution metadata is allowed.
-The wheel check installs the built wheel in a
-clean stdlib-only virtual environment and smoke-tests the CLI; the plugin check runs
+The wheel check installs the built wheel without its dependencies in a clean virtual
+environment and smoke-tests the CLI there: every command but `portula tui` must work
+with the standard library alone, and `portula tui` must say that it needs Textual.
+`portula tui` itself is tested headless through Textual's pilot (`tests/test_tui.py`); the plugin check runs
 the Claude Code and Antigravity validators without installing anything.
 
 ## Land

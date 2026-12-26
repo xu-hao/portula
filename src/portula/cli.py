@@ -1,8 +1,12 @@
-"""Command-line interface for the stdlib-only ``portula`` coordinator runtime."""
+"""Command-line interface for the ``portula`` coordinator runtime.
+
+Every command but ``portula tui`` imports the standard library only.
+"""
 
 import argparse
 from collections.abc import Mapping, Sequence
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -39,7 +43,14 @@ from .org import (
 )
 from .state import expand_home
 from .store import BatonStore
-from .validation import HOSTS, ORG_FORMATS, ORG_NODE_STATUSES, ROLES, PortulaError
+from .validation import (
+    HOSTS,
+    ORG_FORMATS,
+    ORG_NODE_STATUSES,
+    ROLES,
+    PortulaError,
+    normalize_workstream,
+)
 
 _WORKSTREAM_HELP = "Workstream name (default: this coordinator's own, else the repository's name)."
 
@@ -385,6 +396,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Mark the node as failed instead of done.",
     )
     org_done_parser.add_argument("--label", default=None, metavar="TEXT", help="Optional final label.")
+
+    # portula tui
+    tui_parser = subparsers.add_parser(
+        "tui",
+        parents=[common],
+        help="Browse the live org chart and the workstream batons in an interactive terminal view.",
+    )
+    tui_parser.add_argument(
+        "--workstream",
+        default=None,
+        help="Start with the view scoped to this workstream's subtree.",
+    )
+    tui_parser.add_argument(
+        "--refresh-interval",
+        type=float,
+        default=1.0,
+        metavar="SECONDS",
+        help="Seconds between reads of the store (default: 1).",
+    )
 
     # portula hook
     hook_parser = subparsers.add_parser(
@@ -769,6 +799,31 @@ def main(
                 return 0
 
             raise PortulaError(f"unhandled org subcommand: {subcmd}")
+
+        if args.command == "tui":
+            if args.as_json:
+                raise PortulaError(
+                    "tui: the interactive view has no --json; use `portula org --json` or "
+                    "`portula status --json`"
+                )
+            if not (math.isfinite(args.refresh_interval) and args.refresh_interval > 0):
+                raise PortulaError("tui: --refresh-interval must be a number of seconds above 0")
+            scope = (
+                normalize_workstream(args.workstream, field="--workstream")
+                if args.workstream is not None
+                else None
+            )
+            # Textual is imported here only, so that no other command needs it.
+            from . import tui
+
+            return tui.run(
+                store,
+                env=env_map,
+                workstream=scope,
+                refresh_interval=args.refresh_interval,
+                now=args.now,
+                stream=err_stream,
+            )
 
         workstream = resolve_workstream(
             args.workstream, store=store, config=config, env=env_map, action=args.command

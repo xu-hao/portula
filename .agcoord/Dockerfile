@@ -8,7 +8,7 @@ RUN apt-get update \
 
 COPY pyproject.toml /tmp/pyproject.toml
 
-RUN python -c "import subprocess, sys, tomllib; data = tomllib.load(open('/tmp/pyproject.toml', 'rb')); deps = [d for group in ('test', 'docs') for d in data['project']['optional-dependencies'][group]]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--root-user-action=ignore', *deps])" \
+RUN python -c "import subprocess, sys, tomllib; data = tomllib.load(open('/tmp/pyproject.toml', 'rb')); deps = [*data['project']['dependencies'], *(d for group in ('test', 'docs') for d in data['project']['optional-dependencies'][group])]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--root-user-action=ignore', *deps])" \
     && rm -f /tmp/pyproject.toml
 
 USER runner

@@ -330,10 +330,14 @@ def test_python_build_metadata_contract():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
     assert data["build-system"] == {"requires": ["flit_core>=3.12,<4"], "build-backend": "flit_core.buildapi"}
     assert data["project"]["requires-python"] == ">=3.11"
-    assert data["project"]["dependencies"] == []
+    assert data["project"]["dependencies"] == ["textual>=8.2,<9"]
     extras = data["project"]["optional-dependencies"]
     assert set(extras) == {"test", "docs"}
-    assert set(extras["test"]) == {"pytest>=8", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "flit_core>=3.12,<4"}
+    assert set(extras["test"]) == {
+        "pytest>=8", "pytest-asyncio>=0.24", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "flit_core>=3.12,<4",
+    }
+    assert set(data["dependency-groups"]["dev"]) == set(extras["test"]) | set(extras["docs"])
+    assert data["tool"]["pytest"]["ini_options"]["asyncio_mode"] == "strict"
     assert set(extras["docs"]) == {"sphinx>=8", "myst-parser>=4", "furo"}
 
 

@@ -22,8 +22,23 @@
     `mermaid`, and `json`) alongside `portula org register`, `portula org update`,
     `portula org done`, and `org_nodes` summaries in `portula status`.
 
+- Add `portula tui [--workstream NAME] [--refresh-interval SECONDS]`, an interactive,
+  read-only terminal view of the org chart and the workstream batons (#21):
+  - The org chart is a tree-indented table of every layer with a detail pane; the
+    batons view (`v` or `Tab`) lists each workstream's state, parent, host, generation,
+    tmux session, start folder, and handoff count.
+  - `Enter` opens everything about the selected node (ancestors, children, baton) or
+    workstream (the whole handoff log), kept current while open; `m` previews the
+    `mobile` and `mermaid` renderings; `h` shows history; `w`, `f`, and `o` filter by
+    workstream, role, and host; `r` reads now; `?` lists the keys.
+  - The store and tmux are read off the keyboard loop, rows change in place without
+    moving the cursor or the scroll position, and a missing store is never created.
+
 ### Changed
 
+- portula now depends on `textual>=8.2,<9`, which only `portula tui` imports: every
+  other command and the hooks still run on the standard library alone, and without
+  Textual `portula tui` says what is missing and exits `2` (#21).
 - The sdist and wheel use `flit_core`. A clean Git checkout produces files with mode
   0644 and executable scripts with mode 0755, including under umask 077. The release
   check compares archive paths, modes, and symlink targets with the Git index. It

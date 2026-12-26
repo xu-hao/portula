@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import uuid
 
 from .coord import _HOST_SESSION_ENV_VARS
-from .store import BatonStore
+from .store import BatonSnapshot, BatonStore
 from .validation import (
     ORG_NODE_STATUSES,
     PortulaError,
@@ -89,11 +89,15 @@ def build_org_view(
     workstream: str | None = None,
     include_all: bool = False,
     now: str | None = None,
+    snapshot: BatonSnapshot | None = None,
 ) -> dict[str, object]:
-    """Build a strictly read-only ``portula-org-v1`` hierarchy snapshot from *store*."""
+    """Build a strictly read-only ``portula-org-v1`` hierarchy snapshot from *store*.
+
+    With *snapshot*, the store is not read again: several views then share one moment.
+    """
     norm_ws = normalize_workstream(workstream, field="--workstream") if workstream is not None else None
     ref_dt = parse_iso_datetime(utc_now(now))
-    snap = store.snapshot()
+    snap = snapshot if snapshot is not None else store.snapshot()
     batons_by_ws = {str(b["workstream"]): b for b in snap.coordinator_batons}
 
     enriched: dict[str, dict[str, object]] = {}

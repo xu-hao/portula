@@ -1,0 +1,724 @@
+"""Headless tests of `portula tui`: the org chart, the batons, their filters, and their modals."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import io
+import os
+from pathlib import Path
+import sqlite3
+import threading
+
+import pytest
+from textual.widgets import DataTable, Input, OptionList, Static
+
+from portula import tui
+from portula.cli import main as cli_main
+from portula.config import load_config
+from portula.store import BatonStore
+from test_coord_handoff import fake_tmux_bin, init_git_repo, write_executable  # noqa: F401 (autouse fake_tmux_bin)
+
+SIZES = [(100, 32), (80, 24)]
+NOW = "2026-12-20T15:00:00Z"
+# The layers in tree order: a portfolio above a project, its workstream and that one's child
+# workstream, then an epic with a worker and a reviewer.
+TREE = [
+    ("pf:all", "portfolio-coordinator", ""),
+    ("pj:portula", "project-coordinator", "└─ "),
+    ("ws:ops", "workstream-coordinator", "   └─ "),
+    ("ws:ops-api", "workstream-coordinator", "      ├─ "),
+    ("epic:19", "epic-coordinator", "      └─ "),
+    ("leaf:21", "leaf-worker", "         ├─ "),
+    ("rev:21", "reviewer", "         └─ "),
+]
+
+
+def store_for(path: Path) -> BatonStore:
+    return BatonStore(load_config(start_dir=path).roots)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    return init_git_repo(tmp_path / "repo")
+
+
+@pytest.fixture
+def store(repo: Path) -> BatonStore:
+    """A store with every layer, a finished worker, a released workstream, and one handoff."""
+    store = store_for(repo)
+    register = store.upsert_org_node
+    register(node_id="pf:all", role="portfolio-coordinator", host="claude", now="2026-12-20T12:00:00Z")
+    register(
+        node_id="pj:portula", role="project-coordinator", parent_node_id="pf:all", host="claude",
+        label="portula releases", now="2026-12-20T12:01:00Z",
+    )
+    store.start_baton(
+        workstream="ops", host="claude", start_dir=repo, session_id="claude-ops-1", status="active",
+        now="2026-12-20T12:02:00Z",
+    )
+    store.update_org_node("ws:ops", parent_node_id="pj:portula", now="2026-12-20T12:02:30Z")
+    store.start_baton(
+        workstream="ops-api", host="codex", start_dir=repo, parent_workstream="ops",
+        now="2026-12-20T12:03:00Z",
+    )
+    register(
+        node_id="epic:19", role="epic-coordinator", parent_node_id="ws:ops", host="agy",
+        label="Org chart epic", now="2026-12-20T12:04:00Z",
+    )
+    register(
+        node_id="leaf:21", role="leaf-worker", parent_node_id="epic:19", host="codex",
+        session_id="codex-leaf-21", pid=4242, label="Issue #21 TUI", now="2026-12-20T12:05:00Z",
+    )
+    register(
+        node_id="rev:21", role="reviewer", parent_node_id="epic:19", host="claude",
+        status="waiting", now="2026-12-20T12:06:00Z",
+    )
+    register(
+        node_id="leaf:20", role="leaf-worker", parent_node_id="epic:19", host="codex",
+        status="done", label="Issue #20 hierarchy", now="2026-12-20T12:07:00Z",
+    )
+    store.start_baton(
+        workstream="old", host="agy", start_dir=repo, session_id="agy-old", status="active",
+        now="2026-12-20T12:08:00Z",
+    )
+    store.release_baton(workstream="old", reason="finished", now="2026-12-20T12:09:00Z")
+    store.handoff_baton(
+        workstream="ops", to_host="codex", reason="claude ran low", trigger="low-credit",
+        now="2026-12-20T12:10:00Z",
+    )
+    return store
+
+
+def build(store: BatonStore, **options: object):
+    options.setdefault("refresh_interval", 3600.0)
+    options.setdefault("now", NOW)
+    return tui.build_app(store, env=dict(os.environ), **options)
+
+
+async def until(pilot, condition: Callable[[], object], *, what: str) -> None:
+    """Let the app run until *condition* holds; reads finish on another thread."""
+    for _ in range(400):
+        await pilot.pause()
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+async def loaded(pilot) -> None:
+    await until(pilot, lambda: pilot.app._snapshot is not None, what="the first read")
+    await pilot.pause()
+
+
+async def refresh(pilot) -> None:
+    """Press `r` and wait for the read it starts."""
+    before = pilot.app._snapshot
+    await pilot.press("r")
+    await until(pilot, lambda: pilot.app._snapshot is not before, what="a refresh")
+    await pilot.pause()
+
+
+def text(app, selector: str) -> str:
+    return str(app.screen.query_one(selector, Static).content)
+
+
+def column(app, table_id: str, label: str) -> list[str]:
+    table = app.query_one(f"#{table_id}", DataTable)
+    index = [str(c.label) for c in table.ordered_columns].index(label)
+    return [table.get_row(row.key)[index].plain for row in table.ordered_rows]
+
+
+def keys(app, table_id: str) -> list[str]:
+    return [str(row.key.value) for row in app.query_one(f"#{table_id}", DataTable).ordered_rows]
+
+
+def selected(app, table_id: str) -> str:
+    table = app.query_one(f"#{table_id}", DataTable)
+    return str(table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value)
+
+
+def files_under(path: Path) -> list[Path]:
+    return sorted(path.rglob("*")) if path.exists() else []
+
+
+async def pick(pilot, key: str, typed: str) -> None:
+    """Open a filter picker with *key*, narrow it by typing, and apply the first match."""
+    await pilot.press(key)
+    await pilot.pause()
+    assert pilot.app.screen.query_one("#filter-picker") is not None
+    for character in typed:
+        await pilot.press(character)
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_a_missing_store_is_shown_empty_and_is_not_created(
+    repo: Path, size: tuple[int, int]
+) -> None:
+    store = store_for(repo)
+    state_root = store.roots.state_root
+    assert not state_root.exists()
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == [] and keys(app, "batons") == []
+        assert "PORTULA │ ORG │ 0 active · 0 waiting" in text(app, "#subject")
+        assert "history hidden · h show" in text(app, "#subject")
+        assert "no org node selected" in text(app, "#detail")
+        assert f"{state_root} · batons 0/0 open · read {NOW}" == text(app, "#status")
+
+        await pilot.press("v")
+        await pilot.pause()
+        assert "PORTULA │ BATONS │ 0 open · 0 total" in text(app, "#subject")
+        assert "no workstream selected" in text(app, "#detail")
+        await pilot.press("enter")  # nothing is selected, so nothing opens
+        await pilot.press("m")
+        await pilot.pause()
+        assert "(no active org nodes)" in text(app, "#show-body")
+        await pilot.press("escape")
+        await pilot.press("h", "r")
+        await pilot.pause()
+    assert not state_root.exists(), files_under(state_root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
+    store: BatonStore, size: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_clear(self, columns: bool = False):
+        raise AssertionError("a refresh must not clear the table")
+
+    monkeypatch.setattr(DataTable, "clear", no_clear)
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        table = app.query_one("#org", DataTable)
+        assert [str(c.label) for c in table.ordered_columns] == [
+            "STATE", "ROLE", "HOST", "WS", "GEN", "NODE", "LABEL", "AGE",
+        ]
+        assert keys(app, "org") == [node_id for node_id, _role, _tree in TREE]
+        assert column(app, "org", "NODE") == [f"{tree}{node_id}" for node_id, _role, tree in TREE]
+        assert column(app, "org", "STATE") == ["active"] * 6 + ["waiting"]
+        assert column(app, "org", "HOST") == ["claude", "claude", "codex", "codex", "agy", "codex", "claude"]
+        assert column(app, "org", "WS") == ["—", "—", "ops", "ops-api", "ops", "ops", "ops"]
+        assert column(app, "org", "GEN") == ["—", "—", "2", "1", "—", "—", "—"]
+        assert column(app, "org", "AGE") == ["3h", "2h", "2h", "2h", "2h", "2h", "2h"]
+        assert column(app, "org", "LABEL")[5] == "Issue #21 TUI"
+        # Every column fits beside the others: nothing scrolls sideways from 80 columns up.
+        assert table.virtual_size.width <= table.size.width
+        assert "PORTULA │ ORG │ 6 active · 1 waiting · all workstreams · all roles · all hosts" in text(app, "#subject")
+        assert text(app, "#subject").endswith("history hidden · h show · v batons")
+
+        # The detail pane follows the cursor.
+        assert "id pf:all · source cli" in text(app, "#detail")
+        await pilot.press("down", "down")
+        await pilot.pause()
+        detail = text(app, "#detail")
+        assert "── workstream-coordinator · ws:ops" == text(app, "#rule")
+        assert "id ws:ops · source baton" in detail
+        assert "role workstream-coordinator · status active · finished —" in detail
+        assert "parent pj:portula · workstream ops · gen 2" in detail
+        assert "attach portula attach --workstream ops" in detail
+        await pilot.press("down", "down", "down")
+        await pilot.pause()
+        detail = text(app, "#detail")
+        assert selected(app, "org") == "leaf:21"
+        assert "host codex · session codex-leaf-21 · agent — · pid 4242" in detail
+        assert "label Issue #21 TUI" in detail
+        assert "created 2026-12-20T12:05:00Z · updated 2026-12-20T12:05:00Z" in detail
+        assert "attach" not in detail
+
+        # Another process changes the store: a node joins above the cursor, one finishes below
+        # it, and the selected one is relabelled. The rows change in place around the cursor.
+        kept = {key: table.get_row(key)[5] for key in ("pf:all", "ws:ops")}
+        store.upsert_org_node(
+            node_id="epic:18", role="epic-coordinator", parent_node_id="ws:ops", host="agy",
+            now="2026-12-20T12:03:30Z",
+        )
+        store.finish_org_node("rev:21", now="2026-12-20T14:00:00Z")
+        store.update_org_node("leaf:21", label="Issue #21 TUI and tests", status="waiting")
+        await refresh(pilot)
+        assert column(app, "org", "NODE") == [
+            "pf:all",
+            "└─ pj:portula",
+            "   └─ ws:ops",
+            "      ├─ ws:ops-api",
+            "      ├─ epic:18",
+            "      └─ epic:19",
+            "         └─ leaf:21",
+        ]
+        assert selected(app, "org") == "leaf:21"
+        assert all(table.get_row(key)[5] is cell for key, cell in kept.items())
+        assert "label Issue #21 TUI and tests" in text(app, "#detail")
+        assert "role leaf-worker · status waiting · finished —" in text(app, "#detail")
+        assert "6 active · 1 waiting" in text(app, "#subject")  # epic:18 joined, rev:21 left
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_keeps_the_scrolled_viewport_and_fits_a_scrollbar(store: BatonStore) -> None:
+    for number in range(40):
+        store.upsert_org_node(
+            node_id=f"leaf:extra-{number:02d}", role="leaf-worker", parent_node_id="epic:19",
+            label="a label long enough to need all of the flexible column and more",
+            now=f"2026-12-20T13:{number:02d}:00Z",
+        )
+    app = build(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await loaded(pilot)
+        table = app.query_one("#org", DataTable)
+        assert table.row_count == 47 and table.max_scroll_y > 0
+        assert table.max_scroll_x == 0, "LABEL leaves room for the vertical scrollbar"
+        await pilot.press(*["down"] * 30)
+        await pilot.pause()
+        key, viewport = selected(app, "org"), (table.scroll_x, table.scroll_y)
+        assert viewport[1] > 0
+
+        store.upsert_org_node(node_id="pf:other", role="portfolio-coordinator", now="2026-12-20T11:00:00Z")
+        store.finish_org_node("leaf:extra-00")
+        await refresh(pilot)
+        await pilot.pause()
+        assert keys(app, "org")[0] == "pf:other" and "leaf:extra-00" not in keys(app, "org")
+        assert selected(app, "org") == key
+        assert (table.scroll_x, table.scroll_y) == viewport
+
+        # A wider terminal gives LABEL the room, and a narrower one takes it back.
+        narrow = table.ordered_columns[6].width
+        await pilot.resize_terminal(120, 30)
+        await pilot.pause()
+        await pilot.pause()
+        assert table.ordered_columns[6].width > narrow and table.max_scroll_x == 0
+        assert selected(app, "org") == key
+
+
+@pytest.mark.asyncio
+async def test_the_store_is_read_on_a_timer_and_never_on_the_event_loop(
+    store: BatonStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop_thread = threading.current_thread()
+    gate = threading.Event()
+    gate.set()
+    running = 0
+    most = 0
+    readers: list[str] = []
+    real_read = tui.read_snapshot
+
+    def read(*args: object, **kwargs: object):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        readers.append(threading.current_thread().name)
+        try:
+            assert threading.current_thread() is not loop_thread
+            assert gate.wait(10)
+            return real_read(*args, **kwargs)
+        finally:
+            running -= 1
+
+    monkeypatch.setattr(tui, "read_snapshot", read)
+    app = build(store, refresh_interval=0.05)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        # Without a key, the next read shows what another process registered.
+        store.upsert_org_node(node_id="pf:later", role="portfolio-coordinator", now="2026-12-20T14:00:00Z")
+        await until(pilot, lambda: "pf:later" in keys(app, "org"), what="the periodic read")
+
+        # While one read is held up, the keyboard still works and no second read starts.
+        gate.clear()
+        await until(pilot, lambda: running == 1, what="a read to start")
+        count = len(readers)
+        await pilot.press("r", "r", "v")
+        await pilot.pause()
+        await asyncio.sleep(0.2)
+        assert "PORTULA │ BATONS" in text(app, "#subject")
+        assert (running, len(readers)) == (1, count)
+        gate.set()
+        # The `r` pressed meanwhile is not lost: one more read follows the held one at once.
+        await until(pilot, lambda: len(readers) > count, what="the pending refresh")
+    assert most == 1
+    assert set(readers) == {"portula-tui-io"}
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_cannot_be_read_is_reported_and_the_last_rows_stay(
+    store: BatonStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = build(store)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        shown = keys(app, "org")
+
+        def fail(*args: object, **kwargs: object):
+            raise tui.PortulaError("state: timed out waiting for another portula process")
+
+        monkeypatch.setattr(tui, "read_snapshot", fail)
+        await pilot.press("r")
+        await until(pilot, lambda: "unavailable" in text(app, "#status"), what="the failure")
+        await pilot.resize_terminal(90, 30)  # redrawing the last rows keeps the report
+        await pilot.pause()
+        assert text(app, "#status") == "unavailable · state: timed out waiting for another portula process"
+        assert keys(app, "org") == shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_history_and_the_workstream_role_and_host_filters(
+    store: BatonStore, size: tuple[int, int]
+) -> None:
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        assert "leaf:20" not in keys(app, "org") and "ws:old" not in keys(app, "org")
+
+        await pilot.press("h")
+        await pilot.pause()
+        assert "history shown · h hide" in text(app, "#subject")
+        assert {"leaf:20", "ws:old"} <= set(keys(app, "org"))
+        states = dict(zip(keys(app, "org"), column(app, "org", "STATE")))
+        assert (states["leaf:20"], states["ws:old"]) == ("done", "released")
+        await pilot.press("h")
+        await pilot.pause()
+        assert "leaf:20" not in keys(app, "org")
+
+        # Role: the matching nodes stay with the ancestors that connect them.
+        await pilot.press("f")
+        await pilot.pause()
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)] == [
+            "All roles", "portfolio-coordinator", "project-coordinator", "workstream-coordinator",
+            "epic-coordinator", "leaf-worker", "reviewer",
+        ]
+        await pilot.press("escape")
+        await pilot.pause()
+        assert len(keys(app, "org")) == 7, "Esc keeps the current filter"
+        await pick(pilot, "f", "review")
+        assert column(app, "org", "NODE") == [
+            "pf:all", "└─ pj:portula", "   └─ ws:ops", "      └─ epic:19", "         └─ rev:21",
+        ]
+        assert "all workstreams · reviewer · all hosts" in text(app, "#subject")
+        assert "4 active · 1 waiting" in text(app, "#subject")
+        await pick(pilot, "f", "all")
+        assert len(keys(app, "org")) == 7
+
+        # Host.
+        await pick(pilot, "o", "agy")
+        assert keys(app, "org") == ["pf:all", "pj:portula", "ws:ops", "epic:19"]
+        assert "all roles · agy" in text(app, "#subject")
+        await pilot.press("o")
+        await pilot.pause()
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)] == [
+            "All hosts", "agy", "claude", "codex",
+        ]
+        assert options.highlighted == 1, "the picker opens on the current filter"
+        await pilot.press("tab", "up", "enter")  # Tab reaches the choices
+        await pilot.pause()
+        assert len(keys(app, "org")) == 7
+
+        # Workstream: its subtree, as `portula org --workstream` scopes it.
+        await pilot.press("w")
+        await pilot.pause()
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)] == [
+            "All workstreams", "old", "ops", "ops-api",
+        ]
+        assert app.screen.query_one("#filter-query", Input).has_focus
+        await pilot.press("escape")
+        await pick(pilot, "w", "ops-a")
+        assert keys(app, "org") == ["ws:ops-api"]
+        assert "0 waiting · ops-api · all roles" in text(app, "#subject")
+
+        # The workstream and host filters reach the batons; the role filter has no meaning there.
+        await pilot.press("v")
+        await pilot.pause()
+        assert keys(app, "batons") == ["ops-api"]
+        assert "ops-api · all hosts · history hidden · v org" in text(app, "#subject")
+        await pilot.press("f")
+        await pilot.pause()
+        assert not app.screen.query("#filter-picker")
+        await pick(pilot, "w", "all")
+        assert keys(app, "batons") == ["ops", "ops-api"]
+        await pilot.press("h")
+        await pilot.pause()
+        assert keys(app, "batons") == ["old", "ops", "ops-api"]
+        assert "history shown · v org" in text(app, "#subject")
+        await pick(pilot, "o", "codex")
+        assert keys(app, "batons") == ["ops", "ops-api"]
+
+
+@pytest.mark.asyncio
+async def test_the_workstream_option_scopes_the_view_from_the_start(store: BatonStore) -> None:
+    app = build(store, workstream="ops-api", now="2026-12-20T15:00:00.123456Z")
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["ws:ops-api"]
+        assert text(app, "#status").endswith("· read 2026-12-20T15:00:00Z"), "times are shown to the second"
+        assert "1 active · 0 waiting · ops-api" in text(app, "#subject")
+        await pilot.press("w")
+        await pilot.pause()
+        assert app.screen.query_one("#filter-options", OptionList).highlighted == 3
+
+
+LISTING_TMUX = """
+import sys
+if "list-sessions" in sys.argv:
+    tag = "ops".encode().hex()
+    print("portula-ops 0 " + tag)
+    print("portula-ops-api 1 " + "ops-api".encode().hex())
+    print("portula-shared 0 " + tag)
+    sys.exit(0)
+sys.exit(1)
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_batons_view_lists_every_workstream_with_its_tmux_session_and_handoffs(
+    store: BatonStore, repo: Path, fake_tmux_bin: Path, size: tuple[int, int]  # noqa: F811
+) -> None:
+    write_executable(fake_tmux_bin / "tmux", LISTING_TMUX)
+    store.start_baton(workstream="shared", host="agy", start_dir=repo, now="2026-12-20T12:30:00Z")
+    store.start_baton(workstream="idle", host="agy", start_dir=repo, now="2026-12-20T12:31:00Z")
+    # A record that this release cannot use: the others are still listed.
+    store.start_baton(workstream="broken", host="agy", start_dir=repo, now="2026-12-20T12:32:00Z")
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        conn.execute("UPDATE coordinator_baton SET generation = 0 WHERE workstream = 'broken'")
+    app = build(store, refresh_interval=0.05)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        org = app.query_one("#org", DataTable)
+        batons = app.query_one("#batons", DataTable)
+        assert org.display and not batons.display
+        await pilot.press("v")
+        await pilot.pause()
+        assert batons.display and batons.has_focus and not org.display
+        assert [str(c.label) for c in batons.ordered_columns] == [
+            "STATE", "WORKSTREAM", "PARENT", "HOST", "GEN", "TMUX", "FOLDER", "SWAPS", "AGE",
+        ]
+        assert keys(app, "batons") == ["broken", "idle", "ops", "ops-api", "shared"]
+        assert column(app, "batons", "STATE") == [
+            "damaged", "pending_launch", "pending_launch", "pending_launch", "pending_launch",
+        ]
+        assert column(app, "batons", "PARENT") == ["—", "—", "—", "ops", "—"]
+        assert column(app, "batons", "HOST") == ["—", "agy", "codex", "codex", "agy"]
+        assert column(app, "batons", "GEN") == ["—", "1", "2", "1", "1"]
+        # `shared` runs under a session that was started for another workstream.
+        assert column(app, "batons", "TMUX") == ["—", "absent", "alive", "dead", "—"]
+        assert column(app, "batons", "SWAPS") == ["—", "0", "1", "0", "0"]
+        assert column(app, "batons", "AGE") == ["—", "2h", "2h", "2h", "2h"]
+        folder = column(app, "batons", "FOLDER")[2]
+        assert folder == str(repo) or (folder.startswith("…") and str(repo).endswith(folder[1:]))
+        assert batons.virtual_size.width <= batons.size.width
+        assert "PORTULA │ BATONS │ 4 open · 5 total · all workstreams · all hosts · history hidden · v org" == text(app, "#subject")
+        assert "batons 4/5 open · 1 damaged workstream · read" in text(app, "#status")
+
+        assert "workstream broken · state damaged" in text(app, "#detail")
+        assert "--force-new" in text(app, "#detail")
+        await pilot.press("down", "down")
+        await pilot.pause()
+        detail = text(app, "#detail")
+        assert "── workstream ops" == text(app, "#rule")
+        assert "workstream ops · state pending_launch · gen 2 · host codex · mode tmux" in detail
+        assert f"folder {repo}" in detail
+        assert "tmux alive · socket portula-" in detail and "· session portula-ops" in detail
+        assert "attach portula attach --workstream ops" in detail
+        assert "last handoff 2026-12-20T12:10:00Z low-credit: claude → codex · claude ran low" in detail
+
+        # Enter: the whole record and the handoff log, oldest first, kept current while open.
+        await pilot.press("enter")
+        await pilot.pause()
+        assert text(app, "#show-title") == "Workstream ops"
+        body = text(app, "#show-body")
+        assert "state pending_launch · generation 2 · host codex · launch mode tmux" in body
+        assert "previous claude:claude-ops-1" in body
+        assert "Handoffs, oldest first (2)" in body
+        assert [line for line in body.splitlines() if line.startswith("  #")] == [
+            "  #1 2026-12-20T12:02:00Z gen 1 start: — → claude:claude-ops-1",
+            "  #4 2026-12-20T12:10:00Z gen 2 low-credit: claude:claude-ops-1 → codex · claude ran low",
+        ]
+        store.handoff_baton(workstream="ops", to_host="agy", reason="back to agy", now="2026-12-20T14:30:00Z")
+        await until(pilot, lambda: "Handoffs, oldest first (3)" in text(app, "#show-body"), what="the next read")
+        assert "manual: codex → agy · back to agy" in text(app, "#show-body")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not app.screen.query("#show")
+        assert selected(app, "batons") == "ops"
+        assert column(app, "batons", "SWAPS")[2] == "2"
+
+        # Tab switches as `v` does, and comes back to the row that was selected there.
+        await pilot.press("tab")
+        await pilot.pause()
+        assert org.display and org.has_focus and not batons.display
+        assert "PORTULA │ ORG" in text(app, "#subject")
+        await pilot.press("tab")
+        await pilot.pause()
+        assert batons.display and selected(app, "batons") == "ops"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_enter_shows_a_node_with_its_ancestors_children_and_baton(
+    store: BatonStore, size: tuple[int, int]
+) -> None:
+    app = build(store, refresh_interval=0.05)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        await pilot.press("down", "down", "enter")
+        await pilot.pause()
+        assert text(app, "#show-title") == "workstream-coordinator · ws:ops"
+        body = text(app, "#show-body")
+        assert "id ws:ops · source baton" in body
+        ancestors = body[body.index("Ancestors, top first") : body.index("Children")]
+        assert [line.strip() for line in ancestors.splitlines()[1:3]] == [
+            "pf:all · portfolio-coordinator · active",
+            "pj:portula · project-coordinator · active · portula releases",
+        ]
+        children = body[body.index("Children (2)") : body.index("Baton")]
+        assert "ws:ops-api · workstream-coordinator · active" in children
+        assert "epic:19 · epic-coordinator · active · Org chart epic" in children
+        assert "Handoffs, oldest first (2)" in body and "low-credit: claude:claude-ops-1 → codex" in body
+
+        # The open modal follows the store.
+        store.upsert_org_node(
+            node_id="epic:22", role="epic-coordinator", parent_node_id="ws:ops", label="Next epic",
+        )
+        await until(pilot, lambda: "Children (3)" in text(app, "#show-body"), what="the next read")
+        assert "epic:22 · epic-coordinator · active · Next epic" in text(app, "#show-body")
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.screen.query("#show")
+
+        # A node without a baton, including children that the history filter hides.
+        await pilot.press("down", "down", "enter")
+        await pilot.pause()
+        body = text(app, "#show-body")
+        assert text(app, "#show-title") == "epic-coordinator · epic:19"
+        assert "leaf:20 · leaf-worker · done · Issue #20 hierarchy" in body
+        assert "rev:21 · reviewer · waiting" in body
+        assert "Baton" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_m_previews_the_chat_renderings_and_question_mark_lists_the_keys(
+    store: BatonStore, repo: Path, size: tuple[int, int]
+) -> None:
+    def org(*options: str) -> str:
+        out = io.StringIO()
+        assert cli_main(["org", *options, "--now", NOW], stdout=out, stderr=io.StringIO(), cwd=repo) == 0
+        return out.getvalue()
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        await pilot.press("m")
+        await pilot.pause()
+        assert text(app, "#show-title") == "Org chart for chat · mobile and Mermaid"
+        assert text(app, "#show-body") == (
+            f"portula org --format mobile\n\n{org('--format', 'mobile')}\n"
+            f"portula org --format mermaid\n\n{org('--format', 'mermaid')}"
+        )
+        await pilot.press("q")  # closes the modal, not the app
+        await pilot.pause()
+        assert app.is_running and not app.screen.query("#show")
+
+        # The preview follows the workstream and history filters.
+        await pilot.press("h")
+        await pick(pilot, "w", "ops-a")
+        await pilot.press("m")
+        await pilot.pause()
+        scoped = ("--workstream", "ops-api", "--all")
+        assert text(app, "#show-body") == (
+            f"portula org --format mobile --workstream ops-api --all\n\n{org('--format', 'mobile', *scoped)}\n"
+            f"portula org --format mermaid --workstream ops-api --all\n\n{org('--format', 'mermaid', *scoped)}"
+        )
+        await pilot.press("escape")
+
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert text(app, "#show-title") == "Keys"
+        listed = text(app, "#show-body")
+        assert listed.splitlines()[:10] == [
+            "v, tab switch between the org chart and the batons",
+            "enter  everything about the selected row",
+            "h      hide finished and released history",
+            "w      workstream filter",
+            "f      role filter (org chart)",
+            "o      host filter",
+            "m      the org chart for a chat: mobile and Mermaid",
+            "r      read the store now",
+            "?      these keys",
+            "q      quit",
+        ]
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not app.screen.query("#show")
+        await pilot.press("q")
+        await pilot.pause()
+    assert not app.is_running
+
+
+def run_cli(argv: list[str], *, cwd: Path) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = cli_main(argv, stdout=out, stderr=err, env=dict(os.environ), cwd=cwd)
+    return code, out.getvalue(), err.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["tui", "--json"], "portula: tui: the interactive view has no --json; use `portula org --json` or `portula status --json`\n"),
+        (["tui", "--refresh-interval", "0"], "portula: tui: --refresh-interval must be a number of seconds above 0\n"),
+        (["tui", "--refresh-interval", "-1"], "portula: tui: --refresh-interval must be a number of seconds above 0\n"),
+        (["tui", "--refresh-interval", "nan"], "portula: tui: --refresh-interval must be a number of seconds above 0\n"),
+        (["tui", "--refresh-interval", "inf"], "portula: tui: --refresh-interval must be a number of seconds above 0\n"),
+        (["tui", "--workstream", "no/such name"], None),
+    ],
+)
+def test_tui_options_are_checked_before_the_view_starts(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str], message: str | None
+) -> None:
+    monkeypatch.setattr(tui, "run", lambda *args, **kwargs: pytest.fail("the view must not start"))
+    code, out, err = run_cli(argv, cwd=repo)
+    assert (code, out) == (1, "")
+    assert err == message if message is not None else err.startswith("portula: --workstream:")
+    assert not store_for(repo).roots.state_root.exists()
+
+
+def test_tui_passes_its_options_to_the_view(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    def run(store: BatonStore, **options: object) -> int:
+        calls.append({"state_root": store.roots.state_root, **options})
+        return 0
+
+    monkeypatch.setattr(tui, "run", run)
+    assert run_cli(["tui"], cwd=repo) == (0, "", "")
+    assert run_cli(
+        ["tui", "--workstream", "ops", "--refresh-interval", "0.5", "--now", NOW], cwd=repo
+    ) == (0, "", "")
+    state_root = store_for(repo).roots.state_root
+    assert [
+        {key: call[key] for key in ("state_root", "workstream", "refresh_interval", "now")}
+        for call in calls
+    ] == [
+        {"state_root": state_root, "workstream": None, "refresh_interval": 1.0, "now": None},
+        {"state_root": state_root, "workstream": "ops", "refresh_interval": 0.5, "now": NOW},
+    ]
+
+
+def test_without_textual_tui_names_the_scriptable_view_and_exits_2(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tui, "App", None)
+    code, out, err = run_cli(["tui"], cwd=repo)
+    assert (code, out) == (2, "")
+    assert err == tui._MISSING + "\n"
+    assert err == "the org TUI needs Textual — install portula\n(the scriptable view is: portula org)\n"
+    assert not store_for(repo).roots.state_root.exists()
