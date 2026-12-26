@@ -471,15 +471,21 @@ def _record_helper_org_node(
 
     parent_id, parent_ws = resolved_parent
 
-    role = "leaf-worker"
+    # An explicit delegated PORTULA_ROLE wins, then a delegated agent_type. With neither, a new
+    # node is a leaf-worker and a node already recorded keeps its role.
+    explicit_role: str | None = None
     raw_env_role = (env.get("PORTULA_ROLE") or "").strip()
     raw_agent_type = payload.get("agent_type")
     if raw_env_role:
         with contextlib.suppress(PortulaError):
-            role = normalize_role(raw_env_role, allow_workstream=False, field="PORTULA_ROLE")
-    if role == "leaf-worker" and isinstance(raw_agent_type, str) and raw_agent_type.strip():
+            explicit_role = normalize_role(
+                raw_env_role, allow_workstream=False, field="PORTULA_ROLE"
+            )
+    if explicit_role is None and isinstance(raw_agent_type, str) and raw_agent_type.strip():
         with contextlib.suppress(PortulaError):
-            role = normalize_role(raw_agent_type, allow_workstream=False, field="agent_type")
+            explicit_role = normalize_role(
+                raw_agent_type, allow_workstream=False, field="agent_type"
+            )
 
     label: str | None = None
     raw_label = (env.get("PORTULA_LABEL") or "").strip()
@@ -496,7 +502,8 @@ def _record_helper_org_node(
     with contextlib.suppress(PortulaError):
         store.upsert_org_node(
             node_id=node_id,
-            role=role,
+            role=explicit_role or "leaf-worker",
+            keep_existing_role=explicit_role is None,
             source="hook",
             parent_node_id=parent_id,
             inherit_parent_workstream=True,

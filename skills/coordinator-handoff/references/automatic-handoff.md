@@ -16,7 +16,7 @@ manual handoffs.
 names the same one from any folder, and without it a coordinator's commands act on its
 own workstream (elsewhere, on the one named after the repository):
 
-- `coordinator_baton`: holds `(workstream, generation, host, session_id, launch_mode, status, pending_prompt, reason, previous_host, previous_session_id, last_handoff_at, created_at, updated_at, start_dir, start_repository)`.
+- `coordinator_baton`: holds `(workstream, generation, host, session_id, launch_mode, status, pending_prompt, reason, previous_host, previous_session_id, last_handoff_at, created_at, updated_at, start_dir, start_repository, parent_workstream)`.
   Every holder starts in `start_dir`, the folder `portula coord` was first run from.
 - `coordinator_handoffs`: append-only audit log of every `start`, `manual`,
   `low-credit`, and `attach-override` transition.
