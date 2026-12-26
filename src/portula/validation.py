@@ -3,12 +3,16 @@
 from datetime import datetime, timezone
 
 ROLES: tuple[str, ...] = (
+    "portfolio-coordinator",
+    "project-coordinator",
     "workstream-coordinator",
     "epic-coordinator",
     "leaf-worker",
     "reviewer",
 )
 DELEGATED_ROLES: tuple[str, ...] = (
+    "portfolio-coordinator",
+    "project-coordinator",
     "epic-coordinator",
     "leaf-worker",
     "reviewer",
@@ -18,6 +22,9 @@ SESSION_STATUSES: tuple[str, ...] = ("active", "released")
 BATON_STATUSES: tuple[str, ...] = ("pending_launch", "active", "released")
 BATON_LAUNCH_MODES: tuple[str, ...] = ("tmux", "agy-ls", "codex-queue")
 HANDOFF_TRIGGERS: tuple[str, ...] = ("start", "manual", "low-credit", "attach-override")
+ORG_NODE_STATUSES: tuple[str, ...] = ("active", "waiting", "done", "failed", "released")
+ORG_NODE_SOURCES: tuple[str, ...] = ("baton", "hook", "cli")
+ORG_FORMATS: tuple[str, ...] = ("tree", "mobile", "markdown", "mermaid", "json")
 
 
 class PortulaError(Exception):
@@ -134,6 +141,59 @@ def normalize_prompt(value: object, *, field: str = "prompt", max_len: int = 655
 def normalize_reason(value: object, *, field: str = "reason", max_len: int = 1024) -> str:
     """Validate an optional human-readable handoff or baton reason."""
     return normalize_identifier(value, field=field, max_len=max_len)
+
+
+def normalize_node_id(value: object, *, field: str = "node_id", max_len: int = 576) -> str:
+    """Validate an org-hierarchy node identifier (non-empty, printable, no whitespace)."""
+    text = normalize_identifier(value, field=field, max_len=max_len)
+    if any(ch.isspace() for ch in text):
+        raise PortulaError(f"{field}: node ID {value!r} must not contain whitespace")
+    return text
+
+
+def normalize_label(value: object, *, field: str = "label", max_len: int = 512) -> str:
+    """Validate a single-line human-readable label for an org node."""
+    return normalize_identifier(value, field=field, max_len=max_len)
+
+
+def normalize_org_status(value: object, *, field: str = "status") -> str:
+    """Validate an ``org_nodes.status`` lifecycle value."""
+    if not isinstance(value, str):
+        raise PortulaError(f"{field}: expected a string org node status")
+    normalized = value.strip().lower()
+    if normalized not in ORG_NODE_STATUSES:
+        choices = ", ".join(ORG_NODE_STATUSES)
+        raise PortulaError(f"{field}: invalid status {value!r} (expected one of: {choices})")
+    return normalized
+
+
+def normalize_org_source(value: object, *, field: str = "source") -> str:
+    """Validate an ``org_nodes.source`` provenance value."""
+    if not isinstance(value, str):
+        raise PortulaError(f"{field}: expected a string org node source")
+    normalized = value.strip().lower()
+    if normalized not in ORG_NODE_SOURCES:
+        choices = ", ".join(ORG_NODE_SOURCES)
+        raise PortulaError(f"{field}: invalid source {value!r} (expected one of: {choices})")
+    return normalized
+
+
+def normalize_org_format(value: object, *, field: str = "--format") -> str:
+    """Validate a ``portula org`` output renderer format."""
+    if not isinstance(value, str):
+        raise PortulaError(f"{field}: expected a string org output format")
+    normalized = value.strip().lower()
+    if normalized not in ORG_FORMATS:
+        choices = ", ".join(ORG_FORMATS)
+        raise PortulaError(f"{field}: invalid format {value!r} (expected one of: {choices})")
+    return normalized
+
+
+def normalize_pid(value: object, *, field: str = "--pid") -> int:
+    """Validate a strictly positive OS process identifier."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise PortulaError(f"{field}: expected an integer PID >= 1")
+    return value
 
 
 def normalize_generation(value: object, *, field: str = "expected_generation") -> int:

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- Multi-layer coordinator and worker hierarchy tracking across workstreams, hooks, and
+  `portula org` (#20):
+  - Expand `ROLES` with `portfolio-coordinator` and `project-coordinator` (in
+    `DELEGATED_ROLES`, keeping `workstream-coordinator` exclusive to `portula coord`
+    batons) and migrate existing 0.1.0/0.2.0 `sessions` and `coordinator_baton` SQLite
+    tables in place on first write without losing rows or `baton_released_at`.
+  - Add `portula coord --parent WORKSTREAM` (`coordinator_baton.parent_workstream`) with
+    re-attach conflict checks and self-parent/cycle rejection.
+  - Add the cycle-checked `org_nodes` SQLite table synchronized automatically with
+    workstream batons (`ws:<workstream>`) and populated by `portula hook session-start`
+    for tracked Claude Code (`agent_id`) and Antigravity (`parentConversationId` /
+    `rootConversationId`) subagents plus delegated `PORTULA_ROLE` sessions without
+    altering batons or creating unsolicited stores.
+  - Add read-only `portula org` (`tree`, `mobile` with configurable `--width >= 28` for
+    zero-wrap fenced blocks on phone screens such as Claude Mobile, `markdown`,
+    `mermaid`, and `json`) alongside `portula org register`, `portula org update`,
+    `portula org done`, and `org_nodes` summaries in `portula status`.
+
 ### Changed
 
 - The sdist and wheel use `flit_core`. A clean Git checkout produces files with mode

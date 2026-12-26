@@ -1341,7 +1341,12 @@ def _final_attach_result(
 
 
 def _check_reattach(
-    baton: Mapping[str, object], *, host: str | None, has_prompt: bool
+    baton: Mapping[str, object],
+    *,
+    host: str | None,
+    has_prompt: bool,
+    parent_workstream: str | None = None,
+    has_parent: bool = False,
 ) -> None:
     """Refuse options that only apply to a new baton while this one is open."""
     holder = (
@@ -1357,6 +1362,10 @@ def _check_reattach(
         raise PortulaError(
             f"{holder}omit --prompt to re-attach or pass --force-new to start a new baton"
         )
+    if has_parent and parent_workstream != baton.get("parent_workstream"):
+        raise PortulaError(
+            f"{holder}omit --parent to re-attach or pass --force-new to override"
+        )
 
 
 def coord_start(
@@ -1365,6 +1374,7 @@ def coord_start(
     config: Config,
     workstream: Workstream,
     host: str | None = None,
+    parent: str | None = None,
     prompt: str | None = None,
     no_attach: bool = False,
     force_new: bool = False,
@@ -1375,6 +1385,9 @@ def coord_start(
     """Start or re-attach a single-baton coordinator inside its isolated tmux session."""
     norm_ws = workstream.name
     norm_host = normalize_host(host, field="--host") if host is not None else None
+    norm_parent = normalize_workstream(parent, field="--parent") if parent is not None else None
+    if norm_parent == norm_ws:
+        raise PortulaError(f"coord: workstream {norm_ws!r} cannot be its own parent")
     norm_prompt = normalize_prompt(prompt, field="--prompt") if prompt is not None else None
     state_root = config.roots.state_root
     target = resolve_tmux_target(state_root=state_root, workstream=norm_ws, env=env, action="coord")
@@ -1389,7 +1402,13 @@ def coord_start(
         workstream.check_owner(found, action="coord")
         if found is None or found["status"] == "released" or force_new:
             return None
-        _check_reattach(found, host=norm_host, has_prompt=norm_prompt is not None)
+        _check_reattach(
+            found,
+            host=norm_host,
+            has_prompt=norm_prompt is not None,
+            parent_workstream=norm_parent,
+            has_parent=parent is not None,
+        )
         return found
 
     baton = reattachable()
@@ -1427,6 +1446,7 @@ def coord_start(
                     host=selected_host,
                     start_dir=cwd,
                     start_repository=repository,
+                    parent_workstream=norm_parent,
                     launch_mode="tmux",
                     status="pending_launch",
                     pending_prompt=norm_prompt,

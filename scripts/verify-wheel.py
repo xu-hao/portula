@@ -147,6 +147,7 @@ def check_wheel(wheel: Path, expected: str) -> None:
             "portula/coord.py",
             "portula/files.py",
             "portula/hooks.py",
+            "portula/org.py",
             "portula/quota.py",
             "portula/state.py",
             "portula/store.py",
@@ -333,7 +334,17 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         assert Path(status_out["capture_root"]) == work_dir.resolve()
         assert Path(status_out["state_root"]) == state_root
         assert status_out["coordinator_batons"] == []
+        assert status_out["org_nodes"] == []
         assert not state_root.exists(), "status must not create state"
+
+        org_empty = json.loads(
+            subprocess.check_output(
+                [str(portula), "org", "--json"], cwd=work_dir, env=env, text=True
+            )
+        )
+        assert org_empty["format"] == "portula-org-v1"
+        assert org_empty["nodes"] == []
+        assert not state_root.exists(), "org must not create state"
 
         coord_out = json.loads(
             subprocess.check_output(
@@ -412,6 +423,105 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         )
         assert len(status_with_baton["coordinator_batons"]) == 1
         assert status_with_baton["coordinator_batons"][0]["host"] == "agy"
+
+        child_coord = json.loads(
+            subprocess.check_output(
+                [
+                    str(portula),
+                    "coord",
+                    "--workstream",
+                    "smoke-child",
+                    "--parent",
+                    "smoke",
+                    "--host",
+                    "codex",
+                    "--no-attach",
+                    "--now",
+                    "2026-12-15T08:05:10Z",
+                    "--json",
+                ],
+                cwd=work_dir,
+                env=env,
+                text=True,
+            )
+        )
+        assert child_coord["baton"]["parent_workstream"] == "smoke"
+
+        reg_out = json.loads(
+            subprocess.check_output(
+                [
+                    str(portula),
+                    "org",
+                    "register",
+                    "--role",
+                    "leaf-worker",
+                    "--id",
+                    "worker:smoke-1",
+                    "--parent",
+                    "ws:smoke-child",
+                    "--host",
+                    "codex",
+                    "--label",
+                    "Issue #20 smoke",
+                    "--now",
+                    "2026-12-15T08:05:20Z",
+                    "--json",
+                ],
+                cwd=work_dir,
+                env=env,
+                text=True,
+            )
+        )
+        assert reg_out["format"] == "portula-org-node-v1"
+        assert reg_out["node"]["workstream"] == "smoke-child"
+
+        mobile_out = subprocess.check_output(
+            [
+                str(portula),
+                "org",
+                "--format",
+                "mobile",
+                "--width",
+                "36",
+                "--now",
+                "2026-12-15T08:05:30Z",
+            ],
+            cwd=work_dir,
+            env=env,
+            text=True,
+        )
+        assert "ws:smoke" in mobile_out and "ws:smoke-child" in mobile_out
+        assert all(len(line) <= 36 for line in mobile_out.splitlines())
+
+        subprocess.check_output(
+            [
+                str(portula),
+                "org",
+                "done",
+                "worker:smoke-1",
+                "--now",
+                "2026-12-15T08:05:40Z",
+                "--json",
+            ],
+            cwd=work_dir,
+            env=env,
+            text=True,
+        )
+        subprocess.check_output(
+            [
+                str(portula),
+                "handoff",
+                "--workstream",
+                "smoke-child",
+                "--release",
+                "--now",
+                "2026-12-15T08:05:50Z",
+                "--json",
+            ],
+            cwd=work_dir,
+            env=env,
+            text=True,
+        )
 
         rel_out = json.loads(
             subprocess.check_output(

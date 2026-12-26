@@ -1,0 +1,725 @@
+"""Org-hierarchy snapshot, filtering, CLI operations, and terminal/mobile/chat renderers."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import uuid
+
+from .coord import _HOST_SESSION_ENV_VARS
+from .store import BatonStore
+from .validation import (
+    ORG_NODE_STATUSES,
+    PortulaError,
+    normalize_host,
+    normalize_identifier,
+    normalize_label,
+    normalize_node_id,
+    normalize_org_format,
+    normalize_org_status,
+    normalize_pid,
+    normalize_role,
+    normalize_workstream,
+    parse_iso_datetime,
+    utc_now,
+)
+
+DEFAULT_MOBILE_WIDTH = 40
+MIN_MOBILE_WIDTH = 28
+
+STATUS_GLYPHS: Mapping[str, str] = {
+    "active": "●",
+    "waiting": "◐",
+    "done": "✓",
+    "failed": "✕",
+    "released": "○",
+}
+
+MOBILE_ROLE_SHORT: Mapping[str, str] = {
+    "portfolio-coordinator": "portfolio-coord",
+    "project-coordinator": "project-coord",
+    "workstream-coordinator": "ws-coord",
+    "epic-coordinator": "epic-coord",
+    "leaf-worker": "leaf-worker",
+    "reviewer": "reviewer",
+}
+
+_MERMAID_ESCAPES: tuple[tuple[str, str], ...] = (
+    ("#", "#35;"),
+    ('"', "#quot;"),
+    ("[", "#91;"),
+    ("]", "#93;"),
+    ("(", "#40;"),
+    (")", "#41;"),
+    ("{", "#123;"),
+    ("}", "#125;"),
+    ("<", "#60;"),
+    (">", "#62;"),
+    ("|", "#124;"),
+    ("`", "#96;"),
+)
+
+
+def format_age(seconds: int) -> str:
+    """Format an elapsed duration in seconds as a compact human-readable token."""
+    clamped = max(0, int(seconds))
+    if clamped < 60:
+        return f"{clamped}s"
+    if clamped < 3600:
+        return f"{clamped // 60}m"
+    if clamped < 86400:
+        return f"{clamped // 3600}h"
+    return f"{clamped // 86400}d"
+
+
+def validate_mobile_width(width: int | None) -> int:
+    """Return the validated mobile viewport width (default 40, minimum 28)."""
+    resolved = DEFAULT_MOBILE_WIDTH if width is None else width
+    if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < MIN_MOBILE_WIDTH:
+        raise PortulaError(f"org: --width must be an integer >= {MIN_MOBILE_WIDTH}")
+    return resolved
+
+
+def _sort_key(node: Mapping[str, object]) -> tuple[str, str]:
+    return (str(node["created_at"]).rstrip("Z"), str(node["node_id"]))
+
+
+def build_org_view(
+    store: BatonStore,
+    *,
+    workstream: str | None = None,
+    include_all: bool = False,
+    now: str | None = None,
+) -> dict[str, object]:
+    """Build a strictly read-only ``portula-org-v1`` hierarchy snapshot from *store*."""
+    norm_ws = normalize_workstream(workstream, field="--workstream") if workstream is not None else None
+    ref_dt = parse_iso_datetime(utc_now(now))
+    snap = store.snapshot()
+    batons_by_ws = {str(b["workstream"]): b for b in snap.coordinator_batons}
+
+    enriched: dict[str, dict[str, object]] = {}
+    for raw in snap.org_nodes:
+        nid = str(raw["node_id"])
+        ws_val = str(raw["workstream"]) if raw.get("workstream") is not None else None
+        baton = (
+            batons_by_ws.get(ws_val)
+            if raw.get("source") == "baton" and ws_val is not None and nid == f"ws:{ws_val}"
+            else None
+        )
+        created_dt = parse_iso_datetime(raw["created_at"], field="created_at")
+        age_secs = max(0, int((ref_dt - created_dt).total_seconds()))
+        enriched[nid] = {
+            **raw,
+            "generation": int(baton["generation"]) if baton is not None else None,
+            "baton_status": str(baton["status"]) if baton is not None else None,
+            "age_seconds": age_secs,
+            "age": format_age(age_secs),
+        }
+
+    # Resolve parent links inside the full node universe, breaking any unexpected cycle defensively.
+    parent_of: dict[str, str | None] = {}
+    children_of: dict[str, list[str]] = {nid: [] for nid in enriched}
+    for nid, node in enriched.items():
+        raw_parent = node.get("parent_node_id")
+        cand = str(raw_parent) if raw_parent is not None else None
+        if cand is not None and cand in enriched and cand != nid:
+            # Verify cand does not walk back to nid.
+            seen = {nid}
+            cur: str | None = cand
+            cyclic = False
+            while cur is not None:
+                if cur in seen:
+                    cyclic = True
+                    break
+                seen.add(cur)
+                nxt = enriched.get(cur, {}).get("parent_node_id")
+                cur = str(nxt) if nxt is not None and str(nxt) in enriched else None
+            parent_of[nid] = None if cyclic else cand
+        else:
+            parent_of[nid] = None
+
+    for nid in sorted(enriched, key=lambda k: _sort_key(enriched[k])):
+        p = parent_of[nid]
+        if p is not None:
+            children_of[p].append(nid)
+
+    # Stage 1: optional --workstream scoping.
+    if norm_ws is not None:
+        ws_root_id = f"ws:{norm_ws}"
+        scoped: set[str] = set()
+        seeds = [
+            nid
+            for nid, node in enriched.items()
+            if nid == ws_root_id or node.get("workstream") == norm_ws
+        ]
+
+        # Include all descendants of every seed (including child workstreams under ws:<norm_ws>).
+        stack = list(seeds)
+        while stack:
+            curr = stack.pop()
+            if curr in scoped:
+                continue
+            scoped.add(curr)
+            stack.extend(children_of.get(curr, []))
+
+        # For seeds outside ws:<norm_ws>'s subtree (e.g., workstream-tagged nodes when no ws:<norm_ws>
+        # root exists), include ancestors up to their root, stopping at ws:<norm_ws>.
+        for seed in seeds:
+            if seed == ws_root_id:
+                continue
+            anc = parent_of.get(seed)
+            chain: list[str] = []
+            while anc is not None and anc != ws_root_id:
+                chain.append(anc)
+                anc = parent_of.get(anc)
+            if anc == ws_root_id:
+                scoped.update(chain)
+                scoped.add(ws_root_id)
+            elif ws_root_id not in enriched:
+                scoped.update(chain)
+    else:
+        scoped = set(enriched)
+
+    # Stage 2: active/waiting filtering (keeping ancestors needed to connect live descendants).
+    if include_all:
+        kept = set(scoped)
+    else:
+        kept = set()
+        for nid in scoped:
+            node = enriched[nid]
+            is_live = node["status"] in ("active", "waiting") or node.get("baton_status") in (
+                "pending_launch",
+                "active",
+            )
+            if not is_live:
+                continue
+            cur_id: str | None = nid
+            while cur_id is not None and cur_id in scoped and cur_id not in kept:
+                kept.add(cur_id)
+                cur_id = parent_of.get(cur_id)
+
+    # Build filtered forest in deterministic chronological pre-order.
+    kept_parent: dict[str, str | None] = {
+        nid: (parent_of[nid] if parent_of[nid] in kept else None) for nid in kept
+    }
+    kept_children: dict[str, list[str]] = {nid: [] for nid in kept}
+    root_ids: list[str] = []
+    for nid in sorted(kept, key=lambda k: _sort_key(enriched[k])):
+        p = kept_parent[nid]
+        if p is None:
+            root_ids.append(nid)
+        else:
+            kept_children[p].append(nid)
+
+    flat_nodes: list[dict[str, object]] = []
+
+    def build_subtree(nid: str, depth: int) -> dict[str, object]:
+        base = dict(enriched[nid])
+        flat_nodes.append({**base, "depth": depth})
+        child_trees = [build_subtree(cid, depth + 1) for cid in kept_children[nid]]
+        return {**base, "children": child_trees}
+
+    roots = [build_subtree(rid, 0) for rid in root_ids]
+
+    counts: dict[str, int] = {"total": len(flat_nodes)}
+    for st in ORG_NODE_STATUSES:
+        counts[st] = sum(1 for n in flat_nodes if n["status"] == st)
+
+    return {
+        "format": "portula-org-v1",
+        "capture_root": str(store.roots.capture_root),
+        "state_root": str(store.roots.state_root),
+        "include_all": include_all,
+        "workstream": norm_ws,
+        "counts": counts,
+        "nodes": flat_nodes,
+        "roots": roots,
+    }
+
+
+def _clean_single_line(text: object) -> str:
+    return " ".join(str(text).split())
+
+
+def _truncate(text: str, budget: int) -> str:
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+    if budget == 1:
+        return "…"
+    return text[: budget - 1] + "…"
+
+
+def render_org_tree(view: Mapping[str, object]) -> str:
+    """Render the single-line-per-node ``tree`` format using ``├─ `` and ``└─ `` connectors."""
+    roots = view["roots"]
+    include_all = bool(view["include_all"])
+    assert isinstance(roots, list)
+    if not roots:
+        return "(no org nodes)\n" if include_all else "(no active org nodes)\n"
+
+    lines: list[str] = []
+
+    def visit(node: Mapping[str, object], prefix: str, connector: str) -> None:
+        glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
+        bits = [f"{prefix}{connector}{glyph} {node['node_id']}", f"role={node['role']}"]
+        if node.get("host"):
+            bits.append(f"host={node['host']}")
+        if node.get("generation") is not None:
+            bits.append(f"gen={node['generation']}")
+        bits.append(f"status={node['status']}")
+        bits.append(f"age={node['age']}")
+        if node.get("label"):
+            clean_lbl = _clean_single_line(node["label"]).replace('"', "'")
+            bits.append(f'label="{clean_lbl}"')
+        lines.append(" ".join(bits))
+
+        children = node.get("children")
+        assert isinstance(children, list)
+        if connector == "":
+            child_prefix = ""
+        elif connector == "├─ ":
+            child_prefix = prefix + "│  "
+        else:
+            child_prefix = prefix + "   "
+        for idx, child in enumerate(children):
+            assert isinstance(child, Mapping)
+            is_last = idx == len(children) - 1
+            visit(child, child_prefix, "└─ " if is_last else "├─ ")
+
+    for root in roots:
+        assert isinstance(root, Mapping)
+        visit(root, "", "")
+    return "\n".join(lines) + "\n"
+
+
+def render_org_mobile(view: Mapping[str, object], *, width: int = DEFAULT_MOBILE_WIDTH) -> str:
+    """Render a compact multi-line vertical org chart guaranteed to fit ``len(line) <= width``."""
+    max_cols = validate_mobile_width(width)
+    roots = view["roots"]
+    include_all = bool(view["include_all"])
+    assert isinstance(roots, list)
+    if not roots:
+        empty_msg = "(no org nodes)" if include_all else "(no active org nodes)"
+        return _truncate(empty_msg, max_cols) + "\n"
+
+    lines: list[str] = []
+    # Leave at least 16 columns for card content even on deeply nested hierarchies.
+    max_indent_levels = max(2, (max_cols - 16) // 2)
+
+    def render_prefix(has_more_stack: list[bool]) -> str:
+        visible = has_more_stack[: max(0, max_indent_levels - 1)]
+        return "".join("│ " if more else "  " for more in visible)
+
+    def visit(node: Mapping[str, object], anc_more: list[bool], is_root: bool, has_next: bool) -> None:
+        glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
+        children = node.get("children")
+        assert isinstance(children, list)
+        has_children = len(children) > 0
+
+        if is_root:
+            head_prefix = f"{glyph} "
+            cont_base = ""
+        else:
+            stem = render_prefix(anc_more)
+            branch = "├─" if has_next else "└─"
+            head_prefix = f"{stem}{branch}{glyph} "
+            cont_base = render_prefix([*anc_more, has_next])
+
+        body_prefix = cont_base + ("│ " if has_children else "  ")
+        if len(body_prefix) > max_cols - 12:
+            body_prefix = body_prefix[: max(0, max_cols - 12)]
+
+        host = str(node["host"]) if node.get("host") else None
+        gen = node.get("generation")
+        if host and gen is not None:
+            tag = f"[{host}·g{gen}]"
+        elif host:
+            tag = f"[{host}]"
+        elif gen is not None:
+            tag = f"[g{gen}]"
+        else:
+            tag = ""
+
+        display_id = str(node["node_id"])
+        avail1 = max_cols - len(head_prefix)
+        if tag and len(tag) + 3 <= avail1:
+            id_budget = avail1 - 1 - len(tag)
+            line1 = f"{head_prefix}{_truncate(display_id, id_budget)} {tag}"
+        else:
+            line1 = _truncate(f"{head_prefix}{display_id}", max_cols)
+        lines.append(_truncate(line1, max_cols))
+
+        short_role = MOBILE_ROLE_SHORT.get(str(node["role"]), str(node["role"]))
+        meta = f"{short_role} · {node['status']} · {node['age']}"
+        avail2 = max_cols - len(body_prefix)
+        line2 = f"{body_prefix}{_truncate(meta, avail2)}" if avail2 >= 8 else _truncate(meta, max_cols)
+        lines.append(_truncate(line2, max_cols))
+
+        if node.get("label"):
+            clean_lbl = _clean_single_line(node["label"]).replace('"', "'")
+            avail3 = max_cols - len(body_prefix)
+            if avail3 >= 4:
+                line3 = f'{body_prefix}"{_truncate(clean_lbl, avail3 - 2)}"'
+            else:
+                line3 = _truncate(f'"{clean_lbl}"', max_cols)
+            lines.append(_truncate(line3, max_cols))
+
+        next_anc = anc_more if is_root else [*anc_more, has_next]
+        for idx, child in enumerate(children):
+            assert isinstance(child, Mapping)
+            visit(child, next_anc, False, idx < len(children) - 1)
+
+    for r_idx, root in enumerate(roots):
+        assert isinstance(root, Mapping)
+        if r_idx > 0:
+            lines.append("")
+        visit(root, [], True, False)
+
+    return "\n".join(lines) + "\n"
+
+
+def _escape_markdown_inline(text: str) -> str:
+    escaped = text.replace("\\", "\\\\")
+    for ch in ("`", "*", "_", "[", "]"):
+        escaped = escaped.replace(ch, f"\\{ch}")
+    return escaped
+
+
+def render_org_markdown(view: Mapping[str, object]) -> str:
+    """Render a nested Markdown bullet list suitable for proportional-font chat clients."""
+    roots = view["roots"]
+    include_all = bool(view["include_all"])
+    assert isinstance(roots, list)
+    if not roots:
+        return "*(no org nodes)*\n" if include_all else "*(no active org nodes)*\n"
+
+    lines: list[str] = []
+
+    def visit(node: Mapping[str, object], depth: int) -> None:
+        indent = "  " * depth
+        glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
+        nid = _escape_markdown_inline(str(node["node_id"]))
+        parts = [f"`{node['role']}`"]
+        if node.get("host"):
+            parts.append(f"host `{node['host']}`")
+        if node.get("generation") is not None:
+            parts.append(f"gen {node['generation']}")
+        parts.append(f"**{node['status']}**")
+        parts.append(str(node["age"]))
+        line = f"{indent}- {glyph} **{nid}** — " + " · ".join(parts)
+        if node.get("label"):
+            clean_lbl = _escape_markdown_inline(_clean_single_line(node["label"]))
+            line += f' — *"{clean_lbl}"*'
+        lines.append(line)
+
+        children = node.get("children")
+        assert isinstance(children, list)
+        for child in children:
+            assert isinstance(child, Mapping)
+            visit(child, depth + 1)
+
+    for root in roots:
+        assert isinstance(root, Mapping)
+        visit(root, 0)
+
+    return "\n".join(lines) + "\n"
+
+
+def escape_mermaid_text(text: object) -> str:
+    """Escape arbitrary text so it is safe inside a Mermaid double-quoted node label."""
+    cleaned = _clean_single_line(text)
+    for raw_ch, entity in _MERMAID_ESCAPES:
+        cleaned = cleaned.replace(raw_ch, entity)
+    return cleaned
+
+
+def render_org_mermaid(view: Mapping[str, object]) -> str:
+    """Render a valid ``flowchart TD`` Mermaid org chart with status styling."""
+    roots = view["roots"]
+    include_all = bool(view["include_all"])
+    assert isinstance(roots, list)
+    lines = [
+        "flowchart TD",
+        "  classDef active fill:#dcfce7,stroke:#15803d,color:#14532d",
+        "  classDef waiting fill:#fef9c3,stroke:#a16207,color:#713f12",
+        "  classDef done fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e",
+        "  classDef failed fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d",
+        "  classDef released fill:#f3f4f6,stroke:#6b7280,color:#374151",
+    ]
+    if not roots:
+        empty_label = "No org nodes" if include_all else "No active org nodes"
+        lines.append("  classDef empty fill:#f9fafb,stroke:#9ca3af,color:#4b5563")
+        lines.append(f'  empty0["{empty_label}"]')
+        lines.append("  class empty0 empty")
+        return "\n".join(lines) + "\n"
+
+    aliases: dict[str, str] = {}
+    edges: list[tuple[str, str]] = []
+    classes: list[tuple[str, str]] = []
+
+    def visit(node: Mapping[str, object], parent_alias: str | None) -> None:
+        nid = str(node["node_id"])
+        alias = f"n{len(aliases)}"
+        aliases[nid] = alias
+
+        meta_bits = [str(node["role"])]
+        if node.get("host"):
+            meta_bits.append(str(node["host"]))
+        if node.get("generation") is not None:
+            meta_bits.append(f"gen {node['generation']}")
+        meta_bits.append(str(node["status"]))
+        meta_bits.append(str(node["age"]))
+
+        label_lines = [
+            escape_mermaid_text(nid),
+            escape_mermaid_text(" · ".join(meta_bits)),
+        ]
+        if node.get("label"):
+            label_lines.append(escape_mermaid_text(node["label"]))
+        joined = "<br/>".join(label_lines)
+        lines.append(f'  {alias}["{joined}"]')
+
+        if parent_alias is not None:
+            edges.append((parent_alias, alias))
+        status_name = str(node["status"])
+        if status_name in ORG_NODE_STATUSES:
+            classes.append((alias, status_name))
+
+        children = node.get("children")
+        assert isinstance(children, list)
+        for child in children:
+            assert isinstance(child, Mapping)
+            visit(child, alias)
+
+    for root in roots:
+        assert isinstance(root, Mapping)
+        visit(root, None)
+
+    for src, dst in edges:
+        lines.append(f"  {src} --> {dst}")
+    for alias, cls in classes:
+        lines.append(f"  class {alias} {cls}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _infer_caller_host_and_session(env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    raw_host = (env.get("PORTULA_HOST") or "").strip()
+    caller_host = normalize_host(raw_host, field="PORTULA_HOST") if raw_host else None
+    raw_sid = (env.get("PORTULA_SESSION_ID") or "").strip()
+    caller_sid = (
+        normalize_identifier(raw_sid, field="PORTULA_SESSION_ID", max_len=256)
+        if raw_sid
+        else None
+    )
+    for var, inferred_host in _HOST_SESSION_ENV_VARS:
+        val = (env.get(var) or "").strip()
+        if not val:
+            continue
+        if caller_host is None:
+            caller_host = inferred_host
+            if caller_sid is None:
+                caller_sid = normalize_identifier(val, field=var, max_len=256)
+            break
+        if caller_host == inferred_host and caller_sid is None:
+            caller_sid = normalize_identifier(val, field=var, max_len=256)
+            break
+    return caller_host, caller_sid
+
+
+def org_register(
+    store: BatonStore,
+    *,
+    role: str,
+    node_id: str | None = None,
+    parent_node_id: str | None = None,
+    workstream: str | None = None,
+    host: str | None = None,
+    session_id: str | None = None,
+    agent_id: str | None = None,
+    pid: int | None = None,
+    label: str | None = None,
+    status: str = "active",
+    env: Mapping[str, str],
+    now: str | None = None,
+) -> dict[str, object]:
+    """Register or update an explicit ``source='cli'`` org node with environment inference."""
+    norm_role = normalize_role(role, allow_workstream=True, field="--role")
+    norm_status = normalize_org_status(status, field="--status")
+    norm_agent_id = (
+        normalize_node_id(agent_id, field="--agent-id", max_len=256)
+        if agent_id is not None
+        else None
+    )
+    norm_pid = normalize_pid(pid, field="--pid") if pid is not None else None
+    norm_label = normalize_label(label, field="--label") if label is not None else None
+
+    env_host, env_sid = _infer_caller_host_and_session(env)
+    eff_host = normalize_host(host, field="--host") if host is not None else env_host
+    if session_id is not None:
+        eff_sid: str | None = normalize_identifier(session_id, field="--session-id", max_len=256)
+    elif host is None or env_host == eff_host:
+        eff_sid = env_sid
+    else:
+        eff_sid = None
+
+    if node_id is not None:
+        eff_id = normalize_node_id(node_id, field="--id")
+    elif eff_host and eff_sid and not any(ch.isspace() for ch in eff_sid) and norm_agent_id:
+        eff_id = f"{eff_host}:{eff_sid}:{norm_agent_id}"
+    elif eff_host and eff_sid and not any(ch.isspace() for ch in eff_sid):
+        eff_id = f"{eff_host}:{eff_sid}"
+    else:
+        eff_id = f"{norm_role}:{uuid.uuid4().hex[:8]}"
+
+    if parent_node_id is not None:
+        eff_parent: str | None = normalize_node_id(parent_node_id, field="--parent")
+    else:
+        raw_env_parent = (env.get("PORTULA_PARENT_NODE") or "").strip()
+        raw_env_ws = (env.get("PORTULA_BATON_WORKSTREAM") or "").strip()
+        if raw_env_parent:
+            cand_parent = normalize_node_id(raw_env_parent, field="PORTULA_PARENT_NODE")
+            eff_parent = cand_parent if cand_parent != eff_id else None
+        elif env.get("PORTULA_COORD_MANAGED") == "1" and raw_env_ws:
+            ws_name = normalize_workstream(raw_env_ws, field="PORTULA_BATON_WORKSTREAM")
+            cand_parent = f"ws:{ws_name}"
+            eff_parent = cand_parent if cand_parent != eff_id else None
+        else:
+            eff_parent = None
+
+    if workstream is not None:
+        eff_ws: str | None = normalize_workstream(workstream, field="--workstream")
+        inherit_ws = False
+    else:
+        eff_ws = None
+        inherit_ws = True
+        if eff_parent is None:
+            raw_ws_fallback = (
+                env.get("PORTULA_WORKSTREAM") or env.get("PORTULA_BATON_WORKSTREAM") or ""
+            ).strip()
+            if raw_ws_fallback:
+                try:
+                    eff_ws = normalize_workstream(raw_ws_fallback)
+                except PortulaError:
+                    eff_ws = None
+
+    node = store.upsert_org_node(
+        node_id=eff_id,
+        role=norm_role,
+        source="cli",
+        parent_node_id=eff_parent,
+        inherit_parent_workstream=inherit_ws,
+        workstream=eff_ws,
+        host=eff_host,
+        session_id=eff_sid,
+        agent_id=norm_agent_id,
+        pid=norm_pid,
+        label=norm_label,
+        status=norm_status,
+        now=now,
+    )
+    return {
+        "format": "portula-org-node-v1",
+        "action": "registered",
+        "node": node,
+    }
+
+
+def org_update(
+    store: BatonStore,
+    *,
+    node_id: str,
+    status: str | None = None,
+    label: str | None = None,
+    parent_node_id: str | None = None,
+    clear_parent: bool = False,
+    role: str | None = None,
+    workstream: str | None = None,
+    now: str | None = None,
+) -> dict[str, object]:
+    """Update an existing org node and return ``portula-org-node-v1``."""
+    node = store.update_org_node(
+        node_id,
+        status=status,
+        label=label,
+        parent_node_id=parent_node_id,
+        clear_parent=clear_parent,
+        role=role,
+        workstream=workstream,
+        now=now,
+    )
+    return {
+        "format": "portula-org-node-v1",
+        "action": "updated",
+        "node": node,
+    }
+
+
+def org_done(
+    store: BatonStore,
+    *,
+    node_id: str,
+    failed: bool = False,
+    label: str | None = None,
+    now: str | None = None,
+) -> dict[str, object]:
+    """Mark an existing org node ``done`` or ``failed`` and return ``portula-org-node-v1``."""
+    node = store.finish_org_node(node_id, failed=failed, label=label, now=now)
+    return {
+        "format": "portula-org-node-v1",
+        "action": "done",
+        "node": node,
+    }
+
+
+def resolve_org_output_format(org_format: str | None, *, as_json: bool) -> str:
+    """Resolve ``--format`` and ``--json``, failing closed on conflicting format requests."""
+    norm_fmt = normalize_org_format(org_format) if org_format is not None else None
+    if as_json:
+        if norm_fmt is not None and norm_fmt != "json":
+            raise PortulaError(f"org: cannot combine --json with --format {norm_fmt}")
+        return "json"
+    return norm_fmt if norm_fmt is not None else "tree"
+
+
+def format_org_node_result_text(result: Mapping[str, object]) -> str:
+    """Format a human-readable confirmation line for ``org register``, ``update``, or ``done``."""
+    node = result["node"]
+    assert isinstance(node, Mapping)
+    bits = [
+        f"org node {node['node_id']}",
+        f"action={result['action']}",
+        f"role={node['role']}",
+        f"status={node['status']}",
+    ]
+    if node.get("parent_node_id"):
+        bits.append(f"parent={node['parent_node_id']}")
+    if node.get("workstream"):
+        bits.append(f"workstream={node['workstream']}")
+    if node.get("host"):
+        bits.append(f"host={node['host']}")
+    if node.get("label"):
+        bits.append(f"label={_clean_single_line(node['label'])!r}")
+    return " ".join(bits) + "\n"
+
+
+__all__ = [
+    "DEFAULT_MOBILE_WIDTH",
+    "MIN_MOBILE_WIDTH",
+    "MOBILE_ROLE_SHORT",
+    "STATUS_GLYPHS",
+    "build_org_view",
+    "escape_mermaid_text",
+    "format_age",
+    "format_org_node_result_text",
+    "org_done",
+    "org_register",
+    "org_update",
+    "render_org_markdown",
+    "render_org_mermaid",
+    "render_org_mobile",
+    "render_org_tree",
+    "resolve_org_output_format",
+    "validate_mobile_width",
+]

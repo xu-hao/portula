@@ -8,10 +8,13 @@ optional agroute router installed, it picks the host from the router's quota
 snapshot and can hand off automatically when the active host runs low.
 
 - **Stdlib-only** Python 3.11+ package and console command `portula`; one private
-  SQLite store for the user, so a workstream can span repositories and several can run
-  side by side.
+  SQLite store for the user, so a workstream can span repositories, parent and child
+  workstreams can link into a multi-layer hierarchy, and `portula org` renders the
+  live coordinator and worker org chart for desktop terminals and mobile/web chat
+  clients (including Claude Mobile).
 - **Plugin** for all three hosts with a `session-start` hook (plus Antigravity
-  `pre-invocation`) that tells a session its role and baton state, and one skill,
+  `pre-invocation`) that tells a session its role and baton state while recording
+  tracked subagents and delegated sessions in the org chart, and one skill,
   `coordinator-handoff`, for low-credit handoff at clean turn boundaries.
 - Works on its own. agrein's workflow skills and the agroute router are optional
   companions. Needs Linux and `tmux`.
@@ -25,9 +28,11 @@ portula coord --host claude --prompt "Coordinate the open release tickets."
 portula handoff --to codex --prompt "Continue from the latest ticket comment."
 ```
 
-Detach with `Ctrl+] d`, return with `portula attach`, and inspect every workstream
-with `portula status`. With a quota command available, `portula handoff --check`
-and `portula handoff --auto` decide from host headroom, hysteresis, and cooldown.
+Detach with `Ctrl+] d`, return with `portula attach`, inspect every workstream with
+`portula status`, and view the coordinator and worker hierarchy with `portula org`
+(or `portula org --format mobile` / `markdown` / `mermaid` inside a remote chat
+session). With a quota command available, `portula handoff --check` and
+`portula handoff --auto` decide from host headroom, hysteresis, and cooldown.
 
 portula keeps its own state in `${XDG_STATE_HOME:-~/.local/state}/portula/`. It does not
 import state from [portula 0.1.0](docs/cli.md#state-from-portula-010) or
