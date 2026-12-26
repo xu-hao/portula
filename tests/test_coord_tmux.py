@@ -37,6 +37,8 @@ from portula.coord import (
     format_status_left,
     resolve_tmux_target,
     tmux_session_name,
+    tmux_session_state,
+    tmux_session_states,
     tmux_socket_name,
 )
 from portula.state import StateRoots, validate_store
@@ -604,6 +606,32 @@ def test_second_workstream_starts_while_another_runs_in_the_same_repository(
     assert json.loads(out)["tmux"]["started"] is True
     assert h.session_names() == ["portula-a", "portula-b"]
     assert h.wait_for_launch("agy", timeout=10)["workstream"] == "b"
+
+
+@requires_tmux
+def test_one_tmux_call_tells_which_workstreams_have_a_session(harness: TmuxHarness) -> None:
+    h = harness
+    names = ["a", "b", "never-started"]
+    # Before any server runs, and without changing that.
+    assert tmux_session_states(h.state_root, names, env=h.env) == dict.fromkeys(names, "absent")
+    assert h.tmux("list-sessions").returncode != 0
+
+    for name, host in (("a", "codex"), ("b", "agy")):
+        code, _, err = h.cli("coord", "--workstream", name, "--host", host, "--no-attach")
+        assert code == 0, err
+        h.wait_for_launch(host)
+    assert tmux_session_states(h.state_root, names, env=h.env) == {
+        "a": "alive", "b": "alive", "never-started": "absent",
+    }
+    for name in ("a", "b"):
+        assert tmux_session_states(h.state_root, [name], env=h.env)[name] == tmux_session_state(
+            resolve_tmux_target(state_root=h.state_root, workstream=name, env=h.env, action="test"),
+            env=h.env,
+        )
+
+    # Without tmux there is nothing to ask.
+    assert tmux_session_states(h.state_root, names, env={**h.env, "PATH": str(h.repo)}) == dict.fromkeys(names, "—")
+    assert tmux_session_states(h.state_root, [], env=h.env) == {}
 
 
 @requires_tmux

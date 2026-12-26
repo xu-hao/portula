@@ -1,4 +1,4 @@
-"""Verify built wheel and sdist artifacts in an isolated, stdlib-only venv."""
+"""Verify built wheel and sdist artifacts in an isolated venv that holds the standard library only."""
 
 import ast
 import configparser
@@ -30,7 +30,7 @@ def check_project_metadata(root: Path = ROOT) -> None:
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert data["build-system"] == {"requires": ["flit_core>=3.12,<4"], "build-backend": "flit_core.buildapi"}
     assert data["project"]["requires-python"] == ">=3.11"
-    assert data["project"]["dependencies"] == []
+    assert data["project"]["dependencies"] == ["textual>=8.2,<9"]
     assert set(data["project"]["optional-dependencies"]) == {"test", "docs"}
 
 
@@ -146,11 +146,13 @@ def check_wheel(wheel: Path, expected: str) -> None:
             "portula/config.py",
             "portula/coord.py",
             "portula/files.py",
+            "portula/frame.py",
             "portula/hooks.py",
             "portula/org.py",
             "portula/quota.py",
             "portula/state.py",
             "portula/store.py",
+            "portula/tui.py",
             "portula/validation.py",
         ):
             assert member in names, f"Missing {member} in wheel"
@@ -167,7 +169,9 @@ def check_wheel(wheel: Path, expected: str) -> None:
             for line in metadata.splitlines()
             if line.startswith("Requires-Dist:") and "; extra ==" not in line
         ]
-        assert runtime_deps == [], f"portula must be stdlib-only at runtime, got: {runtime_deps}"
+        assert runtime_deps == ["Requires-Dist: textual>=8.2,<9"], (
+            f"portula's only runtime dependency is Textual, for `portula tui`; got: {runtime_deps}"
+        )
         # The entry points specification reads entry_points.txt as configparser does, with "=" as the only delimiter.
         entry_points = configparser.ConfigParser(delimiters=("=",), interpolation=None)
         entry_points.optionxform = str
@@ -302,7 +306,8 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
             shim.chmod(0o755)
         env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
 
-        # Clean venv without --system-site-packages proves 100% stdlib runtime.
+        # A clean venv without --system-site-packages, and the wheel installed with --no-deps: every
+        # command below but `portula tui` then proves that it imports the standard library only.
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
         python = venv_dir / "bin" / "python"
         portula = venv_dir / "bin" / "portula"
@@ -543,6 +548,15 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         assert rel_out["format"] == "portula-handoff-release-v1"
         assert rel_out["released"] is True
         assert rel_out["baton"]["status"] == "released"
+
+        # Without Textual, `portula tui` says what is missing and names the scriptable view.
+        tui_out = subprocess.run(
+            [str(portula), "tui"], cwd=work_dir, env=env, capture_output=True, text=True, check=False
+        )
+        tui_text = tui_out.stdout + tui_out.stderr
+        assert tui_out.returncode == 2, tui_text
+        assert "the org TUI needs Textual" in tui_text and "portula org" in tui_text, tui_text
+        assert "Traceback" not in tui_text, tui_text
 
         # Hook smoke checks in the clean stdlib-only wheel venv.
         hook_start = subprocess.run(

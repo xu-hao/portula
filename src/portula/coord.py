@@ -1,6 +1,6 @@
 """Opt-in single-baton coordinator: isolated tmux session, in-pane host loop, and handoff."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 from dataclasses import dataclass
@@ -636,6 +636,57 @@ def tmux_session_state(target: TmuxTarget, *, env: Mapping[str, str]) -> str:
     if found is None:
         return "absent"
     return "dead" if found.dead else "alive"
+
+
+def tmux_session_states(
+    state_root: Path, workstreams: Sequence[str], *, env: Mapping[str, str]
+) -> dict[str, str]:
+    """Return ``absent``, ``alive``, ``dead``, or ``—`` (not known) for each of *workstreams*.
+
+    One read-only tmux call answers for all of them. ``—`` stands for a workstream whose session
+    name belongs to something else, and for every workstream when tmux cannot be asked.
+    """
+    names = list(dict.fromkeys(workstreams))
+    exe = shutil.which("tmux", path=env.get("PATH"))
+    if exe is None or not names:
+        return dict.fromkeys(names, "—")
+    server = TmuxTarget(
+        executable=exe,
+        socket=tmux_socket_name(state_root),
+        config_path=Path(state_root) / TMUX_CONF_NAME,
+        session="",
+        workstream="",
+    )
+    try:
+        proc = _run_tmux(
+            server,
+            ["list-sessions", "-F",
+             "#{session_name} #{pane_dead} #{" + TMUX_WORKSTREAM_OPTION + "}"],
+            env=env,
+            check=False,
+        )
+    except PortulaError:
+        return dict.fromkeys(names, "—")
+    # Without a server there are no sessions, and tmux says so with a failure.
+    sessions: dict[str, tuple[str, str]] = {}
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            fields = line.split()
+            if len(fields) >= 2:
+                sessions[fields[0]] = (fields[1], fields[2] if len(fields) > 2 else "")
+    states: dict[str, str] = {}
+    for workstream in names:
+        tag = _session_tag(workstream)
+        state = "absent"
+        for session in (tmux_session_name(workstream), _old_tmux_session_name(workstream)):
+            found = sessions.get(session)
+            if found is None:
+                continue
+            # A session that 0.1.0 started has no tag; one tagged for another workstream is not ours.
+            state = ("dead" if found[0] == "1" else "alive") if found[1] in ("", tag) else "—"
+            break
+        states[workstream] = state
+    return states
 
 
 def tmux_kill_session(target: TmuxTarget, *, env: Mapping[str, str]) -> bool:
@@ -1911,6 +1962,7 @@ __all__ = [
     "tmux_kill_session",
     "tmux_session_name",
     "tmux_session_state",
+    "tmux_session_states",
     "tmux_set_status",
     "tmux_socket_name",
     "write_env_snapshot",
