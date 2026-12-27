@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0 (2026-12-27)
+
 ### Added
 
 - Add the `portfolio-coordinator` plugin skill (`skills/portfolio-coordinator/SKILL.md`
