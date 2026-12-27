@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 (2026-12-27)
+
 ### Added
 
 - Four coordination layers across batons, hooks, and `portula org`: portfolio → project →
