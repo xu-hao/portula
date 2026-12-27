@@ -111,11 +111,17 @@ def test_a_session_started_by_coord_is_recorded_and_told_its_baton(repo: Path, t
         **env, CLAUDE_ENV_FILE=str(env_file),
     )
     managed = f"portula coord: managed coordinator baton=ops generation=1 host={host}"
-    summary = f"portula: role=portfolio-coordinator; {managed}"
+    prefix = f"portula: role=portfolio-coordinator; {managed}; "
     if host == "agy":
-        assert out == {"injectSteps": [{"systemMessage": {"systemMessage": summary}}]}
+        injected = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert injected.startswith(prefix)
+        assert "portfolio-coordinator skill" in injected
+        assert "PORTULA_PARENT_NODE=baton:ops" in injected
+        assert "portula org done <node_id> --recursive" in injected
     else:
-        assert context(out) == summary
+        assert context(out).startswith(prefix)
+        assert "portfolio-coordinator skill" in context(out)
+        assert "PORTULA_PARENT_NODE=baton:ops" in context(out)
         assert out.get("systemMessage") == (managed if host == "claude" else None)
         assert env_file.read_text() == (
             "export PORTULA_SESSION_ID=s-1\nexport PORTULA_ROLE=portfolio-coordinator\n"
@@ -123,6 +129,51 @@ def test_a_session_started_by_coord_is_recorded_and_told_its_baton(repo: Path, t
     session = store_for(repo).get_session(host=host, session_id="s-1")
     assert session is not None
     assert (session["role"], session["status"]) == ("portfolio-coordinator", "active")
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "agy"])
+@pytest.mark.parametrize("role", ["portfolio-coordinator", "project-coordinator", "epic-coordinator"])
+def test_managed_portfolio_baton_injects_front_door_guidance_outside_repo_while_lower_batons_do_not(
+    tmp_path: Path, host: str, role: str
+) -> None:
+    plain_home = tmp_path / f"plain-{host}-{role}"
+    plain_home.mkdir()
+    store = BatonStore(load_config(start_dir=plain_home).roots)
+    baton_name = "portfolio" if role == "portfolio-coordinator" else f"sub-{role}"
+    baton, _ = store.start_baton(
+        name=baton_name,
+        host=host,
+        role=role,
+        start_dir=plain_home,
+        status="active",
+    )
+    env = build_baton_env_vars(baton, state_root=store.roots.state_root)
+    pane = Pane(tmp_path)
+    key = "conversationId" if host == "agy" else "session_id"
+    payload: dict[str, object] = {key: f"sid-{role}", "cwd": str(plain_home)}
+    if host == "agy":
+        payload["rootConversationId"] = f"sid-{role}"
+
+    out = pane_hook("session-start", payload, cwd=plain_home, pane=pane, **env)
+    managed = f"portula coord: managed coordinator baton={baton_name} generation=1 host={host}"
+    base_summary = f"portula: role={role}; {managed}"
+
+    if host == "agy":
+        injected = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    else:
+        injected = context(out)
+        assert out.get("systemMessage") == (managed if host == "claude" else None)
+
+    if role == "portfolio-coordinator":
+        assert injected.startswith(f"{base_summary}; ")
+        assert "conversational front-door portfolio-coordinator" in injected
+        assert "Project Charter" in injected
+        assert "PORTULA_ROLE=project-coordinator" in injected
+        assert "PORTULA_PARENT_NODE=baton:portfolio" in injected
+        assert "portula org done <node_id> --recursive" in injected
+        assert "coordinator-handoff" in injected
+    else:
+        assert injected == base_summary
 
 
 @pytest.mark.parametrize(
@@ -268,25 +319,26 @@ def test_pre_invocation_reinjects_context_once_per_change_for_known_agy_sessions
     pane = Pane(tmp_path)
     pane_hook("session-start", {"conversationId": "a-9", "cwd": str(repo)}, cwd=repo, pane=pane, **env)
     managed = "portula coord: managed coordinator baton=ops generation={} host=agy"
-    expected = {
-        "injectSteps": [{"systemMessage": {"systemMessage": f"portula: role=portfolio-coordinator; {managed.format(1)}"}}],
-        "terminationBehavior": "",
-    }
-    assert pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env) == expected
+    first = pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env)
+    assert first["terminationBehavior"] == ""
+    first_msg = first["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert first_msg.startswith(f"portula: role=portfolio-coordinator; {managed.format(1)}; ")
+    assert "portfolio-coordinator skill" in first_msg
+    assert "PORTULA_PARENT_NODE=baton:ops" in first_msg
     assert pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env) == {}
     # Later invocations of the same turn never inject.
     (artifacts / "scratch" / ".portula_hook_state.json").unlink()
     assert pane_hook("pre-invocation", {**payload, "invocationNum": 1}, cwd=repo, pane=pane, **env) == {}
-    assert pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env) == expected
+    assert pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env) == first
     # The same session outside `portula coord` is no longer known to hold the baton.
     assert hook("pre-invocation", payload, cwd=repo, host="agy") == {}
 
     # A change in baton state injects again.
     env = start_baton(repo, host="agy", force_new=True)
     again = pane_hook("pre-invocation", payload, cwd=repo, pane=pane, **env)
-    assert again["injectSteps"][0]["systemMessage"]["systemMessage"] == (
-        f"portula: role=portfolio-coordinator; {managed.format(2)}"
-    )
+    again_msg = again["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert again_msg.startswith(f"portula: role=portfolio-coordinator; {managed.format(2)}; ")
+    assert "portfolio-coordinator skill" in again_msg
     state = json.loads((artifacts / "scratch" / ".portula_hook_state.json").read_text())
     assert state["session_id"] == "a-9"
 

@@ -8,7 +8,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_COUNT = 1
+SKILL_COUNT = 2
 HOOK_COUNT = 1
 
 

@@ -16,7 +16,7 @@ from typing import NamedTuple
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILLS = ("coordinator-handoff",)
+SKILLS = ("coordinator-handoff", "portfolio-coordinator")
 MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")
 PACKAGE_DIRS = ("src", "skills", "hooks", "docs", "scripts", "tests", ".agents", ".claude-plugin", ".antigravity-plugin")
 PACKAGE_FILES = (
@@ -232,6 +232,8 @@ def check_sdist(sdist: Path, expected: str) -> None:
             "docs/index.md",
             "docs/contributing.md",
             "skills/coordinator-handoff/references/automatic-handoff.md",
+            "skills/portfolio-coordinator/SKILL.md",
+            "skills/portfolio-coordinator/references/project-charter-and-relay.md",
             "scripts/check",
             "scripts/check-plugins.py",
             "scripts/verify-wheel.py",
@@ -499,20 +501,73 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         assert "baton:smoke" in mobile_out and "baton:smoke-child" in mobile_out
         assert all(len(line) <= 36 for line in mobile_out.splitlines())
 
-        subprocess.check_output(
-            [
-                str(portula),
-                "org",
-                "done",
-                "worker:smoke-1",
-                "--now",
-                "2026-12-15T08:05:40Z",
-                "--json",
-            ],
-            cwd=work_dir,
-            env=env,
-            text=True,
+        single_done = json.loads(
+            subprocess.check_output(
+                [
+                    str(portula),
+                    "org",
+                    "done",
+                    "worker:smoke-1",
+                    "--now",
+                    "2026-12-15T08:05:40Z",
+                    "--json",
+                ],
+                cwd=work_dir,
+                env=env,
+                text=True,
+            )
         )
+        assert single_done["recursive"] is False
+        assert single_done["updated_node_ids"] == ["worker:smoke-1"]
+
+        for role, nid, parent in (
+            ("project-coordinator", "project:smoke", "baton:smoke"),
+            ("epic-coordinator", "epic:smoke", "project:smoke"),
+            ("leaf-worker", "worker:smoke-2", "epic:smoke"),
+        ):
+            subprocess.check_output(
+                [
+                    str(portula),
+                    "org",
+                    "register",
+                    "--role",
+                    role,
+                    "--id",
+                    nid,
+                    "--parent",
+                    parent,
+                    "--host",
+                    "codex",
+                    "--now",
+                    "2026-12-15T08:05:42Z",
+                    "--json",
+                ],
+                cwd=work_dir,
+                env=env,
+                text=True,
+            )
+        rec_done = json.loads(
+            subprocess.check_output(
+                [
+                    str(portula),
+                    "org",
+                    "done",
+                    "project:smoke",
+                    "--recursive",
+                    "--label",
+                    "smoke subtree closed",
+                    "--now",
+                    "2026-12-15T08:05:45Z",
+                    "--json",
+                ],
+                cwd=work_dir,
+                env=env,
+                text=True,
+            )
+        )
+        assert rec_done["recursive"] is True
+        assert rec_done["updated_node_ids"] == ["project:smoke", "epic:smoke", "worker:smoke-2"]
+        assert rec_done["node"]["label"] == "smoke subtree closed"
         subprocess.check_output(
             [
                 str(portula),
