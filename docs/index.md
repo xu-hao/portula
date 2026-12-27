@@ -18,6 +18,7 @@ optional companions.
 
 quickstart
 cli
+baton-protocol
 contributing
 changelog
 ```

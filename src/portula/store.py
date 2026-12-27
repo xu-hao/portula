@@ -923,7 +923,8 @@ class BatonStore:
         """Record a host session with *role* as active, keeping its first ``created_at``.
 
         *baton_holder* tells a coordinator that holds a baton from a delegated session, which
-        may have the same role but never holds, transfers, or releases one.
+        may have the same role but never holds, transfers, or releases one. A session recorded as
+        delegated stays so: registering it as a holder changes nothing and returns None.
 
         With *unless_baton_superseded*, an existing coordinator row that a baton has left, and
         that holds no open baton, is returned unchanged. With *name*, a conversation that
@@ -940,15 +941,18 @@ class BatonStore:
                 _refuse_conversation_of_other_baton_in_tx(
                     conn, name=normalize_baton_name(name), host=norm_host, session_id=norm_sid
                 )
-            if unless_baton_superseded:
-                current = conn.execute(
-                    "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
-                    (norm_host, norm_sid),
-                ).fetchone()
-                if current is not None and _baton_left_session_in_tx(
-                    conn, host=norm_host, session_id=norm_sid
-                ):
-                    return _session_dict(current)
+            current = conn.execute(
+                "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
+                (norm_host, norm_sid),
+            ).fetchone()
+            if baton_holder and current is not None and not current["baton_holder"]:
+                return None
+            if (
+                unless_baton_superseded
+                and current is not None
+                and _baton_left_session_in_tx(conn, host=norm_host, session_id=norm_sid)
+            ):
+                return _session_dict(current)
             conn.execute(
                 """
                 INSERT INTO sessions (

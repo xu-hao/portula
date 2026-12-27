@@ -301,6 +301,9 @@ Every other command works without it.
 
 ## Single-baton coordinator and automatic handoff
 
+[How the baton protocol keeps one coordinator](baton-protocol.md) explains the rules below and
+their limits.
+
 Running `claude`, `codex`, or `agy` directly continues to work normally with
 manual handoffs. When you opt into `portula coord`, `portula.sqlite3` tracks each baton in `coordinator_baton`
 alongside an append-only `coordinator_handoffs` audit log. All baton writes run

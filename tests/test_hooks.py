@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 
 import pytest
@@ -13,6 +14,7 @@ from portula.cli import main as cli_main
 from portula.coord import build_baton_env_vars
 from portula.config import load_config
 from portula.store import BatonStore
+from portula.validation import PortulaError
 
 _STRIP = ("PORTULA_", "CLAUDE_", "CODEX_", "AGY_", "ANTIGRAVITY_")
 
@@ -287,3 +289,119 @@ def test_pre_invocation_reinjects_context_once_per_change_for_known_agy_sessions
     )
     state = json.loads((artifacts / "scratch" / ".portula_hook_state.json").read_text())
     assert state["session_id"] == "a-9"
+
+
+# --- a delegated session with the very role of the baton ----------------------------------------
+
+SHARED_ROLES = ["project-coordinator", "epic-coordinator"]
+
+
+def delegate(repo: Path, role: str, session_id: str = "helper", host: str = "claude") -> None:
+    key = "conversationId" if host == "agy" else "session_id"
+    out = hook("session-start", {key: session_id}, cwd=repo, host=host, PORTULA_ROLE=role)
+    assert out != {}
+
+
+def session_row(repo: Path, session_id: str = "helper") -> dict[str, object]:
+    """The stored row, with the columns that `portula status` leaves out."""
+    conn = sqlite3.connect(store_for(repo).db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return dict(conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("role", SHARED_ROLES)
+def test_a_delegated_session_resumed_in_the_pane_never_takes_a_baton_of_its_role(
+    repo: Path, tmp_path: Path, role: str
+) -> None:
+    delegate(repo, role)
+    before = session_row(repo)
+    env = start_baton(repo, role=role)
+    out = pane_hook(
+        "session-start", {"session_id": "helper", "source": "resume"}, cwd=repo, pane=Pane(tmp_path), **env
+    )
+    assert context(out) == f"portula: role={role}"  # and no managed baton
+    assert store_for(repo).get_baton("ops")["session_id"] is None
+    assert session_row(repo) == before
+
+
+@pytest.mark.parametrize("role", SHARED_ROLES)
+def test_the_store_never_turns_a_delegated_session_into_a_holder(repo: Path, role: str) -> None:
+    delegate(repo, role)
+    before = session_row(repo)
+    start_baton(repo, role=role)
+    store = store_for(repo)
+    assert store.adopt_coordinator_session(name="ops", generation=1, host="claude", session_id="helper") is None
+    for extra in ({}, {"unless_baton_superseded": True}, {"name": "ops"}):
+        assert store.register_session(
+            host="claude", session_id="helper", role=role, baton_holder=True, **extra
+        ) is None
+    assert session_row(repo) == before
+    assert before["baton_holder"] == 0
+    assert store.get_baton("ops")["session_id"] is None
+
+
+@pytest.mark.parametrize("role", SHARED_ROLES)
+@pytest.mark.parametrize("held", [None, "holder"], ids=["no-session", "held"])
+@pytest.mark.parametrize("action", [["--to", "agy"], ["--release"]], ids=["to", "release"])
+def test_the_batons_role_alone_does_not_move_the_baton(
+    repo: Path, role: str, held: str | None, action: list[str]
+) -> None:
+    start_baton(repo, role=role, session_id=held)
+    before = store_for(repo).get_baton("ops")
+    code, _, err = run(["handoff", "--name", "ops", *action], cwd=repo, PORTULA_ROLE=role)
+    assert code == 1
+    assert f"this {role} is not the coordinator that `portula coord` started for baton 'ops'" in err
+    assert store_for(repo).get_baton("ops") == before
+
+
+@pytest.mark.parametrize("role", SHARED_ROLES)
+@pytest.mark.parametrize("action", ["to", "release"])
+def test_the_store_refuses_an_unmanaged_caller_with_the_batons_role(repo: Path, role: str, action: str) -> None:
+    start_baton(repo, role=role)
+    store = store_for(repo)
+    before = store.get_baton("ops")
+    with pytest.raises(PortulaError, match="is not the coordinator that `portula coord` started"):
+        if action == "to":
+            store.handoff_baton(name="ops", to_host="agy", caller_role=role)
+        else:
+            store.release_baton(name="ops", caller_role=role)
+    assert store.get_baton("ops") == before
+
+
+@pytest.mark.parametrize("role", SHARED_ROLES)
+@pytest.mark.parametrize("action", [["--to", "agy"], ["--release"]], ids=["to", "release"])
+def test_a_baton_that_names_a_delegated_session_leaves_its_row_alone(
+    repo: Path, role: str, action: list[str]
+) -> None:
+    delegate(repo, role)
+    before = session_row(repo)
+    assert (before["status"], before["baton_holder"], before["baton_released_at"]) == ("active", 0, None)
+    start_baton(repo, role=role, session_id="helper")
+    code, _, err = run(["handoff", "--name", "ops", *action], cwd=repo)  # a plain terminal
+    assert code == 0, err
+    assert store_for(repo).get_baton("ops")["session_id"] is None or action == ["--release"]
+    assert session_row(repo) == before
+
+
+@pytest.mark.parametrize("role", SHARED_ROLES)
+@pytest.mark.parametrize("open_baton", [False, True], ids=["no-baton", "in-the-pane"])
+def test_pre_invocation_tells_a_delegated_coordinator_only_its_role(
+    repo: Path, tmp_path: Path, role: str, open_baton: bool
+) -> None:
+    delegate(repo, role, host="agy")
+    payload = {"conversationId": "helper", "invocationNum": 0, "artifactDirectoryPath": str(tmp_path / "a")}
+    if open_baton:
+        env = start_baton(repo, host="agy", role=role)
+        def fire() -> dict:
+            return pane_hook("pre-invocation", payload, cwd=repo, pane=Pane(tmp_path), **env)
+    else:
+        def fire() -> dict:
+            return hook("pre-invocation", payload, cwd=repo, host="agy")
+    assert fire() == {
+        "injectSteps": [{"systemMessage": {"systemMessage": f"portula: role={role}"}}],
+        "terminationBehavior": "",
+    }
+    assert fire() == {}  # once per change

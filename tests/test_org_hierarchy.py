@@ -1201,3 +1201,48 @@ def test_helper_discovery_honors_explicit_role_and_keeps_refined_role_on_refire(
     # An explicit role or delegated agent_type on a re-fire still replaces the recorded role.
     assert fire("a-plain", "reviewer", {}, 12)["role"] == "reviewer"
     assert fire("a-plain", "reviewer", {"PORTULA_ROLE": "leaf-worker"}, 13)["role"] == "leaf-worker"
+
+
+@pytest.mark.parametrize("baton_role", ["project-coordinator", "epic-coordinator"])
+@pytest.mark.parametrize("exported", [True, False], ids=["baton-role-exported", "baton-role-looked-up"])
+def test_the_role_a_helper_inherits_from_its_baton_is_not_its_own(
+    repo: Path, baton_role: str, exported: bool
+) -> None:
+    store = store_for(repo)
+    baton, _ = store.start_baton(
+        name="ops", host="claude", role=baton_role, start_dir=repo, session_id="coord", status="active",
+    )
+    inherited = build_baton_env_vars(baton, state_root=store.roots.state_root)
+    assert inherited["PORTULA_ROLE"] == baton_role
+    if not exported:
+        del inherited["PORTULA_BATON_ROLE"]
+
+    def fire(agent_id: str, agent_type: str | None = None, **env: str) -> str:
+        payload = {"session_id": "coord", "agent_id": agent_id}
+        if agent_type is not None:
+            payload["agent_type"] = agent_type
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", "claude"],
+            cwd=repo, stdin_text=json.dumps(payload), env={**inherited, **env},
+        )
+        assert (code, json.loads(out), err) == (0, {}, "")
+        node = store.get_org_node(f"claude:coord:{agent_id}")
+        assert node is not None and node["parent_node_id"] == "baton:ops"
+        return str(node["role"])
+
+    # The inherited role neither overrides the agent's type nor stands in for a missing one.
+    assert fire("rev", "reviewer") == "reviewer"
+    assert fire("explore", "Explore") == "leaf-worker"
+    assert fire("bare") == "leaf-worker"
+    # Nor does it replace a role that an earlier hook or the CLI recorded.
+    assert fire("rev") == "reviewer"
+    run_json(["org", "update", "claude:coord:bare", "--role", "reviewer"], cwd=repo)
+    assert fire("bare") == "reviewer"
+    assert fire("bare", "Explore") == "reviewer"
+
+    # A role that was given to the helper still wins: another one, or the same one with a task.
+    other = {"project-coordinator": "epic-coordinator", "epic-coordinator": "project-coordinator"}[baton_role]
+    assert fire("other", "reviewer", PORTULA_ROLE=other) == other
+    assert fire("labelled", "reviewer", PORTULA_LABEL="Epic #3") == baton_role
+    assert fire("parented", "reviewer", PORTULA_PARENT_NODE="baton:ops") == baton_role
+    assert fire("rev", PORTULA_ROLE="leaf-worker") == "leaf-worker"

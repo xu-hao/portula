@@ -57,6 +57,7 @@ import state from [portula 0.1.0](docs/cli.md#state-from-portula-010) or
 
 - [Quickstart](docs/quickstart.md)
 - [CLI, state, and hooks](docs/cli.md)
+- [How the baton protocol keeps one coordinator](docs/baton-protocol.md)
 - [Contributing](docs/contributing.md)
 - [Changelog](CHANGELOG.md)
 
