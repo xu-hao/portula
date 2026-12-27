@@ -5,7 +5,7 @@ description: >-
   (`PORTULA_COORD_MANAGED=1`) to check host credit with `portula handoff --check`
   and, when the active host runs low, hand the single coordinator baton to
   another host with `portula handoff --auto` or `--to`, or release it with
-  `--release` when the workstream is finished. Post full state on the owning
+  `--release` when its work is finished. Post full state on the owning
   tickets first and pass only a short successor prompt.
 ---
 
@@ -14,10 +14,11 @@ description: >-
 Running `claude`, `codex`, or `agy` directly keeps manual handoffs unchanged.
 Automatic cross-host coordinator handoff is opt-in and applies only inside a
 single-baton `portula coord` session (`PORTULA_COORD_MANAGED=1`). The session-start
-hook names the managed workstream, generation, and host. Inside that session,
-`portula handoff` acts on its own workstream from any folder, so leave
-`--workstream` out. Never run it for another workstream: each has its own
-coordinator.
+hook names the managed baton, its role, generation, and host. Inside that session,
+`portula handoff` acts on its own baton from any folder, so leave `--name` out.
+Never run it for another baton: each has its own coordinator. The role
+(`portfolio-coordinator`, `project-coordinator`, or `epic-coordinator`) stays with
+the baton across handoffs.
 
 1. **Check only at clean turn boundaries:** between tasks or completed steps
    (never mid-edit or mid-tool sequence), run `portula handoff --check --json`.
@@ -43,15 +44,16 @@ coordinator.
      baton is kept: continue working, or tell the owner every host is low,
      without releasing it.
 4. **Report the new holder and exit cleanly:** state which host and baton
-   generation now hold the workstream, then exit the outgoing TUI cleanly
+   generation now hold the baton, then exit the outgoing TUI cleanly
    (`/exit` or `Ctrl+D`) so the `portula coord` tmux pane launches the successor
-   host in place. Every successor starts in the workstream's
+   host in place. Every successor starts in the baton's
    start folder; if `portula handoff` reports that the folder is gone, keep the
    baton and tell the owner. An `/exit` without a handoff closes the session;
-   `portula attach --workstream <name>` resumes it later.
-5. **Release when the workstream is done:** run `portula handoff --release
+   `portula attach --name <name>` resumes it later.
+5. **Release when the work is done:** run `portula handoff --release
    --reason "<summary>"` and exit; the pane closes instead of relaunching.
-6. **Answer org-chart requests in terminal-free or mobile chat sessions:** when
+6. **Answer org-chart requests:** an owner at the coordinator's own terminal can
+   press `Ctrl+] o` to open the live org chart over it (`q` closes it). When
    an owner asks in chat (for example from Claude Mobile, where there is no
    interactive terminal or TUI viewport) to see the running coordinator and
    worker org chart, run `portula org --format mobile` (fenced as `text` so lines

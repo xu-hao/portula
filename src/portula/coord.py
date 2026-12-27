@@ -26,13 +26,17 @@ import uuid
 
 from .config import Config, repository_state_dir
 from .files import atomic_write, refuse_symlink
-from .process import Origin, launch_origin, process_argv, runs_workstream
+from .process import Origin, launch_origin, process_argv, runs_baton
 from .quota import evaluate_handoff, fetch_usage_snapshot, select_initial_host
-from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format, repository_name
+from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format
 from .store import BatonStore, DamagedBatonError
 from .validation import (
+    COORDINATOR_ROLES,
+    DEFAULT_BATON_NAME,
+    SHORT_ROLES,
     PortulaError,
     has_control_chars,
+    normalize_baton_name,
     normalize_generation,
     normalize_host,
     normalize_host_session_id,
@@ -40,7 +44,6 @@ from .validation import (
     normalize_prompt,
     normalize_reason,
     normalize_role,
-    normalize_workstream,
 )
 
 _HOST_SESSION_ENV_VARS: tuple[tuple[str, str], ...] = (
@@ -55,64 +58,35 @@ _SESSION_ENV_KEYS_TO_STRIP: tuple[str, ...] = (
     "CLAUDE_SESSION_ID",
     "AGY_CONVERSATION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    # A parent node or a label belongs to the session that was delegated with it, not to a
+    # coordinator started from there, nor to what that coordinator starts in turn.
+    "PORTULA_PARENT_NODE",
+    "PORTULA_LABEL",
+    # 0.1.0 and 0.2.0 exported or read these.
+    "PORTULA_BATON_WORKSTREAM",
+    "PORTULA_WORKSTREAM",
 )
 
 
-@dataclass(frozen=True)
-class Workstream:
-    """The workstream a command acts on."""
-
-    name: str
-    # Set when the name was not given but taken from this repository (its Git common directory).
-    named_after: Path | None = None
-
-    def check_owner(self, baton: Mapping[str, object] | None, *, action: str) -> None:
-        """Refuse a repository's name that a workstream started elsewhere is using."""
-        if self.named_after is None or baton is None or baton["status"] == "released":
-            return
-        if baton["start_repository"] != str(self.named_after):
-            raise PortulaError(
-                f"{action}: this repository's name {self.name!r} is taken by a workstream started "
-                f"in {baton['start_dir'] or 'an unknown folder'}; pass --workstream NAME "
-                f"({self.name!r} for that workstream, or another name for a new one)"
-            )
-
-
-def resolve_workstream(
-    name: str | None, *, store: BatonStore, config: Config, env: Mapping[str, str], action: str
-) -> Workstream:
-    """Return the named workstream, else this coordinator's own, else the repository's."""
+def resolve_baton_name(name: str | None, *, env: Mapping[str, str]) -> str:
+    """Return the named baton, else this coordinator's own, else the global default."""
     if name is not None:
-        return Workstream(normalize_workstream(name, field="--workstream"))
-    if env.get("PORTULA_COORD_MANAGED") == "1" and env.get("PORTULA_BATON_WORKSTREAM"):
-        return Workstream(
-            normalize_workstream(env["PORTULA_BATON_WORKSTREAM"], field="PORTULA_BATON_WORKSTREAM")
-        )
-    repository = config.roots.repository()
-    if repository is None:
-        raise PortulaError(f"{action}: not inside a Git repository; pass --workstream NAME")
-    derived = repository_name(repository)
-    try:
-        workstream = Workstream(normalize_workstream(derived), named_after=repository)
-    except PortulaError:
-        raise PortulaError(
-            f"{action}: the repository name {derived!r} cannot be a workstream name; "
-            "pass --workstream NAME"
-        ) from None
-    workstream.check_owner(store.get_baton(workstream.name), action=action)
-    return workstream
+        return normalize_baton_name(name, field="--name")
+    if env.get("PORTULA_COORD_MANAGED") == "1" and env.get("PORTULA_BATON_NAME"):
+        return normalize_baton_name(env["PORTULA_BATON_NAME"], field="PORTULA_BATON_NAME")
+    return DEFAULT_BATON_NAME
 
 
 def require_start_dir(baton: Mapping[str, object], *, action: str) -> Path:
     """Return the folder every holder of *baton* starts in, or raise if it cannot be used."""
-    workstream = baton["workstream"]
+    name = baton["name"]
     replace = (
-        f"run `portula coord --workstream {shlex.quote(str(workstream))} --force-new` in the folder "
+        f"run `portula coord --name {shlex.quote(str(name))} --force-new` in the folder "
         "it should use from now on"
     )
     if baton["start_dir"] is None:
         raise PortulaError(
-            f"{action}: workstream {workstream!r} has no recorded start folder (portula 0.1.0 did "
+            f"{action}: baton {name!r} has no recorded start folder (portula 0.1.0 did "
             f"not record one); {replace}"
         )
     folder = Path(str(baton["start_dir"]))
@@ -122,7 +96,7 @@ def require_start_dir(baton: Mapping[str, object], *, action: str) -> Path:
         usable = False
     if not usable:
         raise PortulaError(
-            f"{action}: the start folder of workstream {workstream!r} no longer exists or cannot be "
+            f"{action}: the start folder of baton {name!r} no longer exists or cannot be "
             f"entered: {folder}; restore it, or {replace}"
         )
     return folder
@@ -164,23 +138,23 @@ def old_store_notices(config: Config, *, env: Mapping[str, str]) -> list[str]:
             continue
         if store_format != PROJECT_STORE_FORMAT:
             continue
-        names = [str(b["workstream"]) for b in snapshot.coordinator_batons if b["status"] != "released"]
+        names = [str(b["name"]) for b in snapshot.coordinator_batons if b["status"] != "released"]
         for name in names:
             command = shlex.join(
-                ["portula", "handoff", "--release", "--workstream", name, "--state-dir", str(path)]
+                ["portula", "handoff", "--release", "--name", name, "--state-dir", str(path)]
             )
             notices.append(
-                f"portula 0.1.0 left an active baton for workstream {name!r} in {path}; it is not "
+                f"portula 0.1.0 left an active baton {name!r} in {path}; it is not "
                 f"imported. Release it with: {command}"
             )
-        notices.extend(f"in {path}: {damage['error']}" for damage in snapshot.damaged_workstreams)
+        notices.extend(f"in {path}: {damage['error']}" for damage in snapshot.damaged_batons)
     return notices
 
 
 def detect_caller_identity(
     env: Mapping[str, str],
     *,
-    workstream: str,
+    name: str,
 ) -> tuple[str | None, str | None, int | None]:
     """Detect caller host, session ID, and managed baton generation from *env*."""
     raw_host = env.get("PORTULA_HOST")
@@ -210,7 +184,7 @@ def detect_caller_identity(
     managed_gen: int | None = None
     if (
         env.get("PORTULA_COORD_MANAGED") == "1"
-        and env.get("PORTULA_BATON_WORKSTREAM") == workstream
+        and env.get("PORTULA_BATON_NAME") == name
         and env.get("PORTULA_BATON_GENERATION")
     ):
         raw_gen = env["PORTULA_BATON_GENERATION"].strip()
@@ -226,24 +200,24 @@ def detect_caller_identity(
 
 
 def _caller_origin(
-    env: Mapping[str, str], *, workstream: str, managed_generation: int | None
+    env: Mapping[str, str], *, name: str, baton_role: object, managed_generation: int | None
 ) -> Origin:
     """Return where a caller with the coordinator's environment runs, refusing any other session.
 
     ``unknown`` is not refused: a host may run its tools in a sandbox that hides other processes.
     """
-    origin = launch_origin(workstream) if managed_generation is not None else "unknown"
-    if detect_caller_role(env) not in (None, "workstream-coordinator"):
+    origin = launch_origin(name) if managed_generation is not None else "unknown"
+    if detect_caller_role(env) not in (None, baton_role):
         return origin  # refused for its role
     if origin == "outside":
         raise PortulaError(
-            f"handoff: this command has the environment of workstream {workstream!r}'s coordinator "
+            f"handoff: this command has the environment of baton {name!r}'s coordinator "
             "but does not run in its pane, so it cannot move the baton; run it in that coordinator "
             "or in a terminal without PORTULA_* variables"
         )
     if origin == "nested":
         raise PortulaError(
-            f"handoff: this agent session was started by the coordinator of workstream {workstream!r} "
+            f"handoff: this agent session was started by the coordinator of baton {name!r} "
             "and does not hold its baton; run this command in that coordinator or in a plain terminal"
         )
     return origin
@@ -257,9 +231,10 @@ def build_baton_env_vars(
     """Return the canonical ``PORTULA_*`` environment variables exported to coordinator TUIs."""
     exported = {
         "PORTULA_COORD_MANAGED": "1",
-        "PORTULA_BATON_WORKSTREAM": str(baton["workstream"]),
+        "PORTULA_BATON_NAME": str(baton["name"]),
+        "PORTULA_BATON_ROLE": str(baton["role"]),
         "PORTULA_BATON_GENERATION": str(baton["generation"]),
-        "PORTULA_ROLE": "workstream-coordinator",
+        "PORTULA_ROLE": str(baton["role"]),
         "PORTULA_STATE_DIR": str(state_root),
         "PORTULA_HOST": str(baton["host"]),
     }
@@ -302,7 +277,7 @@ def codex_runs_alone(env: Mapping[str, str]) -> bool:
 
     Without it Codex hands the session to a background server that all its terminals share. That
     server runs the hooks and tools with the environment of the terminal that started it, which
-    may be another workstream's, and outside the coordinator's pane.
+    may be another baton's, and outside the coordinator's pane.
     """
     exe = _resolve_executable("codex", env, action="codex --help")
     try:
@@ -332,9 +307,9 @@ def _build_agy_argv(*, session_id: str | None, prompt: str | None) -> list[str]:
     return argv
 
 
-def claude_session_title(workstream: str, generation: object) -> str:
+def claude_session_title(name: str, generation: object) -> str:
     """Return the Claude Code session name (``-n``) identifying a managed coordinator."""
-    return f"portula coord ({workstream} · gen {generation})"
+    return f"portula coord ({name} · gen {generation})"
 
 
 def build_host_argv(
@@ -348,7 +323,7 @@ def build_host_argv(
     session_id = baton["session_id"]
     prompt = str(baton["pending_prompt"]) if baton["pending_prompt"] is not None else None
     if host == "claude":
-        title = claude_session_title(str(baton["workstream"]), baton["generation"])
+        title = claude_session_title(str(baton["name"]), baton["generation"])
         if session_id:
             argv = ["claude", "--resume", str(session_id), "-n", title]
         else:
@@ -398,13 +373,18 @@ def _resolve_executable(name: str, env: Mapping[str, str], *, action: str) -> st
 # ---------------------------------------------------------------------------
 
 TMUX_CONF_NAME = "tmux.conf"
-TMUX_WORKSTREAM_OPTION = "@portula-workstream"
-STATUS_RIGHT = " detach: Ctrl+] d "
-TMUX_CONF_TEXT = f"""\
+TMUX_BATON_OPTION = "@portula-baton"
+# How 0.1.0 and 0.2.0 tagged sessions, which may still run.
+_LEGACY_TMUX_WORKSTREAM_OPTION = "@portula-workstream"
+_TAG_FORMAT = (
+    f"#{{?{TMUX_BATON_OPTION},#{{{TMUX_BATON_OPTION}}},#{{{_LEGACY_TMUX_WORKSTREAM_OPTION}}}}}"
+)
+STATUS_RIGHT = " org: Ctrl+] o · detach: Ctrl+] d "
+_TMUX_CONF_TEMPLATE = """\
 # Generated by `portula coord`; rewritten on every launch. Edits are overwritten.
 # Applies only to the isolated `tmux -L portula-<hash>` server, never your own tmux.
 set -g default-terminal "tmux-256color"
-set -as terminal-features ",*:RGB"
+set -s terminal-features[100] "*:RGB"
 set -s extended-keys on
 set -sq extended-keys-format csi-u
 set -g allow-passthrough on
@@ -413,7 +393,7 @@ set -s set-clipboard on
 set -g mouse on
 set -s escape-time 10
 set -g history-limit 50000
-set -ga update-environment PYTHONPATH
+set -g update-environment[100] PYTHONPATH
 unbind C-b
 set -g prefix C-]
 bind C-] send-prefix
@@ -426,9 +406,14 @@ set -g status-style "bg=colour236,fg=colour252"
 set -g window-status-format ""
 set -g window-status-current-format ""
 set -g status-left-length 200
-set -g status-right-length 40
+set -g status-right-length 50
 set -g status-left "#[bg=colour31,fg=colour231,bold] [portula coord] #[default] "
-set -g status-right "#[fg=colour245]{STATUS_RIGHT}"
+set -g status-right "#[fg=colour245] detach: Ctrl+] d "
+# An older tmux has no titled popup, and would reject this whole file for it.
+%if "#{>=:#{version},3.3}"
+bind o display-popup -E -w 94% -h 90% -T " portula org " "@POPUP@"
+set -g status-right "#[fg=colour245]@STATUS_RIGHT@"
+%endif
 """
 _TMUX_STRIP_ENV: tuple[str, ...] = ("TMUX", "TMUX_PANE")
 # Variables tmux itself sets for a pane; everything else comes from the caller's snapshot.
@@ -449,13 +434,13 @@ _SESSION_START_LOCK_POLL = 0.05
 
 @dataclass(frozen=True)
 class TmuxTarget:
-    """Resolved isolated tmux server socket, config, and session for one workstream."""
+    """Resolved isolated tmux server socket, config, and session for one baton."""
 
     executable: str
     socket: str
     config_path: Path
     session: str
-    workstream: str
+    name: str
 
     def base_argv(self) -> list[str]:
         return [self.executable, "-L", self.socket, "-f", str(self.config_path)]
@@ -487,9 +472,9 @@ def tmux_socket_name(state_root: Path) -> str:
     return f"portula-{digest}"
 
 
-def tmux_session_name(workstream: str) -> str:
+def tmux_session_name(name: str) -> str:
     """Return a deterministic tmux session name safe from ``.``/``:`` target parsing."""
-    norm = normalize_workstream(workstream)
+    norm = normalize_baton_name(name)
     safe = _SESSION_UNSAFE_RE.sub("_", norm)
     if safe != norm:
         # No name is used as it is if it has a "+", so the two forms can never be equal.
@@ -497,17 +482,17 @@ def tmux_session_name(workstream: str) -> str:
     return f"portula-{safe}"
 
 
-def _old_tmux_session_name(workstream: str) -> str:
-    """Return the name 0.1.0 gave the session, which another workstream's name can equal."""
-    safe = _SESSION_UNSAFE_RE.sub("_", workstream)
-    if safe != workstream:
-        safe = f"{safe}-{hashlib.sha256(workstream.encode('utf-8')).hexdigest()[:8]}"
+def _old_tmux_session_name(name: str) -> str:
+    """Return the name 0.1.0 gave the session, which another baton's name can equal."""
+    safe = _SESSION_UNSAFE_RE.sub("_", name)
+    if safe != name:
+        safe = f"{safe}-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]}"
     return f"portula-{safe}"
 
 
-def _session_tag(workstream: str) -> str:
-    """Return the value of the session option that names its workstream, safe in any locale."""
-    return workstream.encode("utf-8").hex()
+def _session_tag(name: str) -> str:
+    """Return the value of the session option that names its baton, safe in any locale."""
+    return name.encode("utf-8").hex()
 
 
 def tmux_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -518,7 +503,7 @@ def tmux_env(env: Mapping[str, str]) -> dict[str, str]:
 def resolve_tmux_target(
     *,
     state_root: Path,
-    workstream: str,
+    name: str,
     env: Mapping[str, str],
     action: str,
 ) -> TmuxTarget:
@@ -529,13 +514,13 @@ def resolve_tmux_target(
             f"{action}: tmux is required but was not found on PATH; install tmux to run "
             "`portula coord` / `portula attach`"
         )
-    norm = normalize_workstream(workstream)
+    norm = normalize_baton_name(name)
     target = TmuxTarget(
         executable=exe,
         socket=tmux_socket_name(state_root),
         config_path=Path(state_root) / TMUX_CONF_NAME,
         session=tmux_session_name(norm),
-        workstream=norm,
+        name=norm,
     )
     # A coordinator that 0.1.0 started in a store still in use may run under the old name.
     old = dataclasses.replace(target, session=_old_tmux_session_name(norm))
@@ -546,10 +531,29 @@ def resolve_tmux_target(
     return target
 
 
+def tmux_conf_text(state_root: Path) -> str:
+    """Return the isolated server's configuration, whose popup shows the org chart of *state_root*."""
+    root = str(Path(state_root).resolve())
+
+    def portula(command: str) -> str:
+        return shlex.join([sys.executable, "-P", "-m", "portula", command, "--state-dir", root])
+
+    # `portula tui` exits with 2 if Textual is not installed; the plain chart then stays until Enter.
+    script = (
+        f"{portula('tui')}; if [ $? -eq 2 ]; then {portula('org')}; "
+        "printf '\\nPress Enter to close...'; read -r _; fi"
+    )
+    # tmux runs a popup's command with the user's login shell, which need not be a POSIX one.
+    command = shlex.join(["/bin/sh", "-c", script])
+    for character in ("\\", '"', "$"):
+        command = command.replace(character, f"\\{character}")
+    return _TMUX_CONF_TEMPLATE.replace("@STATUS_RIGHT@", STATUS_RIGHT).replace("@POPUP@", command)
+
+
 def write_tmux_conf(state_root: Path) -> Path:
     """Atomically write the minimal isolated ``<state-root>/tmux.conf`` (refusing symlinks)."""
     path = Path(state_root) / TMUX_CONF_NAME
-    atomic_write(path, TMUX_CONF_TEXT, label="tmux.conf")
+    atomic_write(path, tmux_conf_text(state_root), label="tmux.conf")
     return path
 
 
@@ -591,7 +595,7 @@ class _Session:
 
     session_id: str
     dead: bool
-    owned: bool  # it was started for the target's workstream
+    owned: bool  # it was started for the target's baton
 
 
 def _find_session(target: TmuxTarget, *, env: Mapping[str, str]) -> _Session | None:
@@ -603,7 +607,7 @@ def _find_session(target: TmuxTarget, *, env: Mapping[str, str]) -> _Session | N
     proc = _run_tmux(
         target,
         ["display-message", "-p", "-t", target.pane_target,
-         "#{pane_dead} #{session_id} #{pane_pid} #{" + TMUX_WORKSTREAM_OPTION + "}"],
+         "#{pane_dead} #{session_id} #{pane_pid} " + _TAG_FORMAT],
         env=env,
         check=False,
     )
@@ -612,19 +616,19 @@ def _find_session(target: TmuxTarget, *, env: Mapping[str, str]) -> _Session | N
         return None  # the session ended between the two calls
     pane_dead, session_id, pane_pid, *tag = fields
     if tag:
-        owned = tag == [_session_tag(target.workstream)]
-    else:  # 0.1.0 did not tag its sessions, but their command names the workstream
-        owned = pane_pid.isdigit() and runs_workstream(process_argv(int(pane_pid)), target.workstream)
+        owned = tag == [_session_tag(target.name)]
+    else:  # 0.1.0 did not tag its sessions, but their command names the baton
+        owned = pane_pid.isdigit() and runs_baton(process_argv(int(pane_pid)), target.name)
     return _Session(session_id=session_id, dead=pane_dead == "1", owned=owned)
 
 
 def _own_session(target: TmuxTarget, *, env: Mapping[str, str]) -> _Session | None:
-    """Return the workstream's session if it exists, refusing one that is not known to be its own."""
+    """Return the baton's session if it exists, refusing one that is not known to be its own."""
     found = _find_session(target, env=env)
     if found is not None and not found.owned:
         raise PortulaError(
             f"tmux: session {target.session!r} on server {target.socket!r} was not started for "
-            f"workstream {target.workstream!r}, so it was left alone; end it yourself if nothing "
+            f"baton {target.name!r}, so it was left alone; end it yourself if nothing "
             "needs it, then retry"
         )
     return found
@@ -639,14 +643,14 @@ def tmux_session_state(target: TmuxTarget, *, env: Mapping[str, str]) -> str:
 
 
 def tmux_session_states(
-    state_root: Path, workstreams: Sequence[str], *, env: Mapping[str, str]
+    state_root: Path, batons: Sequence[str], *, env: Mapping[str, str]
 ) -> dict[str, str]:
-    """Return ``absent``, ``alive``, ``dead``, or ``—`` (not known) for each of *workstreams*.
+    """Return ``absent``, ``alive``, ``dead``, or ``—`` (not known) for each of *batons*.
 
-    One read-only tmux call answers for all of them. ``—`` stands for a workstream whose session
-    name belongs to something else, and for every workstream when tmux cannot be asked.
+    One read-only tmux call answers for all of them. ``—`` stands for a baton whose session
+    name belongs to something else, and for every baton when tmux cannot be asked.
     """
-    names = list(dict.fromkeys(workstreams))
+    names = list(dict.fromkeys(batons))
     exe = shutil.which("tmux", path=env.get("PATH"))
     if exe is None or not names:
         return dict.fromkeys(names, "—")
@@ -655,13 +659,13 @@ def tmux_session_states(
         socket=tmux_socket_name(state_root),
         config_path=Path(state_root) / TMUX_CONF_NAME,
         session="",
-        workstream="",
+        name="",
     )
     try:
         proc = _run_tmux(
             server,
             ["list-sessions", "-F",
-             "#{session_name} #{pane_dead} #{" + TMUX_WORKSTREAM_OPTION + "}"],
+             "#{session_name} #{pane_dead} " + _TAG_FORMAT],
             env=env,
             check=False,
         )
@@ -675,22 +679,22 @@ def tmux_session_states(
             if len(fields) >= 2:
                 sessions[fields[0]] = (fields[1], fields[2] if len(fields) > 2 else "")
     states: dict[str, str] = {}
-    for workstream in names:
-        tag = _session_tag(workstream)
+    for name in names:
+        tag = _session_tag(name)
         state = "absent"
-        for session in (tmux_session_name(workstream), _old_tmux_session_name(workstream)):
+        for session in (tmux_session_name(name), _old_tmux_session_name(name)):
             found = sessions.get(session)
             if found is None:
                 continue
-            # A session that 0.1.0 started has no tag; one tagged for another workstream is not ours.
+            # A session that 0.1.0 started has no tag; one tagged for another baton is not ours.
             state = ("dead" if found[0] == "1" else "alive") if found[1] in ("", tag) else "—"
             break
-        states[workstream] = state
+        states[name] = state
     return states
 
 
 def tmux_kill_session(target: TmuxTarget, *, env: Mapping[str, str]) -> bool:
-    """Kill the workstream's tmux session if present; return whether one was killed."""
+    """Kill the baton's tmux session if present; return whether one was killed."""
     found = _own_session(target, env=env)
     if found is None:
         return False
@@ -704,15 +708,24 @@ def _status_text(text: str) -> str:
     return printable.replace("#", "##").replace("%", "%%")
 
 
-def _status_body(*, repo: str, workstream: object, generation: object, host: object) -> str:
-    return f"ws:{workstream} · {repo} · gen:{generation} · {host}"
+def _status_body(
+    *, repo: str, name: object, generation: object, host: object, role: object = None
+) -> str:
+    short_role = f"{SHORT_ROLES.get(str(role), role)} · " if role is not None else ""
+    return f"baton:{name} · {short_role}{repo} · gen:{generation} · {host}"
 
 
 def format_status_left(
-    *, repo: str, workstream: str, generation: object, host: str, note: str | None = None
+    *,
+    repo: str,
+    name: str,
+    generation: object,
+    host: str,
+    role: str | None = None,
+    note: str | None = None,
 ) -> str:
     """Render the managed coordinator ``status-left`` (``#`` and ``%`` escaped by doubling)."""
-    text = _status_body(repo=repo, workstream=workstream, generation=generation, host=host)
+    text = _status_body(repo=repo, name=name, generation=generation, host=host, role=role)
     if note is not None:
         text = f"{text} · {note}"
     body = _status_text(text)
@@ -737,9 +750,10 @@ def tmux_set_status(
             "status-left",
             format_status_left(
                 repo=repo,
-                workstream=str(baton["workstream"]),
+                name=str(baton["name"]),
                 generation=baton["generation"],
                 host=str(baton["host"]),
+                role=str(baton["role"]),
                 note=note,
             ),
         ],
@@ -775,7 +789,7 @@ def _sweep_env_snapshots(state_root: Path, session: str) -> None:
     """Remove snapshots left by *session* panes that were killed before ``_coord-run`` read them.
 
     Only call while holding ``_session_start_lock`` and with *session* absent. Session names never
-    contain ``.``, so the prefix cannot match another workstream's snapshots.
+    contain ``.``, so the prefix cannot match another baton's snapshots.
     """
     prefix = f"{_ENV_SNAPSHOT_PREFIX}{session}."
     for path in Path(state_root).iterdir():
@@ -815,7 +829,7 @@ def _acquire_session_start_lock(path: Path, *, timeout: float) -> int:
                     raise PortulaError(
                         f"coord: timed out after {timeout:g}s waiting for the session-start lock "
                         f"{path}; another `portula coord` or `portula attach` is starting a session "
-                        "for this workstream. Retry once it has finished"
+                        "for this baton. Retry once it has finished"
                     ) from None
                 time.sleep(min(_SESSION_START_LOCK_POLL, remaining))
     except OSError as exc:
@@ -827,8 +841,8 @@ def _acquire_session_start_lock(path: Path, *, timeout: float) -> int:
 
 
 @contextlib.contextmanager
-def _session_start_lock(state_root: Path, workstream: str, *, timeout: float | None = None) -> Iterator[None]:
-    """Serialize the starts of *workstream*'s tmux session; other workstreams never wait.
+def _session_start_lock(state_root: Path, name: str, *, timeout: float | None = None) -> Iterator[None]:
+    """Serialize the starts of *name*'s tmux session; other batons never wait.
 
     It also keeps a sweep from deleting another caller's unstarted snapshot.
 
@@ -837,7 +851,7 @@ def _session_start_lock(state_root: Path, workstream: str, *, timeout: float | N
     waiter on the old inode and a later caller on a new one could then both hold the lock.
     """
     fd = _acquire_session_start_lock(
-        Path(state_root) / f"coord-start.{tmux_session_name(workstream)}.lock",
+        Path(state_root) / f"coord-start.{tmux_session_name(name)}.lock",
         timeout=SESSION_START_LOCK_TIMEOUT if timeout is None else timeout,
     )
     try:
@@ -871,7 +885,7 @@ def load_env_snapshot(path: Path, pane_env: Mapping[str, str]) -> dict[str, str]
 def build_coord_run_argv(
     *,
     config: Config,
-    workstream: str,
+    name: str,
     target: TmuxTarget,
     cwd: Path,
     env_file: Path,
@@ -887,8 +901,8 @@ def build_coord_run_argv(
         [
             "--state-dir",
             str(config.roots.state_root),
-            "--workstream",
-            workstream,
+            "--name",
+            name,
             "--tmux-socket",
             target.socket,
             "--tmux-session",
@@ -908,7 +922,7 @@ def tmux_start_session(
     target: TmuxTarget,
     *,
     config: Config,
-    workstream: str,
+    name: str,
     cwd: Path,
     env: Mapping[str, str],
     no_loop: bool = False,
@@ -917,7 +931,7 @@ def tmux_start_session(
     write_tmux_conf(config.roots.state_root)
     env_file = write_env_snapshot(config.roots.state_root, target.session, env)
     command = build_coord_run_argv(
-        config=config, workstream=workstream, target=target, cwd=cwd, env_file=env_file, no_loop=no_loop
+        config=config, name=name, target=target, cwd=cwd, env_file=env_file, no_loop=no_loop
     )
     # tmux format-expands `-c`, including `#(...)` shell jobs, so `#` must be escaped. The escaping
     # does not round-trip `#[`, so `_coord-run` also enters the exact directory itself (`--cwd`).
@@ -929,7 +943,7 @@ def tmux_start_session(
             env=env,
             then=[
                 "set-option", "-t", target.pane_target,
-                TMUX_WORKSTREAM_OPTION, _session_tag(target.workstream),
+                TMUX_BATON_OPTION, _session_tag(target.name),
             ],
         )
     except BaseException:
@@ -950,7 +964,7 @@ def ensure_tmux_session(
     # Attaching to a running session needs no lock, so it never waits for another caller's start.
     if tmux_session_state(target, env=env) == "alive":
         return False
-    with _session_start_lock(config.roots.state_root, target.workstream):
+    with _session_start_lock(config.roots.state_root, target.name):
         return _start_session_locked(
             target, baton=baton, config=config, env=env, action=action, no_loop=no_loop
         )
@@ -977,7 +991,7 @@ def _start_session_locked(
     tmux_start_session(
         target,
         config=config,
-        workstream=str(baton["workstream"]),
+        name=str(baton["name"]),
         cwd=cwd,
         env=env,
         no_loop=no_loop,
@@ -987,6 +1001,12 @@ def _start_session_locked(
 
 def tmux_attach(target: TmuxTarget, *, env: Mapping[str, str]) -> int:
     """Attach the current terminal to the isolated session (``TMUX`` unset for nesting)."""
+    # A server that an earlier release started gets this release's keys. A failure here must not
+    # keep anyone from a running coordinator.
+    if target.config_path.parent.is_dir():
+        with contextlib.suppress(PortulaError):
+            write_tmux_conf(target.config_path.parent)
+            _run_tmux(target, ["source-file", str(target.config_path)], env=env, check=False)
     try:
         proc = subprocess.run(
             [*target.base_argv(), "attach-session", "-t", f"={target.session}"],
@@ -1073,7 +1093,8 @@ def precreate_agy_conversation(
     *,
     ls_address: str,
     csrf_token: str,
-    workstream: str,
+    name: str,
+    role: object,
     prompt: str | None,
     project_id: str | None = None,
     timeout: float = 15.0,
@@ -1085,8 +1106,8 @@ def precreate_agy_conversation(
         raise PortulaError("agy pre-create: invalid ANTIGRAVITY_CSRF_TOKEN")
 
     body: dict[str, object] = {
-        "title": f"portula coord ({workstream})",
-        "tags": ["portula", "workstream-coordinator"],
+        "title": f"portula coord ({name})",
+        "tags": ["portula", str(role)],
     }
     if project_id and project_id.strip():
         body["projectId"] = project_id.strip()
@@ -1131,28 +1152,28 @@ def precreate_agy_conversation(
 
 
 
-def _attach_hint(workstream: str) -> str:
-    return f"portula attach --workstream {shlex.quote(workstream)}"
+def _attach_hint(name: str) -> str:
+    return f"portula attach --name {shlex.quote(name)}"
 
 
 def _transition_instructions(
     *,
-    workstream: str,
+    name: str,
     from_host: str,
     baton: Mapping[str, object],
     managed: bool,
 ) -> str:
-    hint = _attach_hint(workstream)
+    hint = _attach_hint(name)
     target = str(baton["host"])
     gen = baton["generation"]
     if managed:
         return (
-            f"Baton transferred to {target} (workstream={workstream}, generation={gen}). "
+            f"Baton transferred to {target} (baton={name}, generation={gen}). "
             f"Exit this {from_host} TUI cleanly (/exit or Ctrl+D) so `portula coord` launches "
             f"{target} in the same tmux pane (or re-attach later with `{hint}`)."
         )
     return (
-        f"Baton transferred to {target} (workstream={workstream}, generation={gen}). "
+        f"Baton transferred to {target} (baton={name}, generation={gen}). "
         f"Attach in your terminal with `{hint}`."
     )
 
@@ -1166,9 +1187,9 @@ def _conversation_gone(host: str, returncode: int, seconds: float) -> bool:
     return host in ("claude", "codex") and returncode == 1 and seconds < RESUME_FAILURE_SECONDS
 
 
-def _still_open_at(store: BatonStore, workstream: str, generation: int) -> bool:
+def _still_open_at(store: BatonStore, name: str, generation: int) -> bool:
     """Whether the baton is still open under generation, so that a replacement still belongs to it."""
-    current = store.get_baton(workstream)
+    current = store.get_baton(name)
     return current is not None and current["status"] != "released" and int(current["generation"]) == generation
 
 
@@ -1186,7 +1207,7 @@ def run_coord_loop(
     *,
     store: BatonStore,
     config: Config,
-    workstream: str,
+    name: str,
     env: Mapping[str, str],
     loop: bool = True,
     now: str | None = None,
@@ -1195,18 +1216,18 @@ def run_coord_loop(
     max_switches: int = 100,
 ) -> dict[str, object]:
     """Run the baton holder's TUI in this terminal (the tmux pane), switching on handoffs."""
-    norm_ws = normalize_workstream(workstream)
+    norm_name = normalize_baton_name(name)
     attachments: list[dict[str, object]] = []
     exited_reason = "exited"
     repo = repo_label(config)
 
     for _ in range(max_switches + 1):
-        baton = store.get_baton(norm_ws)
+        baton = store.get_baton(norm_name)
         if baton is None or baton["status"] == "released":
             if not attachments:
                 raise PortulaError(
-                    f"attach: no active or pending coordinator baton for workstream {norm_ws!r}; "
-                    f"start one with `portula coord --workstream {shlex.quote(norm_ws)}`"
+                    f"attach: no active or pending coordinator baton for {norm_name!r}; "
+                    f"start one with `portula coord --name {shlex.quote(norm_name)}`"
                 )
             exited_reason = "released"
             break
@@ -1218,7 +1239,7 @@ def run_coord_loop(
 
         if host not in ("claude", "codex", "agy"):
             raise PortulaError(f"attach: unsupported host {host!r}")
-        # A successor starts where the workstream did. Check before the prompt is consumed.
+        # A successor starts where the baton did. Check before the prompt is consumed.
         cwd = require_start_dir(baton, action="attach")
         # Resolve executable BEFORE mutating baton status, clearing pending_prompt, or minting a UUID.
         exe = _resolve_executable(host, child_env, action="attach")
@@ -1237,7 +1258,7 @@ def run_coord_loop(
                 or baton["pending_prompt"] is not None
             ):
                 baton = store.activate_baton(
-                    workstream=norm_ws,
+                    name=norm_name,
                     expected_generation=attached_gen,
                     session_id=new_sid,
                     clear_pending_prompt=True,
@@ -1248,7 +1269,7 @@ def run_coord_loop(
                 )
         except PortulaError as exc:
             if loop and "generation conflict" in str(exc):
-                latest = store.get_baton(norm_ws)
+                latest = store.get_baton(norm_name)
                 if (
                     latest is not None
                     and int(latest["generation"]) > attached_gen
@@ -1274,7 +1295,9 @@ def run_coord_loop(
         if status_stream is not None:
             status_stream.write(
                 "[portula coord] "
-                + _status_body(repo=repo, workstream=norm_ws, generation=attached_gen, host=host)
+                + _status_body(
+                    repo=repo, name=norm_name, generation=attached_gen, host=host, role=baton["role"]
+                )
                 + "\n"
             )
             status_stream.flush()
@@ -1291,7 +1314,7 @@ def run_coord_loop(
             }
         )
         # A handoff or release may have landed while the resume failed: then the loop follows the baton.
-        if resumed and _conversation_gone(host, returncode, seconds) and _still_open_at(store, norm_ws, attached_gen):
+        if resumed and _conversation_gone(host, returncode, seconds) and _still_open_at(store, norm_name, attached_gen):
             # One replacement with the same prompt. The saved ID stays on the baton until the replacement
             # has really started (Claude Code), or until the hook of a Codex replacement records a new one.
             gone_sid = str(baton["session_id"])
@@ -1328,14 +1351,14 @@ def run_coord_loop(
                 # It really started, and portula chose its ID: the new ID replaces the saved one, unless
                 # the hook has recorded another one meanwhile, which then stays.
                 store.replace_baton_session(
-                    workstream=norm_ws,
+                    name=norm_name,
                     expected_generation=attached_gen,
                     expected_session_id=gone_sid,
                     session_id=fresh_sid,
                     now=now,
                 )
 
-        latest = store.get_baton(norm_ws)
+        latest = store.get_baton(norm_name)
         if latest is None or latest["status"] == "released":
             exited_reason = "released"
             break
@@ -1345,7 +1368,7 @@ def run_coord_loop(
                 break
             if status_stream is not None:
                 status_stream.write(
-                    f"[portula coord] switching workstream {norm_ws!r} "
+                    f"[portula coord] switching baton {norm_name!r} "
                     f"(gen {attached_gen} -> {latest['generation']}): "
                     f"{host} -> {latest['host']}\n"
                 )
@@ -1357,17 +1380,17 @@ def run_coord_loop(
     else:
         raise PortulaError(
             f"attach: exceeded maximum consecutive handoff switches ({max_switches}) "
-            f"for workstream {norm_ws!r}"
+            f"for baton {norm_name!r}"
         )
 
-    final_baton = store.get_baton(norm_ws)
+    final_baton = store.get_baton(norm_name)
     attach_hint = (
-        _attach_hint(norm_ws)
+        _attach_hint(norm_name)
         if final_baton is not None and final_baton["status"] != "released"
         else None
     )
     return {
-        "workstream": norm_ws,
+        "name": norm_name,
         "attachments": attachments,
         "exited_reason": exited_reason,
         "baton": final_baton,
@@ -1376,15 +1399,15 @@ def run_coord_loop(
 
 
 def _final_attach_result(
-    store: BatonStore, workstream: str, target: TmuxTarget, *, env: Mapping[str, str]
+    store: BatonStore, name: str, target: TmuxTarget, *, env: Mapping[str, str]
 ) -> dict[str, object]:
-    final_baton = store.get_baton(workstream)
+    final_baton = store.get_baton(name)
     alive = tmux_session_state(target, env=env) != "absent"
     return {
         "baton": final_baton,
         "session_running": alive,
         "attach_hint": (
-            _attach_hint(workstream)
+            _attach_hint(name)
             if final_baton is not None and final_baton["status"] != "released"
             else None
         ),
@@ -1396,26 +1419,31 @@ def _check_reattach(
     *,
     host: str | None,
     has_prompt: bool,
-    parent_workstream: str | None = None,
-    has_parent: bool = False,
+    parent_name: str | None = None,
+    role: str | None = None,
 ) -> None:
     """Refuse options that only apply to a new baton while this one is open."""
     holder = (
-        f"coord: workstream {baton['workstream']!r} already has an active/pending baton on "
+        f"coord: baton {baton['name']!r} is already active or pending on "
         f"{baton['host']} (generation {baton['generation']}); "
     )
     if host is not None and host != baton["host"]:
         raise PortulaError(
             f"{holder}omit --host to re-attach, pass --force-new to override, or run "
-            f"`portula handoff --workstream {shlex.quote(str(baton['workstream']))} --to {host}`"
+            f"`portula handoff --name {shlex.quote(str(baton['name']))} --to {host}`"
         )
     if has_prompt:
         raise PortulaError(
             f"{holder}omit --prompt to re-attach or pass --force-new to start a new baton"
         )
-    if has_parent and parent_workstream != baton.get("parent_workstream"):
+    if parent_name is not None and parent_name != baton.get("parent_name"):
         raise PortulaError(
             f"{holder}omit --parent to re-attach or pass --force-new to override"
+        )
+    if role is not None and role != baton["role"]:
+        raise PortulaError(
+            f"{holder}its role is {baton['role']}: omit --role to re-attach or pass --force-new "
+            "to override"
         )
 
 
@@ -1423,8 +1451,9 @@ def coord_start(
     *,
     store: BatonStore,
     config: Config,
-    workstream: Workstream,
+    name: str,
     host: str | None = None,
+    role: str | None = None,
     parent: str | None = None,
     prompt: str | None = None,
     no_attach: bool = False,
@@ -1434,31 +1463,33 @@ def coord_start(
     now: str | None = None,
 ) -> dict[str, object]:
     """Start or re-attach a single-baton coordinator inside its isolated tmux session."""
-    norm_ws = workstream.name
+    norm_name = normalize_baton_name(name)
+    norm_role = (
+        normalize_role(role, field="--role", allowed=COORDINATOR_ROLES) if role is not None else None
+    )
     norm_host = normalize_host(host, field="--host") if host is not None else None
-    norm_parent = normalize_workstream(parent, field="--parent") if parent is not None else None
-    if norm_parent == norm_ws:
-        raise PortulaError(f"coord: workstream {norm_ws!r} cannot be its own parent")
+    norm_parent = normalize_baton_name(parent, field="--parent") if parent is not None else None
+    if norm_parent == norm_name:
+        raise PortulaError(f"coord: baton {norm_name!r} cannot be its own parent")
     norm_prompt = normalize_prompt(prompt, field="--prompt") if prompt is not None else None
     state_root = config.roots.state_root
-    target = resolve_tmux_target(state_root=state_root, workstream=norm_ws, env=env, action="coord")
+    target = resolve_tmux_target(state_root=state_root, name=norm_name, env=env, action="coord")
 
     def reattachable() -> dict[str, object] | None:
         try:
-            found = store.get_baton(norm_ws)
+            found = store.get_baton(norm_name)
         except DamagedBatonError:
             if force_new:
                 return None
             raise
-        workstream.check_owner(found, action="coord")
         if found is None or found["status"] == "released" or force_new:
             return None
         _check_reattach(
             found,
             host=norm_host,
             has_prompt=norm_prompt is not None,
-            parent_workstream=norm_parent,
-            has_parent=parent is not None,
+            parent_name=norm_parent,
+            role=norm_role,
         )
         return found
 
@@ -1482,8 +1513,8 @@ def coord_start(
         # Fail closed before mutating the baton when the host TUI cannot launch.
         _resolve_executable(selected_host, env, action="coord")
         store.create()
-        with _session_start_lock(state_root, norm_ws):
-            # Another caller may have started this workstream while we chose a host or waited.
+        with _session_start_lock(state_root, norm_name):
+            # Another caller may have started this baton while we chose a host or waited.
             baton = reattachable()
             if baton is not None:
                 quota_selection = None
@@ -1493,11 +1524,12 @@ def coord_start(
                 # prompt), so it is killed before the new generation is committed.
                 tmux_kill_session(target, env=env)
                 baton, audit = store.start_baton(
-                    workstream=norm_ws,
+                    name=norm_name,
                     host=selected_host,
                     start_dir=cwd,
                     start_repository=repository,
-                    parent_workstream=norm_parent,
+                    parent_name=norm_parent,
+                    role=norm_role,
                     launch_mode="tmux",
                     status="pending_launch",
                     pending_prompt=norm_prompt,
@@ -1512,11 +1544,11 @@ def coord_start(
         "format": "portula-coord-v1",
         "action": action,
         "attached": False,
-        "workstream": norm_ws,
+        "name": norm_name,
         "baton": baton,
         "attach_plan": build_attach_plan(baton, state_root=state_root, env=env),
         "tmux": target.to_dict(started=started),
-        "attach_hint": _attach_hint(norm_ws),
+        "attach_hint": _attach_hint(norm_name),
         "quota_selection": quota_selection,
     }
     if no_attach:
@@ -1525,33 +1557,33 @@ def coord_start(
     returncode = tmux_attach(target, env=env)
     if returncode != 0:
         raise PortulaError(f"coord: tmux attach-session exited with status {returncode}")
-    return {**result, "attached": True, **_final_attach_result(store, norm_ws, target, env=env)}
+    return {**result, "attached": True, **_final_attach_result(store, norm_name, target, env=env)}
 
 
 def coord_attach(
     *,
     store: BatonStore,
     config: Config,
-    workstream: str,
+    name: str,
     no_loop: bool = False,
     print_only: bool = False,
     env: Mapping[str, str],
 ) -> dict[str, object]:
-    """Attach to (or recreate from the persisted baton) the workstream's tmux session."""
-    norm_ws = normalize_workstream(workstream)
+    """Attach to (or recreate from the persisted baton) the baton's tmux session."""
+    norm_name = normalize_baton_name(name)
     target = resolve_tmux_target(
-        state_root=config.roots.state_root, workstream=norm_ws, env=env, action="attach"
+        state_root=config.roots.state_root, name=norm_name, env=env, action="attach"
     )
-    baton = store.get_baton(norm_ws)
+    baton = store.get_baton(norm_name)
     if baton is None or baton["status"] == "released":
         raise PortulaError(
-            f"attach: no active or pending coordinator baton for workstream {norm_ws!r}; "
-            f"start one with `portula coord --workstream {shlex.quote(norm_ws)}`"
+            f"attach: no active or pending coordinator baton for {norm_name!r}; "
+            f"start one with `portula coord --name {shlex.quote(norm_name)}`"
         )
     plan = build_attach_plan(baton, state_root=config.roots.state_root, env=env)
     result: dict[str, object] = {
         "format": "portula-attach-v1",
-        "workstream": norm_ws,
+        "name": norm_name,
         "baton": baton,
         "argv": target.attach_argv(),
         "command": shlex.join(target.attach_argv()),
@@ -1574,7 +1606,7 @@ def coord_attach(
         **result,
         "attached": True,
         "tmux": target.to_dict(started=started),
-        **_final_attach_result(store, norm_ws, target, env=env),
+        **_final_attach_result(store, norm_name, target, env=env),
     }
 
 
@@ -1582,28 +1614,28 @@ def handoff_check(
     *,
     store: BatonStore,
     config: Config,
-    workstream: str,
+    name: str,
     expected_generation: int | None = None,
     force: bool = False,
     cwd: Path,
     env: Mapping[str, str],
     now: str | None = None,
 ) -> dict[str, object]:
-    """Run a read-only quota, hysteresis, and cooldown evaluation for *workstream*."""
-    norm_ws = normalize_workstream(workstream)
+    """Run a read-only quota, hysteresis, and cooldown evaluation for *name*."""
+    norm_name = normalize_baton_name(name)
     norm_gen = (
         normalize_generation(expected_generation) if expected_generation is not None else None
     )
-    baton = store.get_baton(norm_ws)
+    baton = store.get_baton(norm_name)
     if baton is None or baton["status"] == "released":
         raise PortulaError(
-            f"handoff --check: no active coordinator baton for workstream {norm_ws!r}"
+            f"handoff --check: no active coordinator baton for {norm_name!r}"
         )
-    _, _, managed_gen = detect_caller_identity(env, workstream=norm_ws)
+    _, _, managed_gen = detect_caller_identity(env, name=norm_name)
     effective_gen = norm_gen if norm_gen is not None else managed_gen
     if effective_gen is not None and int(baton["generation"]) != effective_gen:
         raise PortulaError(
-            f"handoff --check: generation conflict for workstream {norm_ws!r}: "
+            f"handoff --check: generation conflict for baton {norm_name!r}: "
             f"expected {effective_gen}, found {baton['generation']} (held by {baton['host']})"
         )
 
@@ -1623,7 +1655,7 @@ def handoff_check(
     )
     return {
         "format": "portula-handoff-check-v1",
-        "workstream": norm_ws,
+        "name": norm_name,
         "generation": baton["generation"],
         "baton_status": baton["status"],
         **evaluation,
@@ -1634,7 +1666,7 @@ def handoff_execute(
     *,
     store: BatonStore,
     config: Config,
-    workstream: str,
+    name: str,
     to_host: str | None = None,
     auto: bool = False,
     prompt: str | None = None,
@@ -1648,7 +1680,7 @@ def handoff_execute(
     now: str | None = None,
 ) -> dict[str, object]:
     """Transfer an active coordinator baton explicitly (``--to``) or automatically (``--auto``)."""
-    norm_ws = normalize_workstream(workstream)
+    norm_name = normalize_baton_name(name)
     if bool(to_host is not None) == bool(auto):
         raise PortulaError("handoff: specify exactly one of --to or --auto")
     norm_prompt = normalize_prompt(prompt, field="--prompt") if prompt is not None else None
@@ -1662,11 +1694,11 @@ def handoff_execute(
         normalize_generation(expected_generation) if expected_generation is not None else None
     )
 
-    baton = store.get_baton(norm_ws)
+    baton = store.get_baton(norm_name)
     if baton is None or baton["status"] == "released":
-        raise PortulaError(f"handoff: no active coordinator baton for workstream {norm_ws!r}")
+        raise PortulaError(f"handoff: no active coordinator baton for {norm_name!r}")
 
-    caller_host, caller_sid, managed_gen = detect_caller_identity(env, workstream=norm_ws)
+    caller_host, caller_sid, managed_gen = detect_caller_identity(env, name=norm_name)
     caller_role = detect_caller_role(env)
     cas_generation = (
         norm_expected
@@ -1676,20 +1708,27 @@ def handoff_execute(
 
     if int(baton["generation"]) != cas_generation:
         raise PortulaError(
-            f"handoff: generation conflict for workstream {norm_ws!r}: "
+            f"handoff: generation conflict for baton {norm_name!r}: "
             f"expected {cas_generation}, found {baton['generation']} (held by {baton['host']})"
         )
-    if caller_role is not None and caller_role != "workstream-coordinator":
+    if caller_role is not None and caller_role != baton["role"]:
         raise PortulaError(
             f"handoff: caller role {caller_role!r} cannot transfer or release "
-            f"coordinator baton for workstream {norm_ws!r}"
+            f"coordinator baton for {norm_name!r}"
+        )
+    if caller_role is not None and managed_gen is None:
+        raise PortulaError(
+            f"handoff: this {caller_role} is not the coordinator that `portula coord` started "
+            f"for baton {norm_name!r}; run this command in that coordinator or in a plain terminal"
         )
     if caller_host is not None and caller_host != baton["host"]:
         raise PortulaError(
-            f"handoff: caller host {caller_host!r} does not hold the baton for "
-            f"workstream {norm_ws!r} (held by {baton['host']!r})"
+            f"handoff: caller host {caller_host!r} does not hold "
+            f"baton {norm_name!r} (held by {baton['host']!r})"
         )
-    origin = _caller_origin(env, workstream=norm_ws, managed_generation=managed_gen)
+    origin = _caller_origin(
+        env, name=norm_name, baton_role=baton["role"], managed_generation=managed_gen
+    )
     if (
         baton["session_id"] is not None
         and caller_sid is not None
@@ -1699,20 +1738,20 @@ def handoff_execute(
         caller_label = f"{caller_host}:{caller_sid}" if caller_host is not None else repr(caller_sid)
         raise PortulaError(
             f"handoff: caller session {caller_label} does not hold "
-            f"the baton for workstream {norm_ws!r} (held by {baton['host']}:{baton['session_id']})"
+            f"baton {norm_name!r} (held by {baton['host']}:{baton['session_id']})"
         )
     if caller_sid is not None:
         same_host_session = store.get_session(host=str(baton["host"]), session_id=caller_sid)
-        if same_host_session is not None and same_host_session["role"] != "workstream-coordinator":
+        if same_host_session is not None and not same_host_session["baton_holder"]:
             raise PortulaError(
                 f"handoff: caller session {baton['host']}:{caller_sid} has delegated role "
                 f"{same_host_session['role']!r} and cannot transfer or release coordinator baton "
-                f"for workstream {norm_ws!r}"
+                f"for baton {norm_name!r}"
             )
         if baton["session_id"] is None and managed_gen is None:
             raise PortulaError(
                 f"handoff: caller session {baton['host']}:{caller_sid} is not the coordinator that "
-                f"`portula coord` started for workstream {norm_ws!r}; run this command in that "
+                f"`portula coord` started for baton {norm_name!r}; run this command in that "
                 "coordinator or in a plain terminal"
             )
         if same_host_session is None and caller_host is None:
@@ -1721,7 +1760,7 @@ def handoff_execute(
                 if row["session_id"] == caller_sid and row["host"] != baton["host"]:
                     raise PortulaError(
                         f"handoff: caller session {row['host']}:{caller_sid} does not hold "
-                        f"the baton for workstream {norm_ws!r} (held by {baton['host']!r})"
+                        f"baton {norm_name!r} (held by {baton['host']!r})"
                     )
 
     check_result: dict[str, object] | None = None
@@ -1745,7 +1784,7 @@ def handoff_execute(
                 "format": "portula-handoff-v1",
                 "handed_off": False,
                 "status": check_result["decision"],
-                "workstream": norm_ws,
+                "name": norm_name,
                 "baton": baton,
                 "check": check_result,
             }
@@ -1764,7 +1803,8 @@ def handoff_execute(
     from_host = str(baton["host"])
     next_gen = cas_generation + 1
     pre_baton_preview: dict[str, object] = {
-        "workstream": norm_ws,
+        "name": norm_name,
+        "role": baton["role"],
         "generation": next_gen,
         "host": target_host,
         "session_id": norm_resume,
@@ -1775,7 +1815,7 @@ def handoff_execute(
 
     if norm_resume is not None:
         # Before any pre-create queues or creates anything; handoff_baton checks it again in its transaction.
-        store.check_resume_conversation(workstream=norm_ws, host=target_host, session_id=norm_resume)
+        store.check_resume_conversation(name=norm_name, host=target_host, session_id=norm_resume)
     to_session_id: str | None = norm_resume
     pending_prompt: str | None = norm_prompt
     pre_created = False
@@ -1828,7 +1868,8 @@ def handoff_execute(
                     to_session_id = precreate_agy_conversation(
                         ls_address=ls_addr,
                         csrf_token=csrf,
-                        workstream=norm_ws,
+                        name=norm_name,
+                        role=baton["role"],
                         prompt=norm_prompt,
                         project_id=env.get("ANTIGRAVITY_PROJECT_ID"),
                     )
@@ -1847,7 +1888,7 @@ def handoff_execute(
         raise PortulaError(f"handoff: unsupported target host {target_host!r}")
 
     new_baton, audit_row, released_sessions = store.handoff_baton(
-        workstream=norm_ws,
+        name=norm_name,
         to_host=target_host,
         to_session_id=to_session_id,
         launch_mode=launch_mode,
@@ -1866,10 +1907,10 @@ def handoff_execute(
     plan = build_attach_plan(new_baton, state_root=config.roots.state_root, env=env)
     managed = (
         env.get("PORTULA_COORD_MANAGED") == "1"
-        and env.get("PORTULA_BATON_WORKSTREAM") == norm_ws
+        and env.get("PORTULA_BATON_NAME") == norm_name
     )
     instructions = _transition_instructions(
-        workstream=norm_ws,
+        name=norm_name,
         from_host=from_host,
         baton=new_baton,
         managed=managed,
@@ -1879,7 +1920,7 @@ def handoff_execute(
         "format": "portula-handoff-v1",
         "handed_off": True,
         "status": "handed_off",
-        "workstream": norm_ws,
+        "name": norm_name,
         "trigger": trigger,
         "pre_created": pre_created,
         "pre_create_skipped_reason": pre_create_skipped_reason,
@@ -1887,7 +1928,7 @@ def handoff_execute(
         "handoff": audit_row,
         "released_sessions": released_sessions,
         "attach_plan": plan,
-        "attach_hint": _attach_hint(norm_ws),
+        "attach_hint": _attach_hint(norm_name),
         "instructions": instructions,
         "check": check_result,
     }
@@ -1896,20 +1937,26 @@ def handoff_execute(
 def handoff_release(
     *,
     store: BatonStore,
-    workstream: str,
+    name: str,
     expected_generation: int | None = None,
     reason: str | None = None,
     env: Mapping[str, str],
     now: str | None = None,
 ) -> dict[str, object]:
-    """Release an active coordinator baton cleanly when finishing a workstream."""
-    norm_ws = normalize_workstream(workstream)
-    caller_host, caller_sid, managed_gen = detect_caller_identity(env, workstream=norm_ws)
+    """Release an active coordinator baton cleanly when its work is finished."""
+    norm_name = normalize_baton_name(name)
+    caller_host, caller_sid, managed_gen = detect_caller_identity(env, name=norm_name)
     caller_role = detect_caller_role(env)
-    origin = _caller_origin(env, workstream=norm_ws, managed_generation=managed_gen)
+    current = store.get_baton(norm_name)
+    origin = _caller_origin(
+        env,
+        name=norm_name,
+        baton_role=current["role"] if current is not None else None,
+        managed_generation=managed_gen,
+    )
     cas_generation = expected_generation if expected_generation is not None else managed_gen
     baton, released_sessions = store.release_baton(
-        workstream=norm_ws,
+        name=norm_name,
         expected_generation=cas_generation,
         caller_host=caller_host,
         caller_session_id=caller_sid,
@@ -1922,16 +1969,15 @@ def handoff_release(
     return {
         "format": "portula-handoff-release-v1",
         "released": True,
-        "workstream": norm_ws,
+        "name": norm_name,
         "baton": baton,
         "released_sessions": released_sessions,
     }
 
 
 __all__ = [
-    "TMUX_CONF_TEXT",
+    "STATUS_RIGHT",
     "TmuxTarget",
-    "Workstream",
     "build_attach_plan",
     "build_baton_env_vars",
     "build_child_env",
@@ -1955,9 +2001,10 @@ __all__ = [
     "precreate_codex_queue",
     "require_start_dir",
     "resolve_tmux_target",
-    "resolve_workstream",
+    "resolve_baton_name",
     "run_coord_loop",
     "tmux_attach",
+    "tmux_conf_text",
     "tmux_env",
     "tmux_kill_session",
     "tmux_session_name",

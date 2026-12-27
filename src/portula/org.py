@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
 import uuid
 
 from .coord import _HOST_SESSION_ENV_VARS
 from .store import BatonSnapshot, BatonStore
 from .validation import (
     ORG_NODE_STATUSES,
+    SHORT_ROLES,
     PortulaError,
+    normalize_baton_name,
     normalize_host,
     normalize_identifier,
     normalize_label,
@@ -18,7 +21,6 @@ from .validation import (
     normalize_org_status,
     normalize_pid,
     normalize_role,
-    normalize_workstream,
     parse_iso_datetime,
     utc_now,
 )
@@ -34,14 +36,7 @@ STATUS_GLYPHS: Mapping[str, str] = {
     "released": "○",
 }
 
-MOBILE_ROLE_SHORT: Mapping[str, str] = {
-    "portfolio-coordinator": "portfolio-coord",
-    "project-coordinator": "project-coord",
-    "workstream-coordinator": "ws-coord",
-    "epic-coordinator": "epic-coord",
-    "leaf-worker": "leaf-worker",
-    "reviewer": "reviewer",
-}
+MOBILE_ROLE_SHORT: Mapping[str, str] = SHORT_ROLES
 
 _MERMAID_ESCAPES: tuple[tuple[str, str], ...] = (
     ("#", "#35;"),
@@ -86,7 +81,7 @@ def _sort_key(node: Mapping[str, object]) -> tuple[str, str]:
 def build_org_view(
     store: BatonStore,
     *,
-    workstream: str | None = None,
+    baton: str | None = None,
     include_all: bool = False,
     now: str | None = None,
     snapshot: BatonSnapshot | None = None,
@@ -95,26 +90,26 @@ def build_org_view(
 
     With *snapshot*, the store is not read again: several views then share one moment.
     """
-    norm_ws = normalize_workstream(workstream, field="--workstream") if workstream is not None else None
+    norm_baton = normalize_baton_name(baton, field="--baton") if baton is not None else None
     ref_dt = parse_iso_datetime(utc_now(now))
     snap = snapshot if snapshot is not None else store.snapshot()
-    batons_by_ws = {str(b["workstream"]): b for b in snap.coordinator_batons}
+    batons_by_name = {str(b["name"]): b for b in snap.coordinator_batons}
 
     enriched: dict[str, dict[str, object]] = {}
     for raw in snap.org_nodes:
         nid = str(raw["node_id"])
-        ws_val = str(raw["workstream"]) if raw.get("workstream") is not None else None
-        baton = (
-            batons_by_ws.get(ws_val)
-            if raw.get("source") == "baton" and ws_val is not None and nid == f"ws:{ws_val}"
+        baton_name = str(raw["baton"]) if raw.get("baton") is not None else None
+        backing = (
+            batons_by_name.get(baton_name)
+            if raw.get("source") == "baton" and baton_name is not None and nid == f"baton:{baton_name}"
             else None
         )
         created_dt = parse_iso_datetime(raw["created_at"], field="created_at")
         age_secs = max(0, int((ref_dt - created_dt).total_seconds()))
         enriched[nid] = {
             **raw,
-            "generation": int(baton["generation"]) if baton is not None else None,
-            "baton_status": str(baton["status"]) if baton is not None else None,
+            "generation": int(backing["generation"]) if backing is not None else None,
+            "baton_status": str(backing["status"]) if backing is not None else None,
             "age_seconds": age_secs,
             "age": format_age(age_secs),
         }
@@ -146,17 +141,17 @@ def build_org_view(
         if p is not None:
             children_of[p].append(nid)
 
-    # Stage 1: optional --workstream scoping.
-    if norm_ws is not None:
-        ws_root_id = f"ws:{norm_ws}"
+    # Stage 1: optional --baton scoping.
+    if norm_baton is not None:
+        baton_root_id = f"baton:{norm_baton}"
         scoped: set[str] = set()
         seeds = [
             nid
             for nid, node in enriched.items()
-            if nid == ws_root_id or node.get("workstream") == norm_ws
+            if nid == baton_root_id or node.get("baton") == norm_baton
         ]
 
-        # Include all descendants of every seed (including child workstreams under ws:<norm_ws>).
+        # Include all descendants of every seed (including child batons under baton:<norm_baton>).
         stack = list(seeds)
         while stack:
             curr = stack.pop()
@@ -165,20 +160,20 @@ def build_org_view(
             scoped.add(curr)
             stack.extend(children_of.get(curr, []))
 
-        # For seeds outside ws:<norm_ws>'s subtree (e.g., workstream-tagged nodes when no ws:<norm_ws>
-        # root exists), include ancestors up to their root, stopping at ws:<norm_ws>.
+        # For seeds outside baton:<norm_baton>'s subtree (e.g., baton-tagged nodes when no baton:<norm_baton>
+        # root exists), include ancestors up to their root, stopping at baton:<norm_baton>.
         for seed in seeds:
-            if seed == ws_root_id:
+            if seed == baton_root_id:
                 continue
             anc = parent_of.get(seed)
             chain: list[str] = []
-            while anc is not None and anc != ws_root_id:
+            while anc is not None and anc != baton_root_id:
                 chain.append(anc)
                 anc = parent_of.get(anc)
-            if anc == ws_root_id:
+            if anc == baton_root_id:
                 scoped.update(chain)
-                scoped.add(ws_root_id)
-            elif ws_root_id not in enriched:
+                scoped.add(baton_root_id)
+            elif baton_root_id not in enriched:
                 scoped.update(chain)
     else:
         scoped = set(enriched)
@@ -233,7 +228,7 @@ def build_org_view(
         "capture_root": str(store.roots.capture_root),
         "state_root": str(store.roots.state_root),
         "include_all": include_all,
-        "workstream": norm_ws,
+        "baton": norm_baton,
         "counts": counts,
         "nodes": flat_nodes,
         "roots": roots,
@@ -538,7 +533,7 @@ def org_register(
     role: str,
     node_id: str | None = None,
     parent_node_id: str | None = None,
-    workstream: str | None = None,
+    baton: str | None = None,
     host: str | None = None,
     session_id: str | None = None,
     agent_id: str | None = None,
@@ -549,7 +544,7 @@ def org_register(
     now: str | None = None,
 ) -> dict[str, object]:
     """Register or update an explicit ``source='cli'`` org node with environment inference."""
-    norm_role = normalize_role(role, allow_workstream=True, field="--role")
+    norm_role = normalize_role(role, field="--role")
     norm_status = normalize_org_status(status, field="--status")
     norm_agent_id = (
         normalize_node_id(agent_id, field="--agent-id", max_len=256)
@@ -581,40 +576,28 @@ def org_register(
         eff_parent: str | None = normalize_node_id(parent_node_id, field="--parent")
     else:
         raw_env_parent = (env.get("PORTULA_PARENT_NODE") or "").strip()
-        raw_env_ws = (env.get("PORTULA_BATON_WORKSTREAM") or "").strip()
+        raw_env_baton = (env.get("PORTULA_BATON_NAME") or "").strip()
         if raw_env_parent:
             cand_parent = normalize_node_id(raw_env_parent, field="PORTULA_PARENT_NODE")
             eff_parent = cand_parent if cand_parent != eff_id else None
-        elif env.get("PORTULA_COORD_MANAGED") == "1" and raw_env_ws:
-            ws_name = normalize_workstream(raw_env_ws, field="PORTULA_BATON_WORKSTREAM")
-            cand_parent = f"ws:{ws_name}"
+        elif env.get("PORTULA_COORD_MANAGED") == "1" and raw_env_baton:
+            cand_parent = f"baton:{normalize_baton_name(raw_env_baton, field='PORTULA_BATON_NAME')}"
             eff_parent = cand_parent if cand_parent != eff_id else None
         else:
             eff_parent = None
 
-    if workstream is not None:
-        eff_ws: str | None = normalize_workstream(workstream, field="--workstream")
-        inherit_ws = False
-    else:
-        eff_ws = None
-        inherit_ws = True
-        if eff_parent is None:
-            raw_ws_fallback = (
-                env.get("PORTULA_WORKSTREAM") or env.get("PORTULA_BATON_WORKSTREAM") or ""
-            ).strip()
-            if raw_ws_fallback:
-                try:
-                    eff_ws = normalize_workstream(raw_ws_fallback)
-                except PortulaError:
-                    eff_ws = None
+    eff_baton = normalize_baton_name(baton, field="--baton") if baton is not None else None
+    if eff_baton is None and eff_parent is None:
+        with suppress(PortulaError):
+            eff_baton = normalize_baton_name(env.get("PORTULA_BATON_NAME"))
 
     node = store.upsert_org_node(
         node_id=eff_id,
         role=norm_role,
         source="cli",
         parent_node_id=eff_parent,
-        inherit_parent_workstream=inherit_ws,
-        workstream=eff_ws,
+        inherit_parent_baton=baton is None,
+        baton=eff_baton,
         host=eff_host,
         session_id=eff_sid,
         agent_id=norm_agent_id,
@@ -639,7 +622,7 @@ def org_update(
     parent_node_id: str | None = None,
     clear_parent: bool = False,
     role: str | None = None,
-    workstream: str | None = None,
+    baton: str | None = None,
     now: str | None = None,
 ) -> dict[str, object]:
     """Update an existing org node and return ``portula-org-node-v1``."""
@@ -650,7 +633,7 @@ def org_update(
         parent_node_id=parent_node_id,
         clear_parent=clear_parent,
         role=role,
-        workstream=workstream,
+        baton=baton,
         now=now,
     )
     return {
@@ -699,8 +682,8 @@ def format_org_node_result_text(result: Mapping[str, object]) -> str:
     ]
     if node.get("parent_node_id"):
         bits.append(f"parent={node['parent_node_id']}")
-    if node.get("workstream"):
-        bits.append(f"workstream={node['workstream']}")
+    if node.get("baton"):
+        bits.append(f"baton={node['baton']}")
     if node.get("host"):
         bits.append(f"host={node['host']}")
     if node.get("label"):

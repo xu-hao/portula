@@ -23,7 +23,7 @@ from .coord import (
     load_env_snapshot,
     old_store_notices,
     resolve_tmux_target,
-    resolve_workstream,
+    resolve_baton_name,
     run_coord_loop,
 )
 from .files import refuse_symlink
@@ -44,15 +44,17 @@ from .org import (
 from .state import expand_home
 from .store import BatonStore
 from .validation import (
+    COORDINATOR_ROLES,
+    DEFAULT_BATON_NAME,
     HOSTS,
     ORG_FORMATS,
     ORG_NODE_STATUSES,
     ROLES,
     PortulaError,
-    normalize_workstream,
+    normalize_baton_name,
 )
 
-_WORKSTREAM_HELP = "Workstream name (default: this coordinator's own, else the repository's name)."
+_NAME_HELP = f"Baton name (default: this coordinator's own, else {DEFAULT_BATON_NAME})."
 
 
 def _make_common_parent() -> argparse.ArgumentParser:
@@ -91,10 +93,10 @@ def _make_common_parent() -> argparse.ArgumentParser:
 def _make_org_tree_parent() -> argparse.ArgumentParser:
     parent = argparse.ArgumentParser(add_help=False)
     parent.add_argument(
-        "--workstream",
-        dest="workstream",
+        "--baton",
+        dest="baton",
         default=argparse.SUPPRESS,
-        help="Scope the org hierarchy to this workstream's subtree.",
+        help="Scope the org hierarchy to this baton's subtree.",
     )
     parent.add_argument(
         "--all",
@@ -168,15 +170,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     coord_parser.add_argument("--host", choices=HOSTS, default=None, help="Explicit host to launch.")
     coord_parser.add_argument(
-        "--workstream",
+        "--name",
         default=None,
-        help=_WORKSTREAM_HELP,
+        help=_NAME_HELP,
     )
     coord_parser.add_argument(
         "--parent",
         default=None,
-        metavar="WORKSTREAM",
-        help="Optional parent workstream name in a multi-layer hierarchy.",
+        metavar="BATON",
+        help="Optional parent baton name in a multi-layer hierarchy.",
+    )
+    coord_parser.add_argument(
+        "--role",
+        default=None,
+        help="Role of a new baton (" + ", ".join(COORDINATOR_ROLES) + "); default: "
+        "portfolio-coordinator, or one layer below --parent.",
     )
     coord_parser.add_argument("--prompt", default=None, help="Optional initial prompt for a new baton.")
     coord_parser.add_argument(
@@ -189,7 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-new",
         action="store_true",
         default=False,
-        help="Override any existing active/pending baton for this workstream.",
+        help="Override any existing active/pending baton of this name.",
     )
 
     # portula attach
@@ -199,9 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Attach to the coordinator tmux session, recreating it from the persisted baton if needed.",
     )
     attach_parser.add_argument(
-        "--workstream",
+        "--name",
         default=None,
-        help=_WORKSTREAM_HELP,
+        help=_NAME_HELP,
     )
     attach_parser.add_argument(
         "--no-loop",
@@ -218,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # portula _coord-run (internal: the coordinator loop executed inside the tmux pane)
     coord_run_parser = subparsers.add_parser("_coord-run", parents=[common])
-    coord_run_parser.add_argument("--workstream", default=None)
+    coord_run_parser.add_argument("--name", default=None)
     coord_run_parser.add_argument("--no-loop", action="store_true", default=False)
     coord_run_parser.add_argument("--tmux-socket", default=None)
     coord_run_parser.add_argument("--tmux-session", default=None)
@@ -229,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     handoff_parser = subparsers.add_parser(
         "handoff",
         parents=[common],
-        help="Check quota thresholds, transfer the coordinator baton, or release a workstream.",
+        help="Check quota thresholds, transfer the coordinator baton, or release it.",
     )
     handoff_mode = handoff_parser.add_mutually_exclusive_group(required=True)
     handoff_mode.add_argument(
@@ -242,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--release",
         action="store_true",
         default=False,
-        help="Release the active coordinator baton when finishing a workstream.",
+        help="Release the active coordinator baton when its work is finished.",
     )
     handoff_mode.add_argument(
         "--to",
@@ -257,9 +265,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically transfer the baton when active host credit is low and a target meets hysteresis.",
     )
     handoff_parser.add_argument(
-        "--workstream",
+        "--name",
         default=None,
-        help=_WORKSTREAM_HELP,
+        help=_NAME_HELP,
     )
     prompt_group = handoff_parser.add_mutually_exclusive_group()
     prompt_group.add_argument("--prompt", default=None, help="Short successor prompt text.")
@@ -305,7 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     org_parser.set_defaults(
         org_command=None,
-        workstream=None,
+        baton=None,
         include_all=False,
         org_format=None,
         width=None,
@@ -333,13 +341,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="parent_node_id",
         default=None,
         metavar="NODE_ID",
-        help="Parent node ID (default: PORTULA_PARENT_NODE, else ws:<workstream> when managed).",
+        help="Parent node ID (default: PORTULA_PARENT_NODE, else baton:<name> when managed).",
     )
     org_register_parser.add_argument(
-        "--workstream",
-        dest="workstream",
+        "--baton",
+        dest="baton",
         default=argparse.SUPPRESS,
-        help="Associated workstream name (inherited from parent or environment when omitted).",
+        help="Associated baton name (inherited from parent or environment when omitted).",
     )
     org_register_parser.add_argument("--host", choices=HOSTS, default=None, help="Host client identifier.")
     org_register_parser.add_argument("--session-id", dest="session_id", default=None, metavar="ID", help="Host session ID.")
@@ -356,7 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
     org_update_parser = org_sub.add_parser(
         "update",
         parents=[common],
-        help="Update status, label, parent, role, or workstream on an existing org node.",
+        help="Update status, label, parent, role, or baton on an existing org node.",
     )
     org_update_parser.add_argument("node_id", metavar="NODE_ID", help="Existing org node ID to update.")
     org_update_parser.add_argument("--status", choices=ORG_NODE_STATUSES, default=None, help="Updated node status.")
@@ -377,10 +385,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     org_update_parser.add_argument("--role", default=None, help="Updated role (" + ", ".join(ROLES) + ").")
     org_update_parser.add_argument(
-        "--workstream",
-        dest="workstream",
+        "--baton",
+        dest="baton",
         default=argparse.SUPPRESS,
-        help="Updated workstream name.",
+        help="Updated baton name.",
     )
 
     org_done_parser = org_sub.add_parser(
@@ -401,12 +409,12 @@ def build_parser() -> argparse.ArgumentParser:
     tui_parser = subparsers.add_parser(
         "tui",
         parents=[common],
-        help="Browse the live org chart and the workstream batons in an interactive terminal view.",
+        help="Browse the live org chart and the coordinator batons in an interactive terminal view.",
     )
     tui_parser.add_argument(
-        "--workstream",
+        "--baton",
         default=None,
-        help="Start with the view scoped to this workstream's subtree.",
+        help="Start with the view scoped to this baton's subtree.",
     )
     tui_parser.add_argument(
         "--refresh-interval",
@@ -475,14 +483,15 @@ def _format_session_text(session: Mapping[str, object]) -> str:
 
 def _format_baton_text(baton: Mapping[str, object]) -> str:
     bits = [
-        f"{baton['workstream']}",
+        f"{baton['name']}",
+        f"role={baton['role']}",
         f"gen={baton['generation']}",
         f"host={baton['host']}",
         f"status={baton['status']}",
         f"mode={baton['launch_mode']}",
     ]
-    if baton.get("parent_workstream"):
-        bits.append(f"parent={baton['parent_workstream']}")
+    if baton.get("parent_name"):
+        bits.append(f"parent={baton['parent_name']}")
     if baton["session_id"]:
         bits.append(f"session={baton['session_id']}")
     if baton["pending_prompt"]:
@@ -497,7 +506,7 @@ def _format_status_text(status: Mapping[str, object]) -> str:
     historical_sessions = status["historical_sessions"]
     batons = status["coordinator_batons"]
     handoffs = status["handoffs"]
-    damaged = status["damaged_workstreams"]
+    damaged = status["damaged_batons"]
     assert isinstance(active_sessions, list)
     assert isinstance(historical_sessions, list)
     assert isinstance(batons, list)
@@ -515,7 +524,7 @@ def _format_status_text(status: Mapping[str, object]) -> str:
     else:
         lines.append("  (none)")
     if damaged:
-        lines.append(f"damaged_workstreams ({len(damaged)}):")
+        lines.append(f"damaged_batons ({len(damaged)}):")
         lines.extend(f"  {d['error']}" for d in damaged)
     lines.append(f"active_sessions ({len(active_sessions)}):")
     if active_sessions:
@@ -557,17 +566,17 @@ def _format_attach_exit_text(result: Mapping[str, object]) -> str:
     baton = result.get("baton")
     hint = result.get("attach_hint")
     if baton is None or baton["status"] == "released":
-        return f"Coordinator baton for workstream {result['workstream']!r} is released.\n"
+        return f"Coordinator baton {result['name']!r} is released.\n"
     running = "running" if result.get("session_running") else "stopped"
     return (
-        f"Coordinator baton for workstream {result['workstream']!r} remains {baton['status']} on "
+        f"Coordinator baton {result['name']!r} remains {baton['status']} on "
         f"{baton['host']} (gen={baton['generation']}; tmux session {running}). Re-attach with: {hint}\n"
     )
 
 
 def _format_handoff_check_text(result: Mapping[str, object]) -> str:
     lines = [
-        f"workstream: {result['workstream']} (gen={result['generation']}, host={result['active_host']})",
+        f"baton: {result['name']} (gen={result['generation']}, host={result['active_host']})",
         f"decision: {result['decision']} (should_handoff={str(result['should_handoff']).lower()})",
         f"recommended_target: {result['recommended_target'] or '(none)'}",
         f"cooldown_remaining_seconds: {result['cooldown_remaining_seconds']}",
@@ -596,7 +605,7 @@ def _format_handoff_result_text(result: Mapping[str, object]) -> str:
         assert isinstance(baton, Mapping)
         return (
             f"No handoff performed ({result['status']}); baton remains active on "
-            f"{baton['host']} (workstream={result['workstream']}, gen={baton['generation']}).\n"
+            f"{baton['host']} (baton={result['name']}, gen={baton['generation']}).\n"
         )
     lines = [str(result["instructions"])]
     if result.get("pre_create_skipped_reason"):
@@ -728,7 +737,7 @@ def main(
                 width = validate_mobile_width(args.width) if (fmt == "mobile" or args.width is not None) else 40
                 view = build_org_view(
                     store,
-                    workstream=args.workstream,
+                    baton=args.baton,
                     include_all=bool(args.include_all),
                     now=args.now,
                 )
@@ -750,7 +759,7 @@ def main(
                     role=args.role,
                     node_id=args.node_id,
                     parent_node_id=args.parent_node_id,
-                    workstream=args.workstream,
+                    baton=args.baton,
                     host=args.host,
                     session_id=args.session_id,
                     agent_id=args.agent_id,
@@ -775,7 +784,7 @@ def main(
                     parent_node_id=args.parent_node_id,
                     clear_parent=args.clear_parent,
                     role=args.role,
-                    workstream=args.workstream,
+                    baton=args.baton,
                     now=args.now,
                 )
                 if args.as_json:
@@ -809,8 +818,8 @@ def main(
             if not (math.isfinite(args.refresh_interval) and args.refresh_interval > 0):
                 raise PortulaError("tui: --refresh-interval must be a number of seconds above 0")
             scope = (
-                normalize_workstream(args.workstream, field="--workstream")
-                if args.workstream is not None
+                normalize_baton_name(args.baton, field="--baton")
+                if args.baton is not None
                 else None
             )
             # Textual is imported here only, so that no other command needs it.
@@ -819,21 +828,20 @@ def main(
             return tui.run(
                 store,
                 env=env_map,
-                workstream=scope,
+                baton=scope,
                 refresh_interval=args.refresh_interval,
                 now=args.now,
                 stream=err_stream,
             )
 
-        workstream = resolve_workstream(
-            args.workstream, store=store, config=config, env=env_map, action=args.command
-        )
+        name = resolve_baton_name(args.name, env=env_map)
         if args.command == "coord":
             result = coord_start(
                 store=store,
                 config=config,
-                workstream=workstream,
+                name=name,
                 host=args.host,
+                role=args.role,
                 parent=args.parent,
                 prompt=args.prompt,
                 no_attach=args.no_attach,
@@ -852,7 +860,7 @@ def main(
             result = coord_attach(
                 store=store,
                 config=config,
-                workstream=workstream.name,
+                name=name,
                 no_loop=args.no_loop,
                 print_only=args.as_json or args.print_command,
                 env=env_map,
@@ -870,7 +878,7 @@ def main(
             if args.tmux_socket is not None and args.tmux_session is not None:
                 tmux_target = resolve_tmux_target(
                     state_root=config.roots.state_root,
-                    workstream=workstream.name,
+                    name=name,
                     env=env_map,
                     action="_coord-run",
                 )
@@ -879,7 +887,7 @@ def main(
             result = run_coord_loop(
                 store=store,
                 config=config,
-                workstream=workstream.name,
+                name=name,
                 env=env_map,
                 loop=not args.no_loop,
                 now=args.now,
@@ -908,7 +916,7 @@ def main(
                 result = handoff_check(
                     store=store,
                     config=config,
-                    workstream=workstream.name,
+                    name=name,
                     expected_generation=args.expected_generation,
                     force=args.force,
                     cwd=start_dir,
@@ -937,7 +945,7 @@ def main(
                     )
                 result = handoff_release(
                     store=store,
-                    workstream=workstream.name,
+                    name=name,
                     expected_generation=args.expected_generation,
                     reason=args.reason,
                     env=env_map,
@@ -947,7 +955,7 @@ def main(
                     _write_json(out_stream, result)
                 else:
                     out_stream.write(
-                        f"Released coordinator baton for workstream {result['workstream']!r} "
+                        f"Released coordinator baton {result['name']!r} "
                         f"(gen={result['baton']['generation']}).\n"
                     )
                 return 0
@@ -960,7 +968,7 @@ def main(
             result = handoff_execute(
                 store=store,
                 config=config,
-                workstream=workstream.name,
+                name=name,
                 to_host=args.to,
                 auto=args.auto,
                 prompt=prompt_text,

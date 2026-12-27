@@ -33,9 +33,9 @@ from portula import coord as coord_module
 from portula.cli import main as cli_main
 from portula.config import load_config
 from portula.coord import (
-    TMUX_CONF_TEXT,
     format_status_left,
     resolve_tmux_target,
+    tmux_conf_text,
     tmux_session_name,
     tmux_session_state,
     tmux_session_states,
@@ -99,7 +99,7 @@ with open(CTL / "hosts.jsonl", "a", encoding="utf-8") as fh:
         "term": os.environ.get("TERM"),
         "managed": os.environ.get("PORTULA_COORD_MANAGED"),
         "generation": os.environ.get("PORTULA_BATON_GENERATION"),
-        "workstream": os.environ.get("PORTULA_BATON_WORKSTREAM"),
+        "name": os.environ.get("PORTULA_BATON_NAME"),
     }}) + "\\n")
 print(f"FAKE-HOST {{HOST}} gen={{os.environ.get('PORTULA_BATON_GENERATION')}} ready", flush=True)
 go = CTL / f"{{HOST}}.go"
@@ -110,7 +110,7 @@ go.unlink()
 if command.get("handoff_to"):
     subprocess.run(
         [sys.executable, "-m", "portula", "handoff", "--to", command["handoff_to"],
-         "--workstream", os.environ["PORTULA_BATON_WORKSTREAM"], "--prompt", command["prompt"]],
+         "--name", os.environ["PORTULA_BATON_NAME"], "--prompt", command["prompt"]],
         check=True,
     )
 """
@@ -119,7 +119,7 @@ if command.get("handoff_to"):
 class TmuxHarness:
     """Isolated tmux socket dir, fake hosts, and helpers for one test."""
 
-    def __init__(self, tmp_path: Path, sock_dir: Path, repo_name: str = "demo") -> None:
+    def __init__(self, tmp_path: Path, sock_dir: Path, repo_name: str = "portfolio") -> None:
         self.repo = init_git_repo(tmp_path / repo_name)
         self.ctl = tmp_path / "ctl"
         self.ctl.mkdir()
@@ -234,12 +234,12 @@ class TmuxHarness:
         wait_for(lambda: self.launches(host), what=f"{host} launch in tmux", timeout=timeout)
         return self.launches(host)[0]
 
-    def new_session(self, workstream: str) -> None:
-        """Start a session as another `portula coord` for *workstream* would, with no host in it."""
-        session = tmux_session_name(workstream)
+    def new_session(self, name: str) -> None:
+        """Start a session as another `portula coord` for *name* would, with no host in it."""
+        session = tmux_session_name(name)
         created = self.tmux(
             "new-session", "-d", "-s", session, "--", "sleep", "600", ";",
-            "set-option", "-t", f"={session}:", "@portula-workstream", workstream.encode().hex(),
+            "set-option", "-t", f"={session}:", "@portula-baton", name.encode().hex(),
         )
         assert created.returncode == 0, created.stderr
 
@@ -426,7 +426,7 @@ def test_missing_tmux_fails_closed_before_recording_a_baton(tmp_path: Path) -> N
     env = {"PATH": str(bin_dir), "HOME": str(tmp_path)}
 
     with pytest.raises(PortulaError, match="tmux is required but was not found on PATH"):
-        resolve_tmux_target(state_root=tmp_path, workstream="demo", env=env, action="coord")
+        resolve_tmux_target(state_root=tmp_path, name="demo", env=env, action="coord")
 
     for argv in (
         ["coord", "--host", "codex", "--no-attach"],
@@ -446,7 +446,7 @@ def test_session_names_and_status_text_cannot_break_tmux_targets_or_formats() ->
     assert tmux_session_name("demo") == "portula-demo"
     dotted = tmux_session_name("a.b:c")
     assert dotted.startswith("portula-a_b_c+") and "." not in dotted and ":" not in dotted
-    # However a name is chosen, it cannot equal the session name of another workstream.
+    # However a name is chosen, it cannot equal the session name of another baton.
     assert tmux_session_name(dotted.removeprefix("portula-")) != dotted
     assert dotted == tmux_session_name("a.b:c")
     assert dotted != tmux_session_name("a_b_c") == "portula-a_b_c"
@@ -454,8 +454,8 @@ def test_session_names_and_status_text_cannot_break_tmux_targets_or_formats() ->
         digest = hashlib.sha256(str(state_root.resolve()).encode()).hexdigest()[:12]
         assert tmux_socket_name(state_root) == f"portula-{digest}"
     assert tmux_socket_name(Path("/x/state")) != tmux_socket_name(Path("/y/state"))
-    rendered = format_status_left(repo="r#(touch pwned)", workstream="w#{pane_id}", generation=3, host="agy")
-    assert "ws:w##{pane_id} · r##(touch pwned) · gen:3 · agy" in rendered
+    rendered = format_status_left(repo="r#(touch pwned)", name="w#{pane_id}", generation=3, host="agy")
+    assert "baton:w##{pane_id} · r##(touch pwned) · gen:3 · agy" in rendered
 
 
 @requires_tmux
@@ -482,7 +482,7 @@ def test_canned_tmux_status_detach_reattach_handoff_switch_and_clean_exit(
     pane_target = f"={session}:"
 
     code, out, err = h.cli(
-        "coord", "--workstream", ws, "--host", "codex", "--prompt", "Start work", "--no-attach", "--json"
+        "coord", "--name", ws, "--host", "codex", "--prompt", "Start work", "--no-attach", "--json"
     )
     assert code == 0, err
     started = json.loads(out)
@@ -496,7 +496,7 @@ def test_canned_tmux_status_detach_reattach_handoff_switch_and_clean_exit(
     assert isinstance(first, list)
     codex = first[0]
     assert (codex["host"], codex["argv"], codex["generation"]) == ("codex", ["Start work"], "1")
-    assert codex["managed"] == "1" and codex["workstream"] == ws
+    assert codex["managed"] == "1" and codex["name"] == ws
     assert codex["term"] == "tmux-256color"
 
     # Isolated server options from the generated config.
@@ -515,12 +515,12 @@ def test_canned_tmux_status_detach_reattach_handoff_switch_and_clean_exit(
     def status_left() -> str:
         return h.tmux("display-message", "-p", "-t", pane_target, "#{T:status-left}").stdout
 
-    # '#' in repo/workstream renders literally (escaped), never as a tmux format.
-    wait_for(lambda: "ws:e2e#1.x · demo#repo · gen:1 · codex" in status_left(), what="gen 1 status")
+    # '#' in repo/baton renders literally (escaped), never as a tmux format.
+    wait_for(lambda: "baton:e2e#1.x · portfolio-coord · demo#repo · gen:1 · codex" in status_left(), what="gen 1 status")
 
     # Attach on a real pty from inside an outer tmux (TMUX set), then detach with Ctrl+] d.
     h.env["TMUX"] = "/tmp/outer-tmux-socket,1,0"
-    client = PtyClient(h, "attach", "--workstream", ws)
+    client = PtyClient(h, "attach", "--name", ws)
     try:
         wait_for(lambda: h.tmux("list-clients").stdout.strip(), what="client attach")
         client.send(b"\x1d")
@@ -540,7 +540,7 @@ def test_canned_tmux_status_detach_reattach_handoff_switch_and_clean_exit(
     assert agy[0]["argv"] == ["-i=Successor prompt"]
     assert agy[0]["generation"] == "2"
     assert agy[0]["pane"] == codex["pane"]
-    wait_for(lambda: "ws:e2e#1.x · demo#repo · gen:2 · agy" in status_left(), what="gen 2 status")
+    wait_for(lambda: "baton:e2e#1.x · portfolio-coord · demo#repo · gen:2 · agy" in status_left(), what="gen 2 status")
 
     # agy exits without a handoff (like /exit): the loop exits 0 and the session closes.
     h.release("agy")
@@ -548,7 +548,7 @@ def test_canned_tmux_status_detach_reattach_handoff_switch_and_clean_exit(
     wait_for(lambda: not h.server_running(), what="server exit")
 
     # `portula attach` recreates the session from the persisted active baton and resumes agy.
-    client = PtyClient(h, "attach", "--workstream", ws)
+    client = PtyClient(h, "attach", "--name", ws)
     try:
         relaunch = wait_for(lambda: h.hosts()[2:], what="agy relaunch on attach")
         assert isinstance(relaunch, list)
@@ -576,9 +576,9 @@ def test_force_new_kills_prior_session_and_release_closes_cleanly(harness: TmuxH
     claude = wait_for(lambda: [x for x in h.hosts() if x["host"] == "claude"], what="claude launch")
     assert isinstance(claude, list)
     argv = claude[0]["argv"]
-    assert argv[0] == "--session-id" and argv[2:] == ["-n", "portula coord (demo · gen 2)"]
+    assert argv[0] == "--session-id" and argv[2:] == ["-n", "portula coord (portfolio · gen 2)"]
     wait_for(lambda: not _pid_alive(old_pid), what="old host killed")
-    assert h.tmux("list-sessions", "-F", "#{session_name}").stdout.split() == ["portula-demo"]
+    assert h.tmux("list-sessions", "-F", "#{session_name}").stdout.split() == ["portula-portfolio"]
 
     # Inside the pane, `portula handoff --release` then exit closes the session cleanly.
     code, _, err = h.cli("handoff", "--release")
@@ -593,23 +593,23 @@ def test_force_new_kills_prior_session_and_release_closes_cleanly(harness: TmuxH
 
 
 @requires_tmux
-def test_second_workstream_starts_while_another_runs_in_the_same_repository(
+def test_second_baton_starts_while_another_runs_in_the_same_repository(
     harness: TmuxHarness,
 ) -> None:
     h = harness
-    code, _, err = h.cli("coord", "--workstream", "a", "--host", "codex", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "a", "--host", "codex", "--no-attach")
     assert code == 0, err
     h.wait_for_launch("codex")
 
-    code, out, err = h.cli("coord", "--workstream", "b", "--host", "agy", "--no-attach", "--json")
+    code, out, err = h.cli("coord", "--name", "b", "--host", "agy", "--no-attach", "--json")
     assert code == 0, err
     assert json.loads(out)["tmux"]["started"] is True
     assert h.session_names() == ["portula-a", "portula-b"]
-    assert h.wait_for_launch("agy", timeout=10)["workstream"] == "b"
+    assert h.wait_for_launch("agy", timeout=10)["name"] == "b"
 
 
 @requires_tmux
-def test_one_tmux_call_tells_which_workstreams_have_a_session(harness: TmuxHarness) -> None:
+def test_one_tmux_call_tells_which_batons_have_a_session(harness: TmuxHarness) -> None:
     h = harness
     names = ["a", "b", "never-started"]
     # Before any server runs, and without changing that.
@@ -617,7 +617,7 @@ def test_one_tmux_call_tells_which_workstreams_have_a_session(harness: TmuxHarne
     assert h.tmux("list-sessions").returncode != 0
 
     for name, host in (("a", "codex"), ("b", "agy")):
-        code, _, err = h.cli("coord", "--workstream", name, "--host", host, "--no-attach")
+        code, _, err = h.cli("coord", "--name", name, "--host", host, "--no-attach")
         assert code == 0, err
         h.wait_for_launch(host)
     assert tmux_session_states(h.state_root, names, env=h.env) == {
@@ -625,7 +625,7 @@ def test_one_tmux_call_tells_which_workstreams_have_a_session(harness: TmuxHarne
     }
     for name in ("a", "b"):
         assert tmux_session_states(h.state_root, [name], env=h.env)[name] == tmux_session_state(
-            resolve_tmux_target(state_root=h.state_root, workstream=name, env=h.env, action="test"),
+            resolve_tmux_target(state_root=h.state_root, name=name, env=h.env, action="test"),
             env=h.env,
         )
 
@@ -635,19 +635,19 @@ def test_one_tmux_call_tells_which_workstreams_have_a_session(harness: TmuxHarne
 
 
 @requires_tmux
-def test_session_running_is_false_once_this_workstream_ends_even_if_another_runs(
+def test_session_running_is_false_once_this_baton_ends_even_if_another_runs(
     harness: TmuxHarness,
 ) -> None:
     h = harness
-    code, _, err = h.cli("coord", "--workstream", "a", "--host", "codex", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "a", "--host", "codex", "--no-attach")
     assert code == 0, err
     h.wait_for_launch("codex")
     BatonStore(load_config(start_dir=h.repo, env=h.env).roots).start_baton(
-        start_dir=h.repo, workstream="b", host="agy"
+        start_dir=h.repo, name="b", host="agy"
     )
     h.new_session("b")
 
-    client = PtyClient(h, "attach", "--workstream", "b")
+    client = PtyClient(h, "attach", "--name", "b")
     try:
         wait_for(
             lambda: h.tmux("list-clients", "-F", "#{session_name}").stdout.split() == ["portula-b"],
@@ -663,17 +663,17 @@ def test_session_running_is_false_once_this_workstream_ends_even_if_another_runs
 
 
 @requires_tmux
-def test_one_workstream_spans_two_repositories_and_a_folder_outside_both(
+def test_one_baton_spans_two_repositories_and_a_folder_outside_both(
     harness: TmuxHarness, tmp_path: Path
 ) -> None:
     h = harness
     other = init_git_repo(tmp_path / "other")
     outside = tmp_path / "outside"
     outside.mkdir()
-    name = ("--workstream", "billing")
+    name = ("--name", "billing")
     code, _, err = h.cli("coord", *name, "--host", "codex", "--no-attach")
     assert code == 0, err
-    code, _, err = h.cli("coord", "--workstream", "docs", "--host", "claude", "--no-attach", cwd=other)
+    code, _, err = h.cli("coord", "--name", "docs", "--host", "claude", "--no-attach", cwd=other)
     assert code == 0, err
     docs = h.wait_for_launch("claude")
     assert h.wait_for_launch("codex")["cwd"] == str(h.repo)
@@ -686,7 +686,7 @@ def test_one_workstream_spans_two_repositories_and_a_folder_outside_both(
     assert (json.loads(out)["action"], json.loads(out)["tmux"]["started"]) == ("reattach", False)
     code, out, err = h.cli("status", "--json", cwd=outside)
     assert code == 0, err
-    assert [b["workstream"] for b in json.loads(out)["coordinator_batons"]] == ["billing", "docs"]
+    assert [b["name"] for b in json.loads(out)["coordinator_batons"]] == ["billing", "docs"]
 
     # A handoff from outside both: the successor runs in the same pane and the same folder.
     code, _, err = h.cli("handoff", "--to", "agy", "--prompt", "Next", *name, cwd=outside)
@@ -695,7 +695,7 @@ def test_one_workstream_spans_two_repositories_and_a_folder_outside_both(
     agy = h.wait_for_launch("agy")
     assert (agy["cwd"], agy["argv"], agy["generation"]) == (str(h.repo), ["-i=Next"], "2")
     left = h.tmux("display-message", "-p", "-t", "=portula-billing:", "#{T:status-left}").stdout
-    assert "ws:billing · demo · gen:2 · agy" in left
+    assert "baton:billing · portfolio-coord · demo · gen:2 · agy" in left
 
     # Recreated by `attach` from the other repository, it still starts in the first.
     h.release("agy")
@@ -704,7 +704,7 @@ def test_one_workstream_spans_two_repositories_and_a_folder_outside_both(
     try:
         wait_for(lambda: len(h.launches("agy")) == 2, what="agy relaunch")
         assert h.launches("agy")[1]["cwd"] == str(h.repo)
-        assert h.launches("claude") == [docs], "the other workstream was touched"
+        assert h.launches("claude") == [docs], "the other baton was touched"
         h.release("agy")
         assert client.wait() == 0
     finally:
@@ -719,7 +719,7 @@ def test_a_start_folder_deleted_while_running_keeps_the_successor_prompt(
     h = harness
     start = tmp_path / "start"
     start.mkdir()
-    name = ("--workstream", "billing")
+    name = ("--name", "billing")
     code, _, err = h.cli("coord", *name, "--host", "codex", "--no-attach", cwd=start)
     assert code == 0, err
     h.wait_for_launch("codex")
@@ -764,7 +764,7 @@ def test_caller_secrets_reach_the_host_but_not_the_tmux_server_argv_or_state_dir
     # The server forked from the `new-session` client and keeps that argv for its lifetime.
     assert argv_contains(server_pid, "new-session")
     assert not argv_contains(server_pid, canary), "secret value is in the tmux server's argv"
-    pane_pid = h.tmux("display-message", "-p", "-t", "=portula-demo:", "#{pane_pid}").stdout.strip()
+    pane_pid = h.tmux("display-message", "-p", "-t", "=portula-portfolio:", "#{pane_pid}").stdout.strip()
     assert not argv_contains(pane_pid, canary), "secret value is in the pane process's argv"
 
     assert list(h.state_root.glob(".coord-env*")) == []
@@ -791,31 +791,31 @@ def test_environment_values_that_tmux_argv_cannot_carry_reach_the_host_intact(
 
 
 @requires_tmux
-def test_second_workstream_gets_its_own_callers_environment_not_the_servers(
+def test_second_baton_gets_its_own_callers_environment_not_the_servers(
     harness: TmuxHarness,
 ) -> None:
     h = harness
     h.env.update({"FIRST_ONLY": "from-a", "SHARED": "a"})
-    code, _, err = h.cli("coord", "--workstream", "a", "--host", "codex", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "a", "--host", "codex", "--no-attach")
     assert code == 0, err
     assert h.wait_for_launch("codex")["env"] == {"FIRST_ONLY": "from-a", "SHARED": "a"}
 
     del h.env["FIRST_ONLY"]
     h.env.update({"SECOND_ONLY": "from-b", "SHARED": "b"})
-    code, _, err = h.cli("coord", "--workstream", "b", "--host", "agy", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "b", "--host", "agy", "--no-attach")
     assert code == 0, err
     assert h.wait_for_launch("agy", timeout=10)["env"] == {"SECOND_ONLY": "from-b", "SHARED": "b"}
 
 
 @requires_tmux
-def test_second_workstream_can_import_portula_from_its_own_callers_pythonpath(
+def test_second_baton_can_import_portula_from_its_own_callers_pythonpath(
     harness: TmuxHarness, tmp_path: Path
 ) -> None:
     h = harness
-    # Start the server with the generated config and no PYTHONPATH, as another workstream would.
+    # Start the server with the generated config and no PYTHONPATH, as another baton would.
     h.env.pop("PYTHONPATH", None)
     conf = tmp_path / "server.conf"
-    conf.write_text(TMUX_CONF_TEXT, encoding="utf-8")
+    conf.write_text(tmux_conf_text(h.state_root), encoding="utf-8")
     started = h.tmux("-f", str(conf), "new-session", "-d", "-s", "portula-a", "--", "sleep", "600")
     assert started.returncode == 0, started.stderr
 
@@ -825,7 +825,7 @@ def test_second_workstream_can_import_portula_from_its_own_callers_pythonpath(
     venv.EnvBuilder(with_pip=False, symlinks=True).create(bare)
     proc = subprocess.run(
         [str(bare / "bin" / "python"), "-m", "portula", "coord",
-         "--workstream", "b", "--host", "agy", "--no-attach"],
+         "--name", "b", "--host", "agy", "--no-attach"],
         cwd=h.repo,
         env={**h.env, "PYTHONPATH": str(SRC)},
         capture_output=True,
@@ -834,7 +834,7 @@ def test_second_workstream_can_import_portula_from_its_own_callers_pythonpath(
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert h.wait_for_launch("agy", timeout=10)["workstream"] == "b"
+    assert h.wait_for_launch("agy", timeout=10)["name"] == "b"
 
 
 # ---------------------------------------------------------------------------
@@ -867,13 +867,13 @@ def test_host_runs_in_the_exact_repository_directory_whatever_its_name(
 
 
 @requires_tmux
-def test_workstream_name_ending_in_a_semicolon_is_not_a_tmux_command_separator(
+def test_baton_name_ending_in_a_semicolon_is_not_a_tmux_command_separator(
     harness: TmuxHarness,
 ) -> None:
     h = harness
-    code, _, err = h.cli("coord", "--workstream", "docs;", "--host", "codex", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "docs;", "--host", "codex", "--no-attach")
     assert code == 0, err
-    assert h.wait_for_launch("codex", timeout=10)["workstream"] == "docs;"
+    assert h.wait_for_launch("codex", timeout=10)["name"] == "docs;"
 
 
 @requires_tmux
@@ -906,7 +906,7 @@ def test_coord_without_no_attach_attaches_this_terminal_to_the_live_host_tui(
     client = PtyClient(h, "coord", "--host", "codex")
     try:
         client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
-        assert h.tmux("list-clients", "-F", "#{session_name}").stdout.split() == ["portula-demo"]
+        assert h.tmux("list-clients", "-F", "#{session_name}").stdout.split() == ["portula-portfolio"]
         assert client.proc.poll() is None
         h.release("codex")
         assert client.wait() == 0
@@ -923,7 +923,7 @@ def test_attached_terminal_follows_a_handoff_to_the_successor_without_detaching(
     client = PtyClient(h, "coord", "--host", "codex")
     try:
         client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
-        client.wait_for_output(status_bar("ws:demo · demo · gen:1 · codex"))
+        client.wait_for_output(status_bar("baton:portfolio · portfolio-coord · demo · gen:1 · codex"))
         before = h.tmux("list-clients", "-F", "#{client_pid} #{client_tty} #{client_created}").stdout
         assert len(before.splitlines()) == 1
         assert "gen:2".encode() not in client.output
@@ -932,7 +932,7 @@ def test_attached_terminal_follows_a_handoff_to_the_successor_without_detaching(
         h.release("codex", handoff_to="agy", prompt="Successor prompt")
 
         client.wait_for_output(b"FAKE-HOST agy gen=2 ready", start=mark)
-        client.wait_for_output(status_bar("ws:demo · demo · gen:2 · agy"), start=mark)
+        client.wait_for_output(status_bar("baton:portfolio · portfolio-coord · demo · gen:2 · agy"), start=mark)
         assert h.wait_for_launch("agy")["argv"] == ["-i=Successor prompt"]
         assert client.proc.poll() is None
         after = h.tmux("list-clients", "-F", "#{client_pid} #{client_tty} #{client_created}").stdout
@@ -998,11 +998,11 @@ os.replace(tmp, {str(result)!r})
 
     def attached() -> bool:
         clients = h.tmux("list-clients", "-F", "#{session_name}").stdout.split()
-        return clients == ["portula-demo"]
+        return clients == ["portula-portfolio"]
 
     wait_for(lambda: attached() or result.exists(), what="nested attach or its failure")
     assert not result.exists(), result.read_text(encoding="utf-8")
-    assert h.tmux("detach-client", "-s", "=portula-demo").returncode == 0
+    assert h.tmux("detach-client", "-s", "=portula-portfolio").returncode == 0
     wait_for(result.exists, what="portula attach to return after detach")
 
     outcome = json.loads(result.read_text(encoding="utf-8"))
@@ -1019,7 +1019,7 @@ def test_stale_env_snapshots_of_an_absent_session_are_swept_on_the_next_start(
     harness: TmuxHarness, tmp_path: Path
 ) -> None:
     h = harness
-    code, _, err = h.cli("coord", "--workstream", "a", "--host", "codex", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "a", "--host", "codex", "--no-attach")
     assert code == 0, err
     h.wait_for_launch("codex")
 
@@ -1033,11 +1033,11 @@ def test_stale_env_snapshots_of_an_absent_session_are_swept_on_the_next_start(
     link = h.state_root / ".coord-env.portula-b.planted1.json"
     link.symlink_to(victim)
 
-    code, _, err = h.cli("coord", "--workstream", "a", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "a", "--no-attach")
     assert code == 0, err
-    assert stale.exists(), "re-attaching another workstream must not sweep this one"
+    assert stale.exists(), "re-attaching another baton must not sweep this one"
 
-    code, _, err = h.cli("coord", "--workstream", "b", "--host", "agy", "--no-attach")
+    code, _, err = h.cli("coord", "--name", "b", "--host", "agy", "--no-attach")
     assert code == 0, err
     h.wait_for_launch("agy")
     assert not stale.exists()
@@ -1084,39 +1084,127 @@ def test_generated_config_options_are_in_effect_on_the_isolated_server(
         assert live.stdout.strip() == "csi-u"
 
 
+def use_state_folder(h: TmuxHarness, name: str) -> None:
+    """Keep the harness's store in a folder called *name*."""
+    parent = Path(h.env["HOME"]) / name
+    h.env["XDG_STATE_HOME"] = str(parent)
+    h.state_root = parent / "portula"
+    h.socket = tmux_socket_name(h.state_root)
+
+
 @requires_tmux
-def test_percent_in_repository_and_workstream_names_renders_literally_in_status_bar(
+@pytest.mark.parametrize("folder", ["state", "my state", "a#b", "a;b", "a'b\"c", "$HOME", "#{pane_id}", "%1\\n"])
+def test_the_org_chart_opens_over_the_coordinator(harness: TmuxHarness, folder: str) -> None:
+    h = harness
+    use_state_folder(h, folder)
+    client = PtyClient(h, "coord", "--name", "billing", "--host", "codex")
+    try:
+        client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
+        h.record_server_pid()
+        bound = h.tmux("list-keys", "-T", "prefix", "o").stdout
+        assert "display-popup" in bound
+        assert "org: Ctrl+] o" in h.tmux("show-options", "-gv", "status-right").stdout
+        client.wait_for_output("org: Ctrl+] o · detach: Ctrl+] d".encode())
+        mark = len(client.output)
+        client.send(b"\x1do")
+        # The chart is that of this store, whatever its folder is called.
+        client.wait_for_output(b"PORTULA", start=mark)
+        client.wait_for_output(b"baton:billing", start=mark)
+        client.send(b"q")
+        assert_popup_closed(h, client)
+        h.release("codex")
+    finally:
+        client.kill()
+
+
+def assert_popup_closed(h: TmuxHarness, client: PtyClient) -> None:
+    """While a popup is open it takes every key, so only a closed one lets the client detach."""
+    def detached() -> bool:
+        if client.proc.poll() is None:
+            client.send(b"\x1dd")
+            time.sleep(0.2)
+        return client.proc.poll() is not None
+
+    wait_for(detached, what="the client to detach")
+    assert client.wait() == 0
+
+
+@requires_tmux
+def test_without_textual_the_popup_shows_the_plain_chart_until_enter(
+    harness: TmuxHarness, tmp_path: Path
+) -> None:
+    h = harness
+    missing = tmp_path / "no-textual" / "textual"
+    missing.mkdir(parents=True)
+    (missing / "__init__.py").write_text("raise ImportError('not installed')\n", encoding="utf-8")
+    h.env["PYTHONPATH"] = f"{missing.parent}{os.pathsep}{h.env['PYTHONPATH']}"
+    client = PtyClient(h, "coord", "--name", "billing", "--host", "codex")
+    try:
+        client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
+        h.record_server_pid()
+        mark = len(client.output)
+        client.send(b"\x1do")
+        client.wait_for_output(b"Press Enter to close", start=mark)
+        assert b"baton:billing" in client.output[mark:]
+        client.send(b"\r")
+        assert_popup_closed(h, client)
+    finally:
+        client.kill()
+
+
+@requires_tmux
+def test_attaching_gives_a_server_that_already_runs_the_org_key(harness: TmuxHarness) -> None:
+    h = harness
+    code, _, err = h.cli("coord", "--name", "billing", "--host", "codex", "--no-attach")
+    assert code == 0, err
+    h.wait_for_launch("codex")
+    # As 0.2.0 configured it.
+    h.tmux("unbind-key", "-T", "prefix", "o")
+    h.tmux("set-option", "-g", "status-right", " detach: Ctrl+] d ")
+    features = h.tmux("show-options", "-s", "terminal-features").stdout
+    client = PtyClient(h, "attach", "--name", "billing")
+    try:
+        client.wait_for_output("org: Ctrl+] o · detach: Ctrl+] d".encode())
+        assert "display-popup" in h.tmux("list-keys", "-T", "prefix", "o").stdout
+        assert h.tmux("show-options", "-s", "terminal-features").stdout == features
+        assert_popup_closed(h, client)
+    finally:
+        client.kill()
+
+
+@requires_tmux
+def test_percent_in_repository_and_baton_names_renders_literally_in_status_bar(
     make_harness: Callable[[str], TmuxHarness],
 ) -> None:
     h = make_harness("app-100%done")
     ws = "ship-%d"
-    code, _, err = h.cli("coord", "--workstream", ws, "--host", "codex", "--no-attach")
+    code, _, err = h.cli("coord", "--name", ws, "--host", "codex", "--no-attach")
     assert code == 0, err
     h.wait_for_launch("codex")
     rendered = h.tmux(
         "display-message", "-p", "-t", f"={tmux_session_name(ws)}:", "#{T:status-left}"
     ).stdout
-    assert "ws:ship-%d · app-100%done · gen:1 · codex" in rendered
+    assert "baton:ship-%d · portfolio-coord · app-100%done · gen:1 · codex" in rendered
 
 
 @requires_tmux
-def test_printed_attach_command_cannot_prefix_match_another_workstream(
+def test_printed_attach_command_cannot_prefix_match_another_baton(
     harness: TmuxHarness,
 ) -> None:
     h = harness
-    code, out, err = h.cli("coord", "--workstream", "release-ops", "--host", "codex", "--no-attach", "--json")
+    code, out, err = h.cli("coord", "--name", "release-ops", "--host", "codex", "--no-attach", "--json")
     assert code == 0, err
     h.wait_for_launch("codex")
     assert json.loads(out)["tmux"]["attach_argv"][-2:] == ["-t", "=portula-release-ops"]
-    # A workstream with a baton but no running session, whose name prefixes the running one.
+    # A baton with a baton but no running session, whose name prefixes the running one.
     BatonStore(load_config(start_dir=h.repo, env=h.env).roots).start_baton(
-        start_dir=h.repo, workstream="release", host="agy"
+        start_dir=h.repo, name="release", host="agy"
     )
 
-    code, out, err = h.cli("attach", "--workstream", "release", "--print-command", "--json")
+    code, out, err = h.cli("attach", "--name", "release", "--print-command", "--json")
     assert code == 0, err
     info = json.loads(out)
-    code, text, err = h.cli("attach", "--workstream", "release", "--print-command")
+    code, text, err = h.cli("attach", "--name", "release", "--print-command")
     assert code == 0, err
     for argv in (info["argv"], info["tmux"]["attach_argv"], shlex.split(info["command"]), shlex.split(text)):
         assert argv == ["tmux", "-L", h.socket, "attach-session", "-t", "=portula-release"]
@@ -1129,45 +1217,73 @@ COLLIDING = ("a.b", "a_b-" + hashlib.sha256(b"a.b").hexdigest()[:8])
 
 @requires_tmux
 @pytest.mark.parametrize("names", [COLLIDING, COLLIDING[::-1]], ids=["dotted-first", "dotted-second"])
-def test_workstreams_whose_names_look_alike_never_touch_each_other(
+def test_batons_whose_names_look_alike_never_touch_each_other(
     harness: TmuxHarness, names: tuple[str, str]
 ) -> None:
     h = harness
     first, second = names
-    start = ("coord", "--host", "codex", "--no-attach", "--json", "--workstream")
+    start = ("coord", "--host", "codex", "--no-attach", "--json", "--name")
     code, _, err = h.cli(*start, first)
     assert code == 0, err
     pid = h.wait_for_launch("codex")["pid"]
-    for argv in ((*start, second), (*start, second, "--force-new"), ("handoff", "--release", "--workstream", second)):
+    for argv in ((*start, second), (*start, second, "--force-new"), ("handoff", "--release", "--name", second)):
         code, out, err = h.cli(*argv)
         assert code == 0, err
         assert _process_start_time(pid) is not None
     assert h.session_names() == sorted(map(tmux_session_name, names))
-    workstreams = [x["workstream"] for x in h.hosts()]
-    assert workstreams.count(first) == 1
+    batons = [x["name"] for x in h.hosts()]
+    assert batons.count(first) == 1
 
 
 @requires_tmux
-@pytest.mark.parametrize("tag", [None, "other"], ids=["untagged", "other-workstream"])
+@pytest.mark.parametrize("tag", [None, "other"], ids=["untagged", "other-baton"])
 def test_a_session_of_unknown_origin_is_neither_killed_nor_attached(harness: TmuxHarness, tag: str | None) -> None:
     h = harness
-    created = h.tmux("new-session", "-d", "-s", "portula-demo", "-P", "-F", "#{pane_pid}", "--", "sleep", "600")
+    created = h.tmux("new-session", "-d", "-s", "portula-portfolio", "-P", "-F", "#{pane_pid}", "--", "sleep", "600")
     assert created.returncode == 0, created.stderr
     if tag is not None:
-        h.tmux("set-option", "-t", "=portula-demo:", "@portula-workstream", tag.encode().hex())
+        h.tmux("set-option", "-t", "=portula-portfolio:", "@portula-baton", tag.encode().hex())
     h.record_server_pid()
     pid = int(created.stdout)
     for argv in (["coord", "--host", "codex", "--no-attach"], ["coord", "--host", "codex", "--force-new", "--no-attach"]):
         code, _, err = h.cli(*argv)
         assert code == 1
-        assert "session 'portula-demo'" in err and "was not started for workstream 'demo'" in err
+        assert "session 'portula-portfolio'" in err and "was not started for baton 'portfolio'" in err
     store = BatonStore(load_config(start_dir=h.repo, env=h.env).roots)
     assert store.list_batons() == []
-    store.start_baton(workstream="demo", host="codex", start_dir=h.repo)
-    code, _, err = h.cli("attach", "--workstream", "demo")
+    store.start_baton(name="portfolio", host="codex", start_dir=h.repo)
+    code, _, err = h.cli("attach", "--name", "portfolio")
     assert code == 1 and "was left alone" in err
     assert _process_start_time(pid) is not None
     assert h.hosts() == []
+
+
+@requires_tmux
+@pytest.mark.parametrize("tagged", [True, False], ids=["tag", "command"])
+def test_a_session_that_an_earlier_release_started_is_recognised(harness: TmuxHarness, tagged: bool) -> None:
+    """0.2.0 tagged a session with `@portula-workstream`; its loop names `--workstream`."""
+    h = harness
+    claim_state_root(h)
+    store = BatonStore(load_config(start_dir=h.repo, env=h.env).roots)
+    for name, named in (("own", "own"), ("taken", "own")):
+        store.start_baton(name=name, host="codex", start_dir=h.repo)
+        command = ["sleep", "600"] if tagged else [
+            sys.executable, "-c", "import time; time.sleep(600)", "_coord-run", "--workstream", named,
+        ]
+        created = h.tmux("new-session", "-d", "-s", f"portula-{name}", "--", *command)
+        assert created.returncode == 0, created.stderr
+        if tagged:
+            h.tmux("set-option", "-t", f"=portula-{name}:", "@portula-workstream", named.encode().hex())
+    code, out, err = h.cli("coord", "--name", "own", "--no-attach", "--json")
+    assert code == 0, err
+    assert json.loads(out)["tmux"]["started"] is False
+    code, _, err = h.cli("coord", "--name", "taken", "--no-attach")
+    assert code == 1 and "was not started for baton 'taken'" in err
+
+    code, out, err = h.cli("coord", "--name", "own", "--host", "agy", "--force-new", "--no-attach", "--json")
+    assert code == 0, err
+    assert json.loads(out)["tmux"]["started"] is True
+    assert h.wait_for_launch("agy")["name"] == "own"
 
 
 @requires_tmux
@@ -1177,25 +1293,25 @@ def test_a_session_that_0_1_0_started_is_reused_and_replaced_under_its_old_name(
     claim_state_root(h)
     store = BatonStore(load_config(start_dir=h.repo, env=h.env).roots)
     name, old_session = COLLIDING[0], f"portula-{COLLIDING[1]}"
-    store.start_baton(workstream=name, host="codex", start_dir=h.repo)
-    # 0.1.0 did not tag its sessions; the loop in the pane names the workstream.
+    store.start_baton(name=name, host="codex", start_dir=h.repo)
+    # 0.1.0 did not tag its sessions; the loop in the pane names the baton.
     created = h.tmux(
         "new-session", "-d", "-s", old_session, "--",
-        sys.executable, "-c", "import time; time.sleep(600)", "_coord-run", "--workstream", name,
+        sys.executable, "-c", "import time; time.sleep(600)", "_coord-run", "--name", name,
     )
     assert created.returncode == 0, created.stderr
-    code, out, err = h.cli("coord", "--workstream", name, "--no-attach", "--json")
+    code, out, err = h.cli("coord", "--name", name, "--no-attach", "--json")
     assert code == 0, err
     tmux = json.loads(out)["tmux"]
     assert (tmux["session"], tmux["started"]) == (old_session, False)
     assert h.hosts() == []
-    # A workstream that now has that name is refused rather than mixed up with it.
-    code, _, err = h.cli("coord", "--workstream", COLLIDING[1], "--host", "codex", "--no-attach")
+    # A baton that now has that name is refused rather than mixed up with it.
+    code, _, err = h.cli("coord", "--name", COLLIDING[1], "--host", "codex", "--no-attach")
     assert code == 1 and "was left alone" in err
 
-    code, out, err = h.cli("coord", "--workstream", name, "--host", "codex", "--force-new", "--no-attach", "--json")
+    code, out, err = h.cli("coord", "--name", name, "--host", "codex", "--force-new", "--no-attach", "--json")
     assert code == 0, err
-    assert h.wait_for_launch("codex")["workstream"] == name
+    assert h.wait_for_launch("codex")["name"] == name
     assert len(h.session_names()) == 1
 
 
@@ -1219,7 +1335,7 @@ def test_force_new_stops_the_old_loop_before_the_new_baton_is_visible(
     def start_baton_then_let_the_old_host_exit(self: BatonStore, **kwargs: object) -> object:
         result = real_start_baton(self, **kwargs)
         # Generation 2 is now committed and visible to any loop that is still running.
-        alive = h.tmux("has-session", "-t", "=portula-demo").returncode == 0
+        alive = h.tmux("has-session", "-t", "=portula-portfolio").returncode == 0
         observed["old_session_alive_after_commit"] = alive
         if alive:
             # Widen the race deterministically: the old host exits right now, so a surviving
@@ -1233,7 +1349,7 @@ def test_force_new_stops_the_old_loop_before_the_new_baton_is_visible(
     assert code == 0, err
 
     def launch_in_the_surviving_session() -> dict[str, object] | None:
-        pane_pid = h.tmux("display-message", "-p", "-t", "=portula-demo:", "#{pane_pid}").stdout.strip()
+        pane_pid = h.tmux("display-message", "-p", "-t", "=portula-portfolio:", "#{pane_pid}").stdout.strip()
         return next((x for x in h.launches("agy") if str(x["ppid"]) == pane_pid), None)
 
     survivor = wait_for(launch_in_the_surviving_session, what="successor in the surviving session")
@@ -1249,9 +1365,9 @@ def test_force_new_stops_the_old_loop_before_the_new_baton_is_visible(
 
 
 @contextlib.contextmanager
-def hold_session_start_lock(state_root: Path, workstream: str = "demo") -> Iterator[Callable[[], None]]:
+def hold_session_start_lock(state_root: Path, name: str = "portfolio") -> Iterator[Callable[[], None]]:
     """Hold the session-start lock on an independent fd; yield an idempotent release."""
-    fd = os.open(state_root / f"coord-start.portula-{workstream}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(state_root / f"coord-start.portula-{name}.lock", os.O_CREAT | os.O_RDWR, 0o600)
     held = True
 
     def release() -> None:
@@ -1323,7 +1439,7 @@ def test_session_start_waits_for_the_lock_before_sweeping_or_starting(
 
     with hold_session_start_lock(h.state_root, "b") as release:
         monkeypatch.setattr(fcntl, "flock", observing_flock)
-        call = CliThread(h, "coord", "--workstream", "b", "--host", "agy", "--no-attach", "--json")
+        call = CliThread(h, "coord", "--name", "b", "--host", "agy", "--no-attach", "--json")
         try:
             wait_for(
                 lambda: contended.is_set() or not call.thread.is_alive(),
@@ -1337,7 +1453,7 @@ def test_session_start_waits_for_the_lock_before_sweeping_or_starting(
             assert h.hosts() == []
             if started_by_holder:
                 BatonStore(load_config(start_dir=h.repo, env=h.env).roots).start_baton(
-                    workstream="b", start_dir=h.repo, host="agy"
+                    name="b", start_dir=h.repo, host="agy"
                 )
                 h.new_session("b")
         finally:
@@ -1361,7 +1477,7 @@ def test_session_start_fails_with_a_clear_error_when_the_lock_stays_held(
 ) -> None:
     h = harness
     claim_state_root(h)
-    snapshot = h.state_root / ".coord-env.portula-demo.pending1.json"
+    snapshot = h.state_root / ".coord-env.portula-portfolio.pending1.json"
     snapshot.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(coord_module, "SESSION_START_LOCK_TIMEOUT", 0.3, raising=False)
 
@@ -1374,7 +1490,7 @@ def test_session_start_fails_with_a_clear_error_when_the_lock_stays_held(
             call.thread.join(20)
         assert code == 1
         assert "timed out after 0.3s waiting for the session-start lock" in err
-        assert str(h.state_root / "coord-start.portula-demo.lock") in err
+        assert str(h.state_root / "coord-start.portula-portfolio.lock") in err
         assert snapshot.exists()
         assert not h.server_running()
         assert h.hosts() == []
@@ -1400,7 +1516,7 @@ def test_attach_to_a_running_session_does_not_wait_for_the_session_start_lock(
         try:
             code, out, err = printed.finish(timeout=10)
             assert code == 0, err
-            assert "attach-session -t =portula-demo" in out
+            assert "attach-session -t =portula-portfolio" in out
             code, out, err = reattach.finish(timeout=10)
             assert code == 0, err
             assert json.loads(out)["tmux"]["started"] is False
@@ -1412,7 +1528,7 @@ def test_attach_to_a_running_session_does_not_wait_for_the_session_start_lock(
         try:
             # Well under the lock timeout, so a client that waits for the lock cannot pass.
             wait_for(
-                lambda: h.tmux("list-clients", "-F", "#{session_name}").stdout.split() == ["portula-demo"],
+                lambda: h.tmux("list-clients", "-F", "#{session_name}").stdout.split() == ["portula-portfolio"],
                 what="portula attach to reach the running session while the lock is held",
                 timeout=10,
             )

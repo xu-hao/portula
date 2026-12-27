@@ -1,6 +1,6 @@
-"""The state matrix of workstreams that are shared by every folder of one user.
+"""The state matrix of batons that are shared by every folder of one user.
 
-Rows: where a command runs, which workstream it names, what state the baton and its start folder
+Rows: where a command runs, which baton it names, what state the baton and its start folder
 are in, what 0.1.0 left behind, and where the state directory is. tmux and the hosts are stubs;
 ``test_coord_tmux.py`` runs the same flows on a real isolated server.
 """
@@ -82,7 +82,7 @@ class World:
 
     def batons(self) -> dict[str, dict]:
         status = self.ok(self.outside, "status")
-        return {b["workstream"]: b for b in status["coordinator_batons"]}
+        return {b["name"]: b for b in status["coordinator_batons"]}
 
 
 @pytest.fixture
@@ -124,21 +124,21 @@ def quota_env(tmp_path: Path) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("folder", FOLDERS)
-def test_a_named_workstream_is_the_same_from_every_folder(
+def test_a_named_baton_is_the_same_from_every_folder(
     world: World, tmp_path: Path, fake_tmux_bin: Path, folder: str  # noqa: F811
 ) -> None:
     cwd = world.folders[folder]
     quota = quota_env(tmp_path)
-    started = world.start(world.app, "--workstream", "billing", "--prompt", "Go")
+    started = world.start(world.app, "--name", "billing", "--prompt", "Go")
     assert started["baton"]["start_dir"] == str(world.app)
-    name = ("--workstream", "billing")
+    name = ("--name", "billing")
 
     again = world.ok(cwd, "coord", *name, "--no-attach")
     assert (again["action"], again["baton"]) == ("reattach", started["baton"])
     assert again["tmux"]["socket"] == started["tmux"]["socket"]
-    assert again["attach_hint"] == "portula attach --workstream billing"
+    assert again["attach_hint"] == "portula attach --name billing"
     assert world.ok(cwd, "attach", *name)["argv"] == started["tmux"]["attach_argv"]
-    assert [b["workstream"] for b in world.ok(cwd, "status")["coordinator_batons"]] == ["billing"]
+    assert [b["name"] for b in world.ok(cwd, "status")["coordinator_batons"]] == ["billing"]
 
     check = world.ok(cwd, "handoff", "--check", *name, env=quota)
     assert (check["active_host"], check["recommended_target"]) == ("codex", "agy")
@@ -149,7 +149,7 @@ def test_a_named_workstream_is_the_same_from_every_folder(
     code, _, err = run_cli(["attach", *name], cwd=cwd)
     assert code == 0, err
 
-    # Every session, including the successors', starts where the workstream did.
+    # Every session, including the successors', starts where the baton did.
     assert set(pane_folders(fake_tmux_bin)) == {str(world.app)}
     assert world.batons()["billing"]["start_dir"] == str(world.app)
     world.ok(cwd, "handoff", "--release", *name)
@@ -159,7 +159,7 @@ def test_a_named_workstream_is_the_same_from_every_folder(
 @pytest.mark.parametrize("folder", FOLDERS)
 def test_hooks_find_the_coordinator_from_every_folder(world: World, tmp_path: Path, folder: str) -> None:
     cwd = world.folders[folder]
-    baton = world.start(world.app, "--workstream", "billing", host="agy")
+    baton = world.start(world.app, "--name", "billing", host="agy")
     env = baton["attach_plan"]["env"]
     for event, steps in (("session-start", 1), ("pre-invocation", 1)):
         payload = {"conversationId": "a-1", "invocationNum": 0, "cwd": str(cwd)}
@@ -168,17 +168,17 @@ def test_hooks_find_the_coordinator_from_every_folder(world: World, tmp_path: Pa
         )
         assert (code, err) == (0, "")
         assert len(json.loads(out)["injectSteps"]) == steps
-        assert "workstream=billing" in out
+        assert "baton=billing" in out
     assert [s["session_id"] for s in world.ok(cwd, "status")["active_sessions"]] == ["a-1"]
 
 
 def test_attach_works_from_a_symlinked_folder_but_a_new_baton_is_refused_there(world: World) -> None:
     link = world.outside / "link"
     link.symlink_to(world.app)
-    world.start(world.app, "--workstream", "billing")
-    assert world.ok(link, "attach", "--workstream", "billing")["workstream"] == "billing"
-    assert "refusing symlink" in world.fail(link, "attach")
-    assert "refusing symlink" in world.fail(link, "coord", "--workstream", "new", "--host", "codex")
+    world.start(world.app, "--name", "billing")
+    assert world.ok(link, "attach", "--name", "billing")["name"] == "billing"
+    for name in ((), ("--name", "new")):
+        assert "refusing symlink" in world.fail(link, "coord", *name, "--host", "codex")
 
 
 def test_a_deleted_current_folder_is_a_clear_error(world: World, tmp_path: Path) -> None:
@@ -197,17 +197,96 @@ def test_a_command_that_fails_before_anything_is_recorded_leaves_a_readable_stor
     assert world.batons() == {}
 
 
-# --- workstream name --------------------------------------------------------------------------
+# --- baton name --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("folder", ["start-repository", "subfolder", "linked-worktree"])
-def test_an_omitted_name_is_the_repository_name_in_all_its_worktrees(world: World, folder: str) -> None:
+@pytest.mark.parametrize("folder", FOLDERS)
+def test_an_omitted_name_is_the_one_global_portfolio_from_every_folder(world: World, folder: str) -> None:
     started = world.start(world.folders[folder])
-    assert started["workstream"] == "app"
+    assert (started["name"], started["baton"]["role"]) == ("portfolio", "portfolio-coordinator")
     assert started["baton"]["start_dir"] == str(world.folders[folder])
-    for other in (world.app, world.worktree):
+    for other in world.folders.values():
+        assert world.ok(other, "coord", "--no-attach")["action"] == "reattach"
         assert world.ok(other, "attach")["baton"] == started["baton"]
-    world.ok(world.app, "handoff", "--release")
+    assert world.ok(world.outside, "handoff", "--check")["name"] == "portfolio"
+    assert world.ok(world.lib, "handoff", "--to", "agy")["baton"]["generation"] == 2
+    assert world.ok(world.twin, "handoff", "--release")["name"] == "portfolio"
+
+
+def test_the_environment_names_the_baton_only_inside_a_managed_coordinator(world: World) -> None:
+    world.start(world.app, "--name", "billing")
+    world.start(world.app)
+    for env, name in (
+        ({"PORTULA_BATON_NAME": "billing"}, "portfolio"),
+        ({"PORTULA_COORD_MANAGED": "1"}, "portfolio"),
+        ({"PORTULA_COORD_MANAGED": "1", "PORTULA_BATON_NAME": "billing"}, "billing"),
+        # What 0.2.0 exported names nothing.
+        ({"PORTULA_COORD_MANAGED": "1", "PORTULA_BATON_WORKSTREAM": "billing"}, "portfolio"),
+    ):
+        assert world.ok(world.lib, "attach", env=env)["name"] == name
+
+
+@pytest.mark.parametrize("command", ["coord", "attach", "handoff --check", "org", "tui", "org update n"])
+def test_the_old_workstream_option_is_gone(world: World, command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, _ = run_cli([*command.split(), "--workstream=x"], cwd=world.app)
+    assert code == 2
+    assert "unrecognized arguments: --workstream" in capsys.readouterr().err
+
+
+# --- roles ------------------------------------------------------------------------------------
+
+
+def test_a_child_baton_is_one_layer_below_its_parent_unless_told_otherwise(world: World) -> None:
+    started = [
+        world.start(world.app, *argv)["baton"]
+        for argv in (
+            (), ("--name", "app", "--parent", "portfolio"), ("--name", "epic", "--parent", "app"),
+            ("--name", "sub", "--parent", "epic"), ("--name", "early", "--parent", "not-started-yet"),
+            ("--name", "alone"), ("--name", "chosen", "--parent", "portfolio", "--role", "epic_coordinator"),
+        )
+    ]
+    assert {b["name"]: b["role"] for b in started} == {
+        "portfolio": "portfolio-coordinator", "app": "project-coordinator", "epic": "epic-coordinator",
+        "sub": "epic-coordinator", "early": "project-coordinator", "alone": "portfolio-coordinator",
+        "chosen": "epic-coordinator",
+    }
+    # The role belongs to the baton: its successors on other hosts keep it.
+    moved = world.ok(world.lib, "handoff", "--name", "epic", "--to", "agy")
+    assert moved["baton"]["role"] == "epic-coordinator"
+    nodes = {n["node_id"]: n["role"] for n in world.ok(world.lib, "org")["nodes"]}
+    assert nodes["baton:epic"] == "epic-coordinator" and nodes["baton:app"] == "project-coordinator"
+
+
+@pytest.mark.parametrize("role", ["workstream-coordinator", "workstream_coordinator", "leaf-worker", "reviewer", "boss"])
+def test_a_baton_refuses_any_role_that_is_not_a_coordinators(world: World, default_root: Path, role: str) -> None:
+    assert "--role: invalid role" in world.fail(world.app, "coord", "--host", "codex", "--no-attach", "--role", role)
+    assert not default_root.exists()
+
+
+def test_a_conflicting_role_needs_force_new(world: World) -> None:
+    first = world.start(world.app, "--name", "billing", "--role", "project-coordinator")
+    name = ("--name", "billing", "--no-attach")
+    assert "its role is project-coordinator: omit --role" in world.fail(
+        world.lib, "coord", *name, "--role", "epic-coordinator"
+    )
+    same = world.ok(world.lib, "coord", *name, "--role", "project-coordinator")
+    assert (same["action"], same["baton"]) == ("reattach", first["baton"])
+    forced = world.start(world.app, "--name", "billing", "--role", "epic-coordinator", "--force-new")
+    assert (forced["baton"]["generation"], forced["baton"]["role"]) == (2, "epic-coordinator")
+
+
+def test_a_coordinator_started_from_a_delegated_session_inherits_none_of_it(world: World) -> None:
+    baton = world.start(world.app, "--name", "billing")["baton"]
+    delegated = {
+        "PORTULA_ROLE": "leaf-worker", "PORTULA_LABEL": "Ticket", "PORTULA_PARENT_NODE": "epic:1",
+        "PORTULA_WORKSTREAM": "x", "PORTULA_BATON_WORKSTREAM": "x", "CODEX_THREAD_ID": "w-1", "KEEP": "1",
+    }
+    child = coord.build_child_env(baton, state_root=Path("/state"), base_env=delegated)
+    assert child == {
+        "KEEP": "1", "PORTULA_COORD_MANAGED": "1", "PORTULA_BATON_NAME": "billing",
+        "PORTULA_BATON_ROLE": "portfolio-coordinator", "PORTULA_BATON_GENERATION": "1",
+        "PORTULA_ROLE": "portfolio-coordinator", "PORTULA_STATE_DIR": "/state", "PORTULA_HOST": "codex",
+    }
 
 
 COMMANDS = {
@@ -220,31 +299,6 @@ COMMANDS = {
 }
 
 
-@pytest.mark.parametrize("command", COMMANDS)
-def test_an_omitted_name_is_refused_outside_a_repository(world: World, command: str) -> None:
-    err = world.fail(world.outside, *COMMANDS[command])
-    assert "not inside a Git repository; pass --workstream NAME" in err
-
-
-@pytest.mark.parametrize("command", COMMANDS)
-@pytest.mark.parametrize("taken_by", ["same-name", "outside"])
-def test_an_omitted_name_taken_by_a_workstream_started_elsewhere_is_refused(
-    world: World, command: str, taken_by: str
-) -> None:
-    started = world.start(world.folders[taken_by], "--workstream", "app")
-    err = world.fail(world.app, *COMMANDS[command])
-    assert "'app' is taken by a workstream started in " + str(world.folders[taken_by]) in err
-    assert "pass --workstream NAME" in err
-    assert world.batons() == {"app": started["baton"]}
-    # Named explicitly, it is that workstream.
-    assert world.ok(world.app, "attach", "--workstream", "app")["baton"] == started["baton"]
-
-
-def test_force_new_does_not_take_an_omitted_name_from_another_repository(world: World) -> None:
-    world.start(world.twin)
-    assert "is taken" in world.fail(world.app, "coord", "--host", "agy", "--force-new", "--no-attach")
-
-
 def test_a_released_name_is_free_for_another_repository(world: World) -> None:
     world.start(world.twin)
     world.ok(world.twin, "handoff", "--release")
@@ -252,12 +306,12 @@ def test_a_released_name_is_free_for_another_repository(world: World) -> None:
     assert (started["baton"]["generation"], started["baton"]["start_dir"]) == (2, str(world.app))
 
 
-def test_a_coordinator_that_omits_the_name_means_its_own_workstream(world: World, tmp_path: Path) -> None:
-    world.start(world.lib)
-    billing = world.start(world.app, "--workstream", "billing")
+def test_a_coordinator_that_omits_the_name_means_its_own_baton(world: World, tmp_path: Path) -> None:
+    world.start(world.lib, "--name", "lib")
+    billing = world.start(world.app, "--name", "billing")
     # It may have moved into another repository, or out of all of them.
     for cwd in (world.lib, world.outside):
-        assert world.ok(cwd, "attach", env=billing["attach_plan"]["env"])["workstream"] == "billing"
+        assert world.ok(cwd, "attach", env=billing["attach_plan"]["env"])["name"] == "billing"
     ((code, _, err),) = Pane(tmp_path).run(
         billing["attach_plan"]["env"], Pane.portula("handoff", "--release"), cwd=world.lib
     )
@@ -269,29 +323,14 @@ def test_a_coordinator_that_omits_the_name_means_its_own_workstream(world: World
 
 def test_names_are_exact_and_get_separate_sessions(world: World) -> None:
     names = ["billing", "Billing", "a.b", "a_b", "a:b", "é", "x;", "#{pid}", "n" * 128]
-    sessions = {world.start(world.app, "--workstream", n)["tmux"]["session"] for n in names}
+    sessions = {world.start(world.app, "--name", n)["tmux"]["session"] for n in names}
     assert len(sessions) == len(names)
     assert set(world.batons()) == set(names)
 
 
 @pytest.mark.parametrize("bad", ["", " ", "a b", "a\tb", "a\nb", "n" * 129])
 def test_invalid_names_are_refused(world: World, bad: str) -> None:
-    assert "workstream" in world.fail(world.app, "coord", "--host", "codex", "--workstream", bad)
-
-
-def test_a_repository_name_that_cannot_be_a_workstream_name_asks_for_one(tmp_path: Path, world: World) -> None:
-    spaced = init_git_repo(tmp_path / "my app")
-    err = world.fail(spaced, "coord", "--host", "codex")
-    assert "the repository name 'my app' cannot be a workstream name; pass --workstream NAME" in err
-    assert world.start(spaced, "--workstream", "mine")["baton"]["start_dir"] == str(spaced)
-
-
-@pytest.mark.parametrize(
-    ("common", "name"),
-    [("/x/app/.git", "app"), ("/x/app.git", "app"), ("/x/app/.bare", "app"), ("/x/s/.git/modules/lib", "lib")],
-)
-def test_repository_name_of_unusual_layouts(common: str, name: str) -> None:
-    assert state.repository_name(Path(common)) == name
+    assert "baton" in world.fail(world.app, "coord", "--host", "codex", "--name", bad)
 
 
 def test_a_repository_git_cannot_read_is_not_mistaken_for_no_repository(world: World, tmp_path: Path) -> None:
@@ -311,11 +350,11 @@ def test_commands_need_an_open_baton(world: World, status: str, command: str) ->
     if status == "released":
         world.start(world.app)
         world.ok(world.app, "handoff", "--release")
-    # An open baton of another workstream is not used in its place.
-    world.start(world.lib)
+    # An open baton of another baton is not used in its place.
+    world.start(world.lib, "--name", "other")
     before = world.batons()
     err = world.fail(world.app, *COMMANDS[command])
-    assert "no active" in err and "workstream 'app'" in err
+    assert "no active" in err and "'portfolio'" in err
     assert world.batons() == before
 
 
@@ -326,11 +365,11 @@ def test_a_missing_start_folder_is_reported_and_nothing_starts_elsewhere(
 ) -> None:
     folder = world.worktree if gone == "removed-worktree" else tmp_path / "start"
     folder.mkdir(exist_ok=True)
-    name = ("--workstream", "billing")
+    name = ("--name", "billing")
     started = world.start(folder, *name, "--prompt", "Keep me")
     store = BatonStore(load_config(start_dir=world.app).roots)
     if status == "active":
-        store.activate_baton(workstream="billing", expected_generation=1, clear_pending_prompt=False)
+        store.activate_baton(name="billing", expected_generation=1, clear_pending_prompt=False)
     if gone == "removed-worktree":
         subprocess.run(["git", "-C", str(world.app), "worktree", "remove", str(folder)], check=True)
     else:
@@ -342,7 +381,7 @@ def test_a_missing_start_folder_is_reported_and_nothing_starts_elsewhere(
 
     for argv in (["coord", "--no-attach"], ["attach"], ["handoff", "--to", "agy"], ["_coord-run"]):
         err = world.fail(world.app, *argv, *name)
-        assert f"the start folder of workstream 'billing' no longer exists or cannot be entered: {folder}" in err
+        assert f"the start folder of baton 'billing' no longer exists or cannot be entered: {folder}" in err
         assert "--force-new" in err
     # Neither the baton nor its prompt was consumed, and no session was started.
     assert world.batons()["billing"] == before
@@ -358,11 +397,11 @@ def test_a_missing_start_folder_is_reported_and_nothing_starts_elsewhere(
     world.ok(world.outside, "handoff", "--release", *name)
 
 
-def test_workstreams_do_not_touch_each_other(world: World) -> None:
+def test_batons_do_not_touch_each_other(world: World) -> None:
     for folder, name in ((world.app, "a"), (world.app, "b"), (world.lib, "c")):
-        world.start(folder, "--workstream", name)
+        world.start(folder, "--name", name)
     before = world.batons()
-    world.ok(world.lib, "handoff", "--to", "agy", "--workstream", "a")
+    world.ok(world.lib, "handoff", "--to", "agy", "--name", "a")
     after = world.batons()
     assert after.pop("a")["generation"] == 2
     before.pop("a")
@@ -373,7 +412,7 @@ def test_concurrent_coord_calls_from_two_repositories_start_one_coordinator(
     world: World, fake_tmux_bin: Path  # noqa: F811
 ) -> None:
     write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
-    argv = [sys.executable, "-m", "portula", "coord", "--workstream", "billing", "--host", "codex",
+    argv = [sys.executable, "-m", "portula", "coord", "--name", "billing", "--host", "codex",
             "--no-attach", "--json"]
     procs = [
         subprocess.Popen(
@@ -389,98 +428,82 @@ def test_concurrent_coord_calls_from_two_repositories_start_one_coordinator(
     assert world.batons()["billing"]["generation"] == 1
 
 
-def test_concurrent_coord_calls_in_repositories_of_the_same_name_do_not_merge(world: World) -> None:
-    with ThreadPoolExecutor(2) as pool:
-        results = list(
-            pool.map(
-                lambda f: run_cli(["coord", "--host", "codex", "--no-attach"], cwd=f), (world.app, world.twin)
-            )
-        )
-    assert sorted(code for code, _, _ in results) == [0, 1]
-    assert "is taken by a workstream started in" in "".join(err for _, _, err in results)
-    assert world.batons()["app"]["generation"] == 1
-
-
 @pytest.mark.parametrize(
     ("column", "value"),
-    [("generation", "junk"), ("generation", 0), ("host", "vim"), ("status", "odd"), ("start_dir", "rel"),
-     ("workstream", b"\xff\xfe")],
+    [("generation", "junk"), ("generation", 0), ("host", "vim"), ("status", "odd"), ("start_dir", "rel"), ("role", "leaf-worker"),
+     ("name", b"\xff\xfe")],
 )
-def test_a_damaged_workstream_does_not_block_the_others(
+def test_a_damaged_baton_does_not_block_the_others(
     world: World, default_root: Path, column: str, value: object
 ) -> None:
-    world.start(world.app, "--workstream", "bad")
-    good = world.start(world.lib, "--workstream", "good")
+    world.start(world.app, "--name", "bad")
+    good = world.start(world.lib, "--name", "good")
     with sqlite3.connect(default_root / "portula.sqlite3") as conn:
         conn.execute("PRAGMA ignore_check_constraints = ON")
         if isinstance(value, bytes):  # undecodable text, in a row that is damaged as well
             conn.execute(
-                "UPDATE coordinator_baton SET workstream = CAST(? AS TEXT), host = 'vim' "
-                "WHERE workstream = 'bad'", (value,),
+                "UPDATE coordinator_baton SET name = CAST(? AS TEXT), host = 'vim' "
+                "WHERE name = 'bad'", (value,),
             )
         else:
-            conn.execute(f"UPDATE coordinator_baton SET {column} = ? WHERE workstream = 'bad'", (value,))
+            conn.execute(f"UPDATE coordinator_baton SET {column} = ? WHERE name = 'bad'", (value,))
     conn.close()
 
     status = world.ok(world.outside, "status")
     assert status["coordinator_batons"] == [good["baton"]]
-    assert len(status["damaged_workstreams"]) == 1
+    assert len(status["damaged_batons"]) == 1
     code, out, _ = run_cli(["status"], cwd=world.outside)
-    assert code == 0 and "damaged_workstreams (1):" in out
+    assert code == 0 and "damaged_batons (1):" in out
     if not isinstance(value, bytes):
-        assert "the record of workstream 'bad' is damaged" in world.fail(
-            world.app, "attach", "--workstream", "bad"
+        assert "the record of baton 'bad' is damaged" in world.fail(
+            world.app, "attach", "--name", "bad"
         )
-    assert world.ok(world.app, "handoff", "--to", "agy", "--workstream", "good")["handed_off"] is True
-    world.start(world.app, "--workstream", "third")
+    assert world.ok(world.app, "handoff", "--to", "agy", "--name", "good")["handed_off"] is True
+    world.start(world.app, "--name", "third")
 
 
 @pytest.mark.parametrize(
     ("column", "value", "generation"),
     [("generation", "junk", 3), ("generation", 0, 3), ("generation", -5, 3), ("host", "vim", 3),
-     ("status", "odd", 3), ("start_dir", "rel", 3)],
+     ("status", "odd", 3), ("start_dir", "rel", 3), ("role", "reviewer", 3), ("parent_name", "portfolio", 3)],
 )
-@pytest.mark.parametrize("named", [True, False], ids=["named", "repository-name"])
-def test_force_new_replaces_a_damaged_workstream_and_only_that_one(
+@pytest.mark.parametrize("named", [True, False], ids=["named", "default-name"])
+def test_force_new_replaces_a_damaged_baton_and_only_that_one(
     world: World, default_root: Path, fake_tmux_bin: Path, column: str, value: object,  # noqa: F811
     generation: int, named: bool,
 ) -> None:
     write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
-    name = ("--workstream", "app") if named else ()
+    name = ("--name", "portfolio") if named else ()
     world.start(world.app)
     world.ok(world.app, "handoff", "--to", "agy")
-    good = world.start(world.lib, "--workstream", "good")
+    good = world.start(world.lib, "--name", "good")
     with sqlite3.connect(default_root / "portula.sqlite3") as conn:
         conn.execute("PRAGMA ignore_check_constraints = ON")
-        conn.execute(f"UPDATE coordinator_baton SET {column} = ? WHERE workstream = 'app'", (value,))
+        conn.execute(f"UPDATE coordinator_baton SET {column} = ? WHERE name = 'portfolio'", (value,))
     conn.close()
 
     # Every other command refuses, changes nothing, and says what to do.
     for command in COMMANDS.values():
-        err = world.fail(world.app, *command, "--workstream", "app")
-        assert "run" in err and "`portula coord --workstream app --force-new`" in err
-    if not named:
-        # The record cannot tell whose workstream it is, so its name must be given.
-        assert "--workstream app --force-new" in world.fail(world.app, "coord", "--force-new", "--host", "codex")
-        return
+        err = world.fail(world.app, *command, *name)
+        assert "run" in err and "`portula coord --name portfolio --force-new`" in err
     started = world.start(world.app, *name, "--force-new")
     # Later than every generation in the log, so a coordinator that is still open cannot act on it.
     assert (started["baton"]["generation"], started["baton"]["host"]) == (generation, "codex")
     assert started["baton"]["start_dir"] == str(world.app)
-    assert json.loads((fake_tmux_bin / "sessions.json").read_text()).keys() == {"portula-app", "portula-good"}
+    assert json.loads((fake_tmux_bin / "sessions.json").read_text()).keys() == {"portula-portfolio", "portula-good"}
     status = world.ok(world.outside, "status")
-    assert status["damaged_workstreams"] == []
-    assert {b["workstream"]: b for b in status["coordinator_batons"]}["good"] == good["baton"]
+    assert status["damaged_batons"] == []
+    assert {b["name"]: b for b in status["coordinator_batons"]}["good"] == good["baton"]
     world.ok(world.app, "handoff", "--release", *name)
 
 
-def test_a_workstream_busy_starting_does_not_block_the_others(world: World, default_root: Path) -> None:
-    world.start(world.app, "--workstream", "busy")
+def test_a_baton_busy_starting_does_not_block_the_others(world: World, default_root: Path) -> None:
+    world.start(world.app, "--name", "busy")
     with hold_session_start_lock(default_root, "busy"):
         with ThreadPoolExecutor(1) as pool:
-            started = pool.submit(world.start, world.lib, "--workstream", "free").result(timeout=10)
+            started = pool.submit(world.start, world.lib, "--name", "free").result(timeout=10)
         assert started["action"] == "created"
-        assert world.ok(world.lib, "handoff", "--release", "--workstream", "free")["released"] is True
+        assert world.ok(world.lib, "handoff", "--release", "--name", "free")["released"] is True
 
 
 # --- what 0.1.0 left in the repository --------------------------------------------------------
@@ -538,8 +561,8 @@ def test_an_active_0_1_0_baton_is_reported_with_the_command_that_releases_it(
     cwd = {"repository": world.app, "linked-worktree": world.worktree, "outside": world.outside}[where]
     old = make_v1_store(world.outside / ".portula" if where == "outside" else world.app / ".git/portula", "active")
     argv = OLD_STORE_COMMANDS[command]
-    _, _, err = run_cli([*argv] if command == "status" else [*argv, "--workstream", "w"], cwd=cwd)
-    release = f"portula handoff --release --workstream default --state-dir {old}"
+    _, _, err = run_cli([*argv] if command == "status" else [*argv, "--name", "w"], cwd=cwd)
+    release = f"portula handoff --release --name default --state-dir {old}"
     assert f"Release it with: {release}\n" in err
 
     # The named command works from anywhere, keeps the old store, and ends the notice.
@@ -622,8 +645,8 @@ def test_no_command_changes_anything_in_a_0_1_0_store(world: World, command: str
     old = make_v1_store(world.app / ".git/portula", "active" if writer == "none" else None)
     argv = EVERY_COMMAND[command]
     if command not in ("status", "config", "hook"):
-        argv = [*argv, "--workstream", "w"]
-    world.start(world.lib, "--workstream", "w")
+        argv = [*argv, "--name", "w"]
+    world.start(world.lib, "--name", "w")
     with contextlib.ExitStack() as stack:
         if writer != "none":
             proc = stack.enter_context(
@@ -642,7 +665,7 @@ def test_no_command_changes_anything_in_a_0_1_0_store(world: World, command: str
         assert files_of(old) == before
     # The baton is found even when only the write-ahead log has it.
     if command not in ("config", "hook"):
-        assert f"Release it with: portula handoff --release --workstream default --state-dir {old}" in err
+        assert f"Release it with: portula handoff --release --name default --state-dir {old}" in err
 
 
 @pytest.mark.parametrize("leftover", ["empty", "lock-only", "unreadable"])
@@ -673,7 +696,7 @@ def test_a_0_1_0_store_in_the_ignored_configuration_is_found(world: World) -> No
 
 def test_a_0_1_0_store_kept_with_state_dir_still_works_but_has_no_start_folder(world: World) -> None:
     old = str(make_v1_store(world.app / ".git/portula", "active"))
-    name = ("--workstream", "default", "--state-dir", old)
+    name = ("--name", "default", "--state-dir", old)
     assert "has no recorded start folder" in world.fail(world.app, "attach", *name)
     assert world.ok(world.app, "handoff", "--to", "agy", *name)["baton"]["start_dir"] is None
     started = world.ok(world.lib, "coord", "--host", "codex", "--no-attach", "--force-new", *name)
@@ -784,7 +807,7 @@ def test_an_unsafe_state_directory_is_refused(
         elif case == "bad-identity":
             (default_root / "store.json").write_text('{"format": "other"}')
     before = sorted(p.name for p in tmp_path.rglob("*"))
-    for argv in (["status"], ["coord", "--workstream", "w", "--host", "codex", "--no-attach"]):
+    for argv in (["status"], ["coord", "--name", "w", "--host", "codex", "--no-attach"]):
         assert message in world.fail(world.app, *argv)
     assert sorted(p.name for p in tmp_path.rglob("*")) == before
 
@@ -817,7 +840,7 @@ def test_a_state_directory_that_cannot_be_written_is_a_clear_error(
             (default_root / "store.lock").touch(0o600)
     default_root.chmod(0o500)
     try:
-        errors = [world.fail(world.app, "coord", "--workstream", "w", "--host", "codex", "--no-attach")]
+        errors = [world.fail(world.app, "coord", "--name", "w", "--host", "codex", "--no-attach")]
         if state_of_it == "used":  # an open baton, whose session has to be started again
             errors += [world.fail(world.app, "coord", "--no-attach"), world.fail(world.app, "attach")]
     finally:
@@ -838,7 +861,7 @@ def test_the_quota_command_runs_in_the_start_folder_wherever_the_caller_is(
     )
     start = tmp_path / "start"
     start.mkdir()
-    name = ("--workstream", "billing")
+    name = ("--name", "billing")
     world.start(start, *name)
     world.ok(world.lib, "handoff", "--check", *name, env=env)
     world.ok(world.lib, "handoff", "--auto", *name, env=env)
@@ -851,8 +874,8 @@ def test_commands_that_start_nothing_create_nothing(world: World, tmp_path: Path
     before = sorted(tmp_path.rglob("*"))
     assert world.batons() == {}
     for folder in (world.app, world.worktree, world.outside):
-        for argv in (["status"], ["config", "show"], ["attach", "--workstream", "w"],
-                     ["handoff", "--check", "--workstream", "w"], ["hook", "session-start"]):
+        for argv in (["status"], ["config", "show"], ["attach", "--name", "w"],
+                     ["handoff", "--check", "--name", "w"], ["hook", "session-start"]):
             run_cli(argv, cwd=folder, stdin_text='{"session_id": "s"}')
     assert sorted(tmp_path.rglob("*")) == before
     assert not default_root.parent.exists()
@@ -862,7 +885,7 @@ def test_processes_that_create_the_store_at_once_share_it(world: World) -> None:
     script = "import sys; from portula.cli import main; sys.exit(main())"
     procs = [
         subprocess.Popen(
-            [sys.executable, "-c", script, "coord", "--workstream", f"w{i}", "--host", "codex", "--no-attach"],
+            [sys.executable, "-c", script, "coord", "--name", f"w{i}", "--host", "codex", "--no-attach"],
             cwd=world.app, env={**os.environ, "PYTHONPATH": str(SRC), "PWD": str(world.app)},
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         )

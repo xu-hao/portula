@@ -28,7 +28,7 @@ def session_start(host: str, session_id: str, **payload: str) -> dict[str, objec
 def coordinators(store: BatonStore) -> set[str]:
     return {
         str(s["session_id"]) for s in store.snapshot().sessions
-        if s["role"] == "workstream-coordinator" and s["status"] == "active"
+        if s["baton_holder"] and s["status"] == "active"
     }
 
 
@@ -56,7 +56,7 @@ def test_a_child_is_no_coordinator_whether_it_starts_before_or_after(
     before, own, after = pane.run(
         env, child("before"), session_start(host, "own"), child("after"), cwd=repo
     )
-    assert "managed coordinator workstream=ops" in json.dumps(output(own))
+    assert "managed coordinator baton=ops" in json.dumps(output(own))
     assert nested(before) == nested(after) == {}
     assert coordinators(store_for(repo)) == {"own"}
 
@@ -68,7 +68,7 @@ def test_sessions_that_start_at_the_same_moment_are_told_apart(
     env = start_baton(repo, host=host)
     steps = [pane.agent(host, session_start(host, f"child-{i}")) for i in range(3)]
     results = pane.run(env, steps[0], session_start(host, "own"), *steps[1:], cwd=repo, at_once=True)
-    assert "workstream=ops" in json.dumps(output(results.pop(1)))
+    assert "baton=ops" in json.dumps(output(results.pop(1)))
     assert [nested(r) for r in results] == [{}] * 3
     assert coordinators(store_for(repo)) == {"own"}
 
@@ -119,7 +119,7 @@ def test_a_new_session_in_the_same_pane_is_still_the_coordinator(
         cwd=repo,
     )
     for result in (first, second):
-        assert "workstream=ops" in json.dumps(output(result))
+        assert "baton=ops" in json.dumps(output(result))
     assert nested(child) == {}
     assert output(moved)["baton"]["generation"] == 2
     assert store_for(repo).get_session(host=host, session_id="child") is None
@@ -151,7 +151,7 @@ def test_a_resumed_coordinator_keeps_its_role_and_its_child_gets_none(
             env, session_start(host, "own", source=source),
             pane.agent(host, session_start(host, "child", source=source)), cwd=repo,
         )
-        assert "workstream=ops" in json.dumps(output(own))
+        assert "baton=ops" in json.dumps(output(own))
         assert nested(child) == {}
     # A successor that resumes a session the baton names is recognized the same way.
     env = start_baton(repo, host=host, session_id="own", force_new=True)
@@ -168,7 +168,7 @@ def test_only_the_successor_is_the_coordinator_after_a_handoff(
 ) -> None:
     old = start_baton(repo, host=host)
     pane.run(old, session_start(host, "old"), cwd=repo)
-    assert run(["handoff", "--to", host, "--workstream", "ops"], cwd=repo)[0] == 0
+    assert run(["handoff", "--to", host, "--name", "ops"], cwd=repo)[0] == 0
     new = {**old, "PORTULA_BATON_GENERATION": "2"}
     # The outgoing host is still open and starts a new session and a child; neither holds the baton.
     late, late_child = pane.run(
@@ -189,7 +189,7 @@ def test_a_child_cannot_move_the_baton(repo: Path, pane: Pane, action: list[str]
     (result,) = pane.run(env, pane.agent("codex", Pane.portula("handoff", *action)), cwd=repo)
     ((code, _, err),) = output(result)
     assert code == 1
-    assert "was started by the coordinator of workstream 'ops' and does not hold its baton" in err
+    assert "was started by the coordinator of baton 'ops' and does not hold its baton" in err
     assert store_for(repo).get_baton("ops")["status"] == "active"
     (result,) = pane.run(env, Pane.portula("handoff", *action), cwd=repo)
     assert result[0] == 0, result[2]
@@ -206,10 +206,10 @@ def test_a_host_installed_as_a_script_is_the_coordinator(repo: Path, pane: Pane,
         cwd=repo, launcher=[str(launcher)],
     )
     assert nested(child) == {}
-    assert "workstream=ops" in json.dumps(output(own))
+    assert "baton=ops" in json.dumps(output(own))
 
 
-def test_a_pane_of_another_workstream_proves_nothing(repo: Path, pane: Pane) -> None:  # noqa: F811
+def test_a_pane_of_another_baton_proves_nothing(repo: Path, pane: Pane) -> None:  # noqa: F811
     env = start_baton(repo, host="codex")
     other = start_baton(repo, "other", host="codex")
     # A loop for "other" whose child claims to belong to "ops".

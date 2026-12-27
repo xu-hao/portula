@@ -1,22 +1,36 @@
 """Errors, canonical enums, and strict input normalization for portula."""
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
+COORDINATOR_ROLES: tuple[str, ...] = (
+    "portfolio-coordinator",
+    "project-coordinator",
+    "epic-coordinator",
+)
+DELEGATED_ROLES: tuple[str, ...] = (
+    "project-coordinator",
+    "epic-coordinator",
+    "leaf-worker",
+    "reviewer",
+)
 ROLES: tuple[str, ...] = (
     "portfolio-coordinator",
     "project-coordinator",
-    "workstream-coordinator",
     "epic-coordinator",
     "leaf-worker",
     "reviewer",
 )
-DELEGATED_ROLES: tuple[str, ...] = (
-    "portfolio-coordinator",
-    "project-coordinator",
-    "epic-coordinator",
-    "leaf-worker",
-    "reviewer",
-)
+# For a phone screen, a narrow column, or the status bar.
+SHORT_ROLES: Mapping[str, str] = {
+    "portfolio-coordinator": "portfolio-coord",
+    "project-coordinator": "project-coord",
+    "epic-coordinator": "epic-coord",
+    "leaf-worker": "leaf-worker",
+    "reviewer": "reviewer",
+}
+DEFAULT_BATON_NAME = "portfolio"
+DEFAULT_BATON_ROLE = "portfolio-coordinator"
 HOSTS: tuple[str, ...] = ("codex", "claude", "agy")
 SESSION_STATUSES: tuple[str, ...] = ("active", "released")
 BATON_STATUSES: tuple[str, ...] = ("pending_launch", "active", "released")
@@ -39,18 +53,26 @@ def has_control_chars(text: str) -> bool:
 def normalize_role(
     value: object,
     *,
-    allow_workstream: bool = True,
+    allowed: tuple[str, ...] = ROLES,
     field: str = "role",
 ) -> str:
     """Normalize a role name (accepting underscore aliases) to canonical hyphen form."""
     if not isinstance(value, str):
         raise PortulaError(f"{field}: expected a string role name")
     normalized = value.strip().lower().replace("_", "-")
-    allowed = ROLES if allow_workstream else DELEGATED_ROLES
     if normalized not in allowed:
         choices = ", ".join(allowed)
         raise PortulaError(f"{field}: invalid role {value!r} (expected one of: {choices})")
     return normalized
+
+
+def default_baton_role(*, parent_role: str | None, has_parent: bool) -> str:
+    """Return the role of a baton started without one: one layer below its parent's."""
+    if not has_parent:
+        return DEFAULT_BATON_ROLE
+    if parent_role in ("project-coordinator", "epic-coordinator"):
+        return "epic-coordinator"
+    return "project-coordinator"
 
 
 def normalize_host(value: object, *, field: str = "host") -> str:
@@ -90,16 +112,16 @@ def normalize_host_session_id(value: object, *, field: str, max_len: int = 512) 
 
 
 
-def normalize_workstream(value: object, *, field: str = "workstream") -> str:
-    """Validate a coordinator workstream name (non-empty, no whitespace or control chars)."""
+def normalize_baton_name(value: object, *, field: str = "name") -> str:
+    """Validate a coordinator baton name (non-empty, no whitespace or control chars)."""
     if not isinstance(value, str):
-        raise PortulaError(f"{field}: expected a non-empty workstream string")
+        raise PortulaError(f"{field}: expected a non-empty baton name")
     text = value.strip()
     if not text or len(text) > 128:
-        raise PortulaError(f"{field}: expected a non-empty workstream string (<= 128 chars)")
+        raise PortulaError(f"{field}: expected a non-empty baton name (<= 128 chars)")
     if not text.isprintable() or has_control_chars(value) or any(ch.isspace() for ch in text):
         raise PortulaError(
-            f"{field}: workstream {value!r} must not contain whitespace or control characters"
+            f"{field}: baton name {value!r} must not contain whitespace or control characters"
         )
     return text
 
