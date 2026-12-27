@@ -175,6 +175,17 @@ def test_managed_portfolio_baton_injects_front_door_guidance_outside_repo_while_
     else:
         assert injected == base_summary
 
+    if host == "agy":
+        pre_payload = {
+            "conversationId": f"sid-{role}",
+            "invocationNum": 0,
+            "artifactDirectoryPath": str(tmp_path / f"art-{role}"),
+        }
+        pre_out = pane_hook("pre-invocation", pre_payload, cwd=plain_home, pane=pane, **env)
+        pre_injected = pre_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert pre_injected == injected
+        assert pane_hook("pre-invocation", pre_payload, cwd=plain_home, pane=pane, **env) == {}
+
 
 @pytest.mark.parametrize(
     "why", ["stale-generation", "released", "other-host", "no-baton", "child-of-the-coordinator"]

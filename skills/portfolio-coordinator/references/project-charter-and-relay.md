@@ -72,12 +72,18 @@ PORTULA_LABEL="<project>: <goal>"
     `node_id` (`<host>:<session_id>`).
   - Relay owner rulings back with `agr send <route_id> "<owner decision>"` in
     the background.
-- **Host-native background subagents (Claude Code, Antigravity, Codex):**
-  - Spawn a background subagent rooted at `<repo-dir>` with the self-contained
-    brief above (setting `PORTULA_ROLE=project-coordinator` and
-    `PORTULA_LABEL="<project>: <goal>"` when environment passthrough is used, or
-    running `portula org update <node_id> --role project-coordinator --label
-    "<project>: <goal>"` once registered).
+- **Host-native background subagents:**
+  - **Claude Code and Antigravity:** spawn a background subagent rooted at
+    `<repo-dir>` with the self-contained brief above. `portula hook session-start`
+    auto-registers tracked subagents in `org_nodes` (using
+    `PORTULA_ROLE=project-coordinator` and `PORTULA_LABEL="<project>: <goal>"`
+    when environment passthrough is available, or refine the registered row via
+    `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`).
+  - **Codex:** Codex native subagent hooks reuse the parent `session_id` and do
+    not auto-register a separate `org_nodes` row, so register the project node
+    explicitly via `portula org register --role project-coordinator --id
+    project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host
+    codex --label "<project>: <goal>"`.
   - End your turn right away; the host wakes `portfolio-coordinator`
     automatically when the background subagent asks a question or completes.
 - **Detached background host CLI without `agroute`:**
@@ -86,21 +92,30 @@ PORTULA_LABEL="<project>: <goal>"
     no `session-start` hook enabled, register `project:<project>` via
     `portula org register --role project-coordinator --id project:<project>
     --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --label "<project>: <goal>"`).
-  - Under an interactive Codex coordinator running with Codex's shared server, a
-    detached job can wake the portfolio thread directly on question or
+  - Under an interactive Codex coordinator running with Codex's shared server,
+    resolve `<portfolio_thread_id>` before dispatch (from `CODEX_THREAD_ID`,
+    `PORTULA_SESSION_ID`, or `portula status --json`) and export
+    `PORTULA_PARENT_SESSION_ID="<portfolio_thread_id>"` into the child
+    environment (or interpolate `<portfolio_thread_id>` into the child brief) so
+    the detached job can wake the portfolio thread directly on question or
     completion via:
     ```sh
     codex queue --thread "$PORTULA_PARENT_SESSION_ID" \
       --message "[<project>] <question, blocker, or completion summary>" \
       --resume
     ```
-    (passing `PORTULA_PARENT_SESSION_ID="$PORTULA_SESSION_ID"` into the child
-    environment). When Codex runs with `--no-daemon` (portula's default where
-    supported) or under Claude Code / Antigravity background tasks, let the
-    background command exit with its concise question or completion report so
-    the host's background-task completion notification wakes the portfolio turn,
-    then resume the child conversation (`claude --resume`, `codex resume
+    When Codex runs with `--no-daemon` (portula's default where supported) or
+    under Claude Code / Antigravity background tasks, let the background command
+    exit with its concise question or completion report so the host's
+    background-task completion notification wakes the portfolio turn, then
+    resume the child conversation (`claude --resume`, `codex resume
     --no-daemon`, or `agy -r`) once the owner answers.
+- **Dedicated child baton (opt-in only):**
+  - Run `(cd <repo-dir> && portula coord --name <project> --parent
+    "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` from `<project>`'s
+    directory (so `start_dir` records `<repo-dir>`) only when the owner
+    explicitly wants a separate child tmux pane with its own independent
+    cross-host baton handoffs.
 
 ## 4. Bubble-up Q&A, cross-project relay, and pause/stop hygiene
 
@@ -168,7 +183,16 @@ portula org done <node_id> --recursive --label "billing-api: paused (resumable)"
 `--recursive` marks `<node_id>` and every `active` or `waiting` non-`baton`
 descendant `done` (applying `--label` only to `<node_id>` itself, preserving
 already-terminal descendants and their timestamps/labels, and leaving any
-separate `source = 'baton'` child baton untouched for `portula handoff --release`).
+separate `source = 'baton'` child baton and its subtree untouched).
+
+If a project was started as a dedicated child baton (`baton:<baton>`), never run
+`portula handoff --name <baton> --release` or `portula org done baton:<baton>`
+from `portfolio`'s managed session (both fail closed because each coordinator
+may only hand off or release its own baton). Have `<baton>`'s own coordinator
+run `portula handoff --release` and exit—or ask the owner to run
+`portula handoff --name <baton> --release` in a plain terminal—and close any
+remaining non-baton delegated org subtrees beneath `baton:<baton>` via
+`portula org done <child_node_id> --recursive`.
 
 ## 5. Resumable portfolio registry across `portula handoff`
 

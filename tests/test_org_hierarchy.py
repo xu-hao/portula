@@ -1444,6 +1444,59 @@ def test_org_done_recursive_completes_multi_level_subtree_safely(repo: Path) -> 
     assert "updated=" not in text_single
 
 
+def test_org_done_non_recursive_leaves_active_and_waiting_children_untouched(repo: Path) -> None:
+    for role, nid, parent, status, label in (
+        ("project-coordinator", "proj:solo", None, "active", "solo project"),
+        ("epic-coordinator", "epic:solo-1", "proj:solo", "active", "active child"),
+        ("reviewer", "rev:solo-1", "proj:solo", "waiting", "waiting child"),
+    ):
+        argv = [
+            "org",
+            "register",
+            "--role",
+            role,
+            "--id",
+            nid,
+            "--status",
+            status,
+            "--label",
+            label,
+            "--now",
+            "2026-12-27T10:00:00Z",
+        ]
+        if parent is not None:
+            argv.extend(["--parent", parent])
+        run_json(argv, cwd=repo)
+
+    res = run_json(
+        ["org", "done", "proj:solo", "--label", "parent closed only", "--now", "2026-12-27T10:05:00Z"],
+        cwd=repo,
+    )
+    assert res["format"] == "portula-org-node-v1"
+    assert res["action"] == "done"
+    assert res["recursive"] is False
+    assert res["updated_node_ids"] == ["proj:solo"]
+    assert res["node"]["status"] == "done"  # type: ignore[index]
+    assert res["node"]["label"] == "parent closed only"  # type: ignore[index]
+
+    store = store_for(repo)
+    assert store.get_org_node("epic:solo-1")["status"] == "active"  # type: ignore[index]
+    assert store.get_org_node("epic:solo-1")["finished_at"] is None  # type: ignore[index]
+    assert store.get_org_node("rev:solo-1")["status"] == "waiting"  # type: ignore[index]
+    assert store.get_org_node("rev:solo-1")["finished_at"] is None  # type: ignore[index]
+
+    # Direct BatonStore.finish_org_node(..., recursive=False) also leaves children untouched.
+    node_dict, updated_ids = store.finish_org_node(
+        "epic:solo-1",
+        failed=True,
+        recursive=False,
+        now="2026-12-27T10:06:00Z",
+    )
+    assert node_dict["status"] == "failed"
+    assert updated_ids == ["epic:solo-1"]
+    assert store.get_org_node("rev:solo-1")["status"] == "waiting"  # type: ignore[index]
+
+
 def test_org_done_recursive_guards_against_preexisting_db_cycles(repo: Path) -> None:
     for nid in ("cycle:a", "cycle:b", "cycle:c"):
         run_json(

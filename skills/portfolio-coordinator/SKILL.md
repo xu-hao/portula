@@ -64,15 +64,21 @@ Enforce **at most one active `project-coordinator` per project**:
      detached background host CLI job rooted in `<project>`'s directory with the
      same `PORTULA_*` variables (calling `portula org register --role
      project-coordinator ...` explicitly if the runner does not fire
-     `portula hook session-start`). When running an interactive Codex baton
-     backed by Codex's shared server, include
-     `codex queue --thread "$PORTULA_SESSION_ID" --message "<project>: <question or completion>" --resume`
+     `portula hook session-start` as a separate org node, such as Codex native
+     subagents). When running an interactive Codex baton backed by Codex's
+     shared server, resolve `<portfolio_thread_id>` before dispatch (from
+     `CODEX_THREAD_ID`, `PORTULA_SESSION_ID`, or `portula status --json`),
+     export `PORTULA_PARENT_SESSION_ID=<portfolio_thread_id>` (or interpolate
+     `<portfolio_thread_id>` directly), and include
+     `codex queue --thread "<portfolio_thread_id>" --message "<project>: <question or completion>" --resume`
      in the child brief so a detached CLI job can wake the portfolio thread
      directly; under `--no-daemon` or native background tasks, background job
      completion wakes the turn automatically.
-   - Start a separate child baton (`portula coord --name <project> --parent
-     portfolio --no-attach`) only when the owner explicitly wants a dedicated
-     child tmux pane with its own independent cross-host handoffs.
+   - Start a separate child baton from `<project>`'s directory (`(cd <repo-dir>
+     && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}"
+     --no-attach)`, so `start_dir` records `<project>`'s folder) only when the
+     owner explicitly wants a dedicated child tmux pane with its own independent
+     cross-host handoffs.
 4. **End your turn immediately** after confirming the launch in 1–3 lines so the
    owner's chat prompt stays free for other projects and questions. Do not block
    the turn polling a running project.
@@ -134,19 +140,26 @@ history, make every launch brief self-contained:
   2. Record partial progress (branch, worktree, unmerged state) on interrupted
      tracker tickets and clear tracker assignees so no ticket stays claimed by a
      stopped worker.
-  3. Close `<project>`'s active org-chart subtree atomically:
+  3. Close `<project>`'s non-baton org-chart subtree atomically:
      `portula org done <node_id> --recursive --label "<project>: stopped by owner"`
-     (and release any dedicated child baton with `portula handoff --name <baton>
-     --release`).
+     (where `<node_id>` is `<project>`'s non-baton `project-coordinator` node).
 - **"Pause `<project>`" (graceful park):**
   1. Stop starting new items in `<project>`; let an already-running safe landing
      gate finish or detach external CI/gate jobs cleanly.
   2. Record resumable state on the owning ticket(s) and in the portfolio
      registry (`paused`, with branch/PR/next-step pointers).
-  3. Close `<project>`'s active org-chart subtree via:
+  3. Close `<project>`'s non-baton org-chart subtree via:
      `portula org done <node_id> --recursive --label "<project>: paused (resumable)"`
      so *"resume `<project>`"* restarts cleanly without re-interviewing the
      owner.
+- **If `<project>` holds its own dedicated child baton (`baton:<baton>`):**
+  never run `portula handoff --name <baton> --release` or
+  `portula org done baton:<baton>` from `portfolio`'s managed session—both fail
+  closed because each coordinator may only hand off or release its own baton.
+  Have `<baton>`'s own coordinator run `portula handoff --release` and exit (or
+  ask the owner to run `portula handoff --name <baton> --release` in a plain
+  terminal), and close any remaining non-baton delegated org subtrees beneath
+  `baton:<baton>` via `portula org done <child_node_id> --recursive`.
 
 ## 6. Handoff continuity
 
