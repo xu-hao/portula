@@ -79,7 +79,7 @@ class Pane:
         launcher: Sequence[str] = (),
     ) -> list[tuple[int, str, str]]:
         """Run *steps* in the host that the loop launched with *env*; return what each one gave."""
-        loop = [sys.executable, "-P", "-c", _LOOP, "_coord-run", "--workstream", env["PORTULA_BATON_WORKSTREAM"]]
+        loop = [sys.executable, "-P", "-c", _LOOP, "_coord-run", "--name", env["PORTULA_BATON_NAME"]]
         proc = subprocess.run(
             [*loop, "--", str(self.bin / env["PORTULA_HOST"]), *launcher],
             input=json.dumps({"steps": steps, "at_once": at_once}),

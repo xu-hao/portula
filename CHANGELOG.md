@@ -4,38 +4,58 @@
 
 ### Added
 
-- Multi-layer coordinator and worker hierarchy tracking across workstreams, hooks, and
-  `portula org` (#20):
-  - Expand `ROLES` with `portfolio-coordinator` and `project-coordinator` (in
-    `DELEGATED_ROLES`, keeping `workstream-coordinator` exclusive to `portula coord`
-    batons) and migrate existing 0.1.0/0.2.0 `sessions` and `coordinator_baton` SQLite
-    tables in place on first write without losing rows or `baton_released_at`.
-  - Add `portula coord --parent WORKSTREAM` (`coordinator_baton.parent_workstream`) with
-    re-attach conflict checks and self-parent/cycle rejection.
-  - Add the cycle-checked `org_nodes` SQLite table synchronized automatically with
-    workstream batons (`ws:<workstream>`) and populated by `portula hook session-start`
-    for tracked Claude Code (`agent_id`) and Antigravity (`parentConversationId` /
-    `rootConversationId`) subagents plus delegated `PORTULA_ROLE` sessions without
-    altering batons or creating unsolicited stores.
-  - Add read-only `portula org` (`tree`, `mobile` with configurable `--width >= 28` for
-    zero-wrap fenced blocks on phone screens such as Claude Mobile, `markdown`,
-    `mermaid`, and `json`) alongside `portula org register`, `portula org update`,
-    `portula org done`, and `org_nodes` summaries in `portula status`.
-
-- Add `portula tui [--workstream NAME] [--refresh-interval SECONDS]`, an interactive,
-  read-only terminal view of the org chart and the workstream batons (#21):
+- Four coordination layers across batons, hooks, and `portula org`: portfolio → project →
+  epic → leaf worker or reviewer (#20, #26):
+  - The roles are `portfolio-coordinator`, `project-coordinator`, `epic-coordinator`,
+    `leaf-worker`, and `reviewer`. A baton has one of the first three, set with
+    `portula coord --role ROLE`, and keeps it across handoffs.
+  - `portula coord --parent BATON` links a baton under another, refusing cycles. Without
+    `--role`, a new baton is one layer below its parent: `project-coordinator` under a
+    portfolio baton, `epic-coordinator` under a project or epic baton.
+  - A delegated project or epic coordinator has the same role as such a baton but can
+    never hand it off or release it. `portula status --json` tells them apart with
+    `baton_holder`.
+  - The org chart has a `baton:<name>` node for each baton, and the `session-start` hook
+    adds tracked Claude Code and Antigravity subagents and sessions started with a
+    delegated `PORTULA_ROLE`, without changing batons or creating a store.
+  - Read-only `portula org [--baton NAME]` renders it as `tree`, `mobile` (with `--width`
+    from 28, for phone screens such as Claude Mobile), `markdown`, `mermaid`, or `json`.
+    `portula org register`, `org update`, and `org done` maintain other nodes.
+- Add `portula tui [--baton NAME] [--refresh-interval SECONDS]`, an interactive,
+  read-only terminal view of the org chart and the batons (#21, #26):
   - The org chart is a tree-indented table of every layer with a detail pane; the
-    batons view (`v` or `Tab`) lists each workstream's state, parent, host, generation,
+    batons view (`v` or `Tab`) lists each baton's state, role, parent, host, generation,
     tmux session, start folder, and handoff count.
   - `Enter` opens everything about the selected node (ancestors, children, baton) or
-    workstream (the whole handoff log), kept current while open; `m` previews the
-    `mobile` and `mermaid` renderings; `h` shows history; `w`, `f`, and `o` filter by
-    workstream, role, and host; `r` reads now; `?` lists the keys.
+    baton (the whole handoff log), kept current while open; `m` previews the
+    `mobile` and `mermaid` renderings; `h` shows history; `b`, `f`, and `o` filter by
+    baton, role, and host; `r` reads now; `?` lists the keys.
   - The store and tmux are read off the keyboard loop, rows change in place without
     moving the cursor or the scroll position, and a missing store is never created.
+- `Ctrl+] o` in a coordinator's tmux session opens `portula tui` in a popup over it, or
+  `portula org` if Textual is not installed. The status bar names the key, and attaching
+  gives it to a tmux server that is already running. It needs tmux 3.3 or later (#26).
 
 ### Changed
 
+- **Breaking:** batons replace workstreams, and there is one global default (#26):
+  - Without a name, `coord`, `attach`, and `handoff` act on the baton `portfolio` from
+    every folder, instead of one named after the repository. Inside a coordinator they
+    still act on its own baton. portula no longer asks for a name.
+  - `--workstream` is gone. Use `--name` with `coord`, `attach`, and `handoff`.
+  - The role `workstream-coordinator` is gone and refused.
+  - JSON output has `name` in place of `workstream`, and `damaged_batons` in place of
+    `damaged_workstreams`.
+  - Coordinators receive `PORTULA_BATON_NAME` and `PORTULA_BATON_ROLE` in place of
+    `PORTULA_BATON_WORKSTREAM`, and `PORTULA_ROLE` is their baton's role.
+  - The status bar shows `baton:<name> · <role> · <folder> · gen:<N> · <host>`.
+  - A 0.1.0 or 0.2.0 store is read as it is and upgraded in place, without losing a row,
+    by the first command that changes something. Its workstreams become batons of the same
+    name. An older portula cannot use the store after that. A coordinator that an older
+    portula started keeps running and can be attached to, but cannot hand off: replace it
+    with `portula coord --name NAME --host HOST --force-new`, or release it with
+    `portula handoff --release --name NAME`, in a plain terminal. See
+    [stores from earlier releases](https://github.com/xu-hao/portula/blob/main/docs/cli.md#stores-from-earlier-releases).
 - portula now depends on `textual>=8.2,<9`, which only `portula tui` imports: every
   other command and the hooks still run on the standard library alone, and without
   Textual `portula tui` says what is missing and exits `2` (#21).

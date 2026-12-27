@@ -356,7 +356,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
                 [
                     str(portula),
                     "coord",
-                    "--workstream",
+                    "--name",
                     "smoke",
                     "--host",
                     "codex",
@@ -386,7 +386,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
 
         attach_out = json.loads(
             subprocess.check_output(
-                [str(portula), "attach", "--workstream", "smoke", "--print-command", "--json"],
+                [str(portula), "attach", "--name", "smoke", "--print-command", "--json"],
                 cwd=work_dir,
                 env=env,
                 text=True,
@@ -401,7 +401,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
                 [
                     str(portula),
                     "handoff",
-                    "--workstream",
+                    "--name",
                     "smoke",
                     "--to",
                     "agy",
@@ -434,7 +434,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
                 [
                     str(portula),
                     "coord",
-                    "--workstream",
+                    "--name",
                     "smoke-child",
                     "--parent",
                     "smoke",
@@ -450,7 +450,8 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
                 text=True,
             )
         )
-        assert child_coord["baton"]["parent_workstream"] == "smoke"
+        assert child_coord["baton"]["parent_name"] == "smoke"
+        assert child_coord["baton"]["role"] == "project-coordinator"
 
         reg_out = json.loads(
             subprocess.check_output(
@@ -463,7 +464,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
                     "--id",
                     "worker:smoke-1",
                     "--parent",
-                    "ws:smoke-child",
+                    "baton:smoke-child",
                     "--host",
                     "codex",
                     "--label",
@@ -478,7 +479,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
             )
         )
         assert reg_out["format"] == "portula-org-node-v1"
-        assert reg_out["node"]["workstream"] == "smoke-child"
+        assert reg_out["node"]["baton"] == "smoke-child"
 
         mobile_out = subprocess.check_output(
             [
@@ -495,7 +496,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
             env=env,
             text=True,
         )
-        assert "ws:smoke" in mobile_out and "ws:smoke-child" in mobile_out
+        assert "baton:smoke" in mobile_out and "baton:smoke-child" in mobile_out
         assert all(len(line) <= 36 for line in mobile_out.splitlines())
 
         subprocess.check_output(
@@ -516,7 +517,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
             [
                 str(portula),
                 "handoff",
-                "--workstream",
+                "--name",
                 "smoke-child",
                 "--release",
                 "--now",
@@ -533,7 +534,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
                 [
                     str(portula),
                     "handoff",
-                    "--workstream",
+                    "--name",
                     "smoke",
                     "--release",
                     "--now",
@@ -548,6 +549,21 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         assert rel_out["format"] == "portula-handoff-release-v1"
         assert rel_out["released"] is True
         assert rel_out["baton"]["status"] == "released"
+
+        # Without --name, every folder means the one global `portfolio` baton.
+        for folder in (work_dir, root):
+            default_out = json.loads(
+                subprocess.check_output(
+                    [str(portula), "coord", "--host", "codex", "--no-attach", "--json"],
+                    cwd=folder,
+                    env=env,
+                    text=True,
+                )
+            )
+            assert default_out["baton"]["name"] == "portfolio"
+            assert default_out["baton"]["role"] == "portfolio-coordinator"
+            assert default_out["baton"]["generation"] == 1
+            assert default_out["action"] == ("created" if folder == work_dir else "reattach")
 
         # Without Textual, `portula tui` says what is missing and names the scriptable view.
         tui_out = subprocess.run(

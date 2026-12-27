@@ -1,4 +1,4 @@
-"""An interactive, read-only terminal view of the org chart and the workstream batons."""
+"""An interactive, read-only terminal view of the org chart and the coordinator batons."""
 
 from __future__ import annotations
 
@@ -42,7 +42,9 @@ _MISSING = (
 
 _NONE = "—"
 _COMPACT_TABLE_WIDTH = 80
-_FLEXIBLE_COLUMN = 6
+# The column of each table that takes the width the others leave over: LABEL, and FOLDER.
+_ORG_FLEXIBLE = 6
+_BATON_FLEXIBLE = 7
 _DETAIL_LINES = 7
 
 # Label, width in an 80-column terminal, and whether the column holds right-aligned amounts.
@@ -51,27 +53,30 @@ _ORG_COLUMNS = (
     ("STATE", 8, False),
     ("ROLE", 11, False),
     ("HOST", 6, False),
-    ("WS", 7, False),
+    ("BATON", 7, False),
     ("GEN", 3, True),
     ("NODE", 18, False),
     ("LABEL", 7, False),
     ("AGE", 4, False),
 )
 _BATON_COLUMNS = (
-    ("STATE", 9, False),
-    ("WORKSTREAM", 10, False),
-    ("PARENT", 8, False),
-    ("HOST", 6, False),
+    ("STATE", 8, False),
+    ("BATON", 8, False),
+    ("ROLE", 9, False),
+    ("PARENT", 6, False),
+    ("HOST", 5, False),
     ("GEN", 3, True),
-    ("TMUX", 6, False),
-    ("FOLDER", 11, False),
+    ("TMUX", 5, False),
+    ("FOLDER", 8, False),
     ("SWAPS", 5, True),
-    ("AGE", 4, False),
+    ("AGE", 3, False),
 )
 # Spare width goes to these columns in turn, each up to the given width; LABEL or FOLDER
 # takes whatever is left.
 _ORG_GROWTH = ((1, 15), (5, 24), (6, 16), (3, 12), (6, 24), (5, 36), (1, 22), (3, 16), (5, 44))
-_BATON_GROWTH = ((0, 14), (1, 16), (2, 12), (6, 30), (1, 24), (2, 16))
+_BATON_GROWTH = (
+    (4, 6), (9, 4), (6, 6), (2, 15), (0, 14), (1, 16), (3, 12), (7, 30), (2, 22), (1, 24), (3, 16),
+)
 _FULL_ROLE_WIDTH = max(map(len, ROLES))
 
 _STATE_STYLES = {
@@ -90,6 +95,7 @@ def _column_widths(
     columns: Sequence[tuple[str, int, bool]],
     growth: Sequence[tuple[int, int]],
     viewport_width: int,
+    flexible_column: int,
 ) -> list[int]:
     """Every column's width: above 80 columns each one grows in turn, then the flexible one."""
     widths = [compact for _label, compact, _numeric in columns]
@@ -98,7 +104,7 @@ def _column_widths(
         step = min(extra, max(0, cap - widths[index]))
         widths[index] += step
         extra -= step
-    widths[_FLEXIBLE_COLUMN] += extra
+    widths[flexible_column] += extra
     return widths
 
 
@@ -136,14 +142,14 @@ def read_snapshot(
 ) -> dict[str, object]:
     """Read the store and its tmux sessions once, creating nothing."""
     snap = store.snapshot()
-    open_workstreams = [
-        str(baton["workstream"])
+    open_batons = [
+        str(baton["name"])
         for baton in snap.coordinator_batons
         if baton["status"] != "released"
     ]
     tmux = (
-        tmux_session_states(store.roots.state_root, open_workstreams, env=env)
-        if open_workstreams
+        tmux_session_states(store.roots.state_root, open_batons, env=env)
+        if open_batons
         else {}
     )
     return {
@@ -185,8 +191,8 @@ def _age(created_at: object, captured_at: str) -> str:
     return format_age(int(seconds))
 
 
-def _attach_command(workstream: object) -> str:
-    return f"portula attach --workstream {shlex.quote(str(workstream))}"
+def _attach_command(name: object) -> str:
+    return f"portula attach --name {shlex.quote(str(name))}"
 
 
 def org_rows(
@@ -238,14 +244,14 @@ def org_rows(
     return rows
 
 
-def _under_workstream(batons: Mapping[str, Mapping[str, object]], name: str, root: str) -> bool:
+def _under_baton(batons: Mapping[str, Mapping[str, object]], name: str, root: str) -> bool:
     seen: set[str] = set()
     current: str | None = name
     while current is not None and current not in seen:
         if current == root:
             return True
         seen.add(current)
-        parent = batons.get(current, {}).get("parent_workstream")
+        parent = batons.get(current, {}).get("parent_name")
         current = str(parent) if parent is not None else None
     return False
 
@@ -253,53 +259,55 @@ def _under_workstream(batons: Mapping[str, Mapping[str, object]], name: str, roo
 def baton_rows(
     snapshot: Mapping[str, object],
     *,
-    workstream: str | None = None,
+    baton: str | None = None,
+    role: str | None = None,
     host: str | None = None,
     history: bool = False,
 ) -> list[dict[str, object]]:
-    """One row per workstream: its baton, tmux session, and handoffs, or what damaged it."""
+    """One row per baton: its record, tmux session, and handoffs, or what damaged it."""
     snap = snapshot["store"]
     tmux = snapshot["tmux"]
     assert isinstance(snap, BatonSnapshot) and isinstance(tmux, Mapping)
     captured_at = str(snapshot["captured_at"])
-    batons = {str(baton["workstream"]): baton for baton in snap.coordinator_batons}
+    batons = {str(record["name"]): record for record in snap.coordinator_batons}
     rows: list[dict[str, object]] = []
-    for name, baton in batons.items():
-        handoffs = [entry for entry in snap.handoffs if entry["workstream"] == name]
+    for name, record in batons.items():
+        handoffs = [entry for entry in snap.handoffs if entry["name"] == name]
         rows.append(
             {
-                **baton,
-                "state": baton["status"],
+                **record,
+                "state": record["status"],
                 "tmux": tmux.get(name, _NONE),
                 "handoffs": handoffs,
                 "swaps": sum(1 for entry in handoffs if entry["trigger"] != "start"),
-                "age": _age(baton["created_at"], captured_at),
+                "age": _age(record["created_at"], captured_at),
                 "error": None,
             }
         )
-    for damaged in snap.damaged_workstreams:
+    for damaged in snap.damaged_batons:
         rows.append(
             {
-                "workstream": damaged["workstream"],
+                "name": damaged["name"],
                 "state": "damaged",
                 "status": "damaged",
                 "host": None,
                 "tmux": _NONE,
                 "handoffs": [
-                    entry for entry in snap.handoffs if entry["workstream"] == damaged["workstream"]
+                    entry for entry in snap.handoffs if entry["name"] == damaged["name"]
                 ],
                 "swaps": None,
                 "age": _NONE,
                 "error": damaged["error"],
             }
         )
-    rows.sort(key=lambda row: str(row["workstream"]))
+    rows.sort(key=lambda row: str(row["name"]))
     return [
         row
         for row in rows
         if (history or row["state"] != "released")
+        and (role is None or row.get("role") == role)
         and (host is None or row["host"] == host)
-        and (workstream is None or _under_workstream(batons, str(row["workstream"]), workstream))
+        and (baton is None or _under_baton(batons, str(row["name"]), baton))
     ]
 
 
@@ -325,13 +333,13 @@ def _handoff_line(entry: Mapping[str, object], *, brief: bool = False) -> str:
 def _backing_baton(
     node: Mapping[str, object], snap: BatonSnapshot
 ) -> dict[str, object] | None:
-    """The baton that a ``ws:<workstream>`` node stands for, if it has one."""
-    if node.get("source") != "baton" or node.get("workstream") is None:
+    """The baton that a ``baton:<name>`` node stands for, if it has one."""
+    if node.get("source") != "baton" or node.get("baton") is None:
         return None
-    if node["node_id"] != f"ws:{node['workstream']}":
+    if node["node_id"] != f"baton:{node['baton']}":
         return None
     return next(
-        (baton for baton in snap.coordinator_batons if baton["workstream"] == node["workstream"]),
+        (baton for baton in snap.coordinator_batons if baton["name"] == node["baton"]),
         None,
     )
 
@@ -347,36 +355,36 @@ def node_detail(node: Mapping[str, object] | None, snapshot: Mapping[str, object
     lines = [
         f"id {node['node_id']} · source {node['source']}",
         f"role {node['role']} · status {node['status']} · finished {_when(node.get('finished_at'))}",
-        f"parent {_shown(node.get('parent_node_id'))} · workstream {_shown(node.get('workstream'))}"
+        f"parent {_shown(node.get('parent_node_id'))} · baton {_shown(node.get('baton'))}"
         f" · gen {_shown(generation)}",
         f"host {_shown(node.get('host'))} · session {_shown(node.get('session_id'))}"
         f" · agent {_shown(node.get('agent_id'))} · pid {_shown(node.get('pid'))}",
     ]
     if baton is not None and baton["status"] != "released":
-        lines.append(f"attach {_attach_command(baton['workstream'])}")
+        lines.append(f"attach {_attach_command(baton['name'])}")
     lines.append(f"label {_shown(node.get('label'))}")
     lines.append(f"created {_when(node['created_at'])} · updated {_when(node['updated_at'])}")
     return "\n".join(lines)
 
 
 def baton_detail(row: Mapping[str, object] | None, snapshot: Mapping[str, object]) -> str:
-    """The detail pane's lines for one workstream baton."""
+    """The detail pane's lines for one baton."""
     if row is None:
-        return "no workstream selected\nstart a coordinator with: portula coord"
+        return "no baton selected\nstart a coordinator with: portula coord"
     if row["state"] == "damaged":
-        return f"workstream {row['workstream']} · state damaged\n{row['error']}"
+        return f"baton {row['name']} · state damaged\n{row['error']}"
     handoffs = row["handoffs"]
     assert isinstance(handoffs, list)
     lines = [
-        f"workstream {row['workstream']} · state {row['state']} · gen {row['generation']}"
+        f"baton {row['name']} · state {row['state']} · gen {row['generation']}"
         f" · host {row['host']} · mode {row['launch_mode']}",
-        f"parent {_shown(row.get('parent_workstream'))} · session {_shown(row.get('session_id'))}",
+        f"role {row['role']} · parent {_shown(row.get('parent_name'))} · session {_shown(row.get('session_id'))}",
         f"folder {_shown(row.get('start_dir'))}",
         f"tmux {row['tmux']} · socket {snapshot['tmux_socket']}"
-        f" · session {tmux_session_name(str(row['workstream']))}",
+        f" · session {tmux_session_name(str(row['name']))}",
     ]
     if row["state"] != "released":
-        lines.append(f"attach {_attach_command(row['workstream'])}")
+        lines.append(f"attach {_attach_command(row['name'])}")
     lines.append(
         f"last handoff {_handoff_line(handoffs[-1], brief=True)}" if handoffs else "last handoff —"
     )
@@ -384,18 +392,18 @@ def baton_detail(row: Mapping[str, object] | None, snapshot: Mapping[str, object
     return "\n".join(lines)
 
 
-def baton_modal(workstream: str, snapshot: Mapping[str, object]) -> str:
-    """Everything recorded about one workstream's baton, with its whole handoff log."""
+def baton_modal(name: str, snapshot: Mapping[str, object]) -> str:
+    """Everything recorded about one baton, with its whole handoff log."""
     row = next(
-        (row for row in baton_rows(snapshot, history=True) if row["workstream"] == workstream),
+        (row for row in baton_rows(snapshot, history=True) if row["name"] == name),
         None,
     )
     if row is None:
-        return f"workstream {workstream} is no longer recorded"
+        return f"baton {name} is no longer recorded"
     handoffs = row["handoffs"]
     assert isinstance(handoffs, list)
     if row["state"] == "damaged":
-        lines = [f"workstream {workstream}", "state damaged", str(row["error"])]
+        lines = [f"baton {name}", "state damaged", str(row["error"])]
     else:
         prompt = row.get("pending_prompt")
         previous = (
@@ -404,10 +412,10 @@ def baton_modal(workstream: str, snapshot: Mapping[str, object]) -> str:
             else _NONE
         )
         lines = [
-            f"workstream {workstream}",
+            f"baton {name}",
             f"state {row['state']} · generation {row['generation']} · host {row['host']}"
             f" · launch mode {row['launch_mode']}",
-            f"parent workstream {_shown(row.get('parent_workstream'))}",
+            f"role {row['role']} · parent {_shown(row.get('parent_name'))}",
             f"session {_shown(row.get('session_id'))}",
             f"previous {previous}",
             f"folder {_shown(row.get('start_dir'))}",
@@ -418,10 +426,10 @@ def baton_modal(workstream: str, snapshot: Mapping[str, object]) -> str:
             f"last handoff {_when(row.get('last_handoff_at'))}",
             "",
             f"tmux {row['tmux']} · socket {snapshot['tmux_socket']}"
-            f" · session {tmux_session_name(workstream)}",
-            f"attach {_attach_command(workstream)}"
+            f" · session {tmux_session_name(name)}",
+            f"attach {_attach_command(name)}"
             if row["state"] != "released"
-            else f"start again with: portula coord --workstream {shlex.quote(workstream)}",
+            else f"start again with: portula coord --name {shlex.quote(name)}",
         ]
     lines += ["", f"Handoffs, oldest first ({len(handoffs)})"]
     lines += [f"  {_handoff_line(entry)}" for entry in handoffs] or ["  (none)"]
@@ -456,15 +464,15 @@ def node_modal(node_id: str, snapshot: Mapping[str, object]) -> str:
     lines += [brief(other) for other in children] or ["  (none)"]
     baton = _backing_baton(node, snap)
     if baton is not None:
-        lines += ["", "Baton", baton_modal(str(baton["workstream"]), snapshot)]
+        lines += ["", "Baton", baton_modal(str(baton["name"]), snapshot)]
     return "\n".join(lines)
 
 
 def chat_preview(view: Mapping[str, object]) -> str:
     """The org chart as ``portula org`` prints it for a chat: mobile cards, then Mermaid."""
     options = ""
-    if view.get("workstream"):
-        options += f" --workstream {shlex.quote(str(view['workstream']))}"
+    if view.get("baton"):
+        options += f" --baton {shlex.quote(str(view['baton']))}"
     if view.get("include_all"):
         options += " --all"
     return (
@@ -476,6 +484,11 @@ def chat_preview(view: Mapping[str, object]) -> str:
 def _cell(value: object, style: str | None = None) -> "Text":
     """Render one fixed-width table value with an explicit overflow marker."""
     return Text(str(value), style=style or "", no_wrap=True, overflow="ellipsis")
+
+
+def _role_cell(role: object, *, full: bool) -> "Text":
+    """Render a role by its full name, or by its short one where that would not fit."""
+    return _cell(_shown(role) if full else MOBILE_ROLE_SHORT.get(str(role), _shown(role)))
 
 
 def _number_cell(value: object) -> "Text":
@@ -495,14 +508,15 @@ def _fitted_widths(
     columns: Sequence[tuple[str, int, bool]],
     growth: Sequence[tuple[int, int]],
     row_count: int,
+    flexible_column: int,
 ) -> list[int]:
     """Column widths for the table's size, with the flexible one fitted around a scrollbar."""
-    widths = _column_widths(columns, growth, table.size.width)
+    widths = _column_widths(columns, growth, table.size.width, flexible_column)
     header_height = table.header_height if table.show_header else 0
     if table.size.width >= _COMPACT_TABLE_WIDTH and row_count + header_height > table.size.height:
-        fixed = sum(widths) - widths[_FLEXIBLE_COLUMN] + 2 * table.cell_padding * len(widths)
+        fixed = sum(widths) - widths[flexible_column] + 2 * table.cell_padding * len(widths)
         available = table.size.width - table.scrollbar_size_vertical
-        widths[_FLEXIBLE_COLUMN] = max(1, min(widths[_FLEXIBLE_COLUMN], available - fixed))
+        widths[flexible_column] = max(1, min(widths[flexible_column], available - fixed))
     return widths
 
 
@@ -510,7 +524,7 @@ def build_app(
     store: BatonStore,
     *,
     env: Mapping[str, str],
-    workstream: str | None = None,
+    baton: str | None = None,
     refresh_interval: float = 1.0,
     now: str | None = None,
 ):
@@ -535,7 +549,7 @@ def build_app(
             self.title_text = title
             self.body_text = body
             self.wide = wide
-            self.live = live  # ("node", node ID) or ("baton", workstream), re-read on refresh
+            self.live = live  # ("node", node ID) or ("baton", its name), re-read on refresh
 
         def compose(self) -> ComposeResult:
             with Vertical(id="show", classes="wide" if self.wide else ""):
@@ -660,7 +674,7 @@ def build_app(
         BINDINGS = [
             Binding("v", "view", "view"),
             Binding("h", "history", "history"),
-            Binding("w", "workstream", "workstream"),
+            Binding("b", "baton", "baton"),
             Binding("f", "role", "role"),
             Binding("o", "host", "host"),
             Binding("m", "chat", "chat"),
@@ -674,10 +688,10 @@ def build_app(
             self.theme = "textual-light"
             self._view = "org"
             self._show_history = False
-            self._workstream_filter = workstream
+            self._baton_filter = baton
             self._role_filter: str | None = None
             self._host_filter: str | None = None
-            self._known_workstreams: set[str] = {workstream} if workstream else set()
+            self._known_batons: set[str] = {baton} if baton else set()
             self._snapshot: dict[str, object] | None = None
             self._org_view: dict[str, object] | None = None
             self._org_rows: dict[str, dict[str, object]] = {}
@@ -700,14 +714,14 @@ def build_app(
             yield Footer()
 
         def on_mount(self) -> None:
-            for name, columns, growth in (
-                ("org", _ORG_COLUMNS, _ORG_GROWTH),
-                ("batons", _BATON_COLUMNS, _BATON_GROWTH),
+            for name, columns, growth, flexible in (
+                ("org", _ORG_COLUMNS, _ORG_GROWTH, _ORG_FLEXIBLE),
+                ("batons", _BATON_COLUMNS, _BATON_GROWTH, _BATON_FLEXIBLE),
             ):
                 table = self.query_one(f"#{name}", RunTable)
                 table.resize_callback = self._render_resized_table
                 table.cell_padding = 1
-                widths = _column_widths(columns, growth, table.size.width)
+                widths = _column_widths(columns, growth, table.size.width, flexible)
                 for (label, _compact, numeric), width in zip(columns, widths):
                     table.add_column(_number_cell(label) if numeric else label, width=width)
             self.action_refresh()
@@ -793,6 +807,7 @@ def build_app(
             table: DataTable,
             widths: list[int],
             rendered: dict[str, tuple[Text, ...]],
+            flexible_column: int,
         ) -> None:
             selected = self._cursor_key(table)
             viewport = (table.scroll_x, table.scroll_y)
@@ -822,7 +837,7 @@ def build_app(
             if resized or [str(row.key.value) for row in table.ordered_rows] != desired:
                 # Order by the cell objects the table now holds; sorting also repaints the
                 # rows at their new widths.
-                order_by = columns[_FLEXIBLE_COLUMN].key
+                order_by = columns[flexible_column].key
                 positions = {
                     id(table.get_cell(key, order_by)): index for index, key in enumerate(desired)
                 }
@@ -846,16 +861,16 @@ def build_app(
             snap = snapshot["store"]
             assert isinstance(snap, BatonSnapshot)
             captured_at = str(snapshot["captured_at"])
-            self._known_workstreams.update(str(b["workstream"]) for b in snap.coordinator_batons)
-            self._known_workstreams.update(d["workstream"] for d in snap.damaged_workstreams)
-            self._known_workstreams.update(
-                str(n["workstream"]) for n in snap.org_nodes if n.get("workstream") is not None
+            self._known_batons.update(str(b["name"]) for b in snap.coordinator_batons)
+            self._known_batons.update(d["name"] for d in snap.damaged_batons)
+            self._known_batons.update(
+                str(n["baton"]) for n in snap.org_nodes if n.get("baton") is not None
             )
             problem = ""
             try:
                 view = build_org_view(
                     store,
-                    workstream=self._workstream_filter,
+                    baton=self._baton_filter,
                     include_all=self._show_history,
                     now=captured_at,
                     snapshot=snap,
@@ -870,7 +885,9 @@ def build_app(
             )
             self._org_rows = {str(node["node_id"]): node for node in nodes}
             org_table = self.query_one("#org", DataTable)
-            org_widths = _fitted_widths(org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes))
+            org_widths = _fitted_widths(
+                org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes), _ORG_FLEXIBLE
+            )
             full_roles = org_widths[1] >= _FULL_ROLE_WIDTH
             self._reconcile(
                 org_table,
@@ -878,13 +895,9 @@ def build_app(
                 {
                     str(node["node_id"]): (
                         _cell(node["status"], _STATE_STYLES.get(str(node["status"]))),
-                        _cell(
-                            node["role"]
-                            if full_roles
-                            else MOBILE_ROLE_SHORT.get(str(node["role"]), node["role"])
-                        ),
+                        _role_cell(node["role"], full=full_roles),
                         _cell(_shown(node.get("host"))),
-                        _cell(_shown(node.get("workstream"))),
+                        _cell(_shown(node.get("baton"))),
                         _number_cell(_shown(node.get("generation"))),
                         _cell(f"{node['tree']}{node['node_id']}"),
                         _cell(_shown(node.get("label"))),
@@ -892,53 +905,61 @@ def build_app(
                     )
                     for node in nodes
                 },
+                _ORG_FLEXIBLE,
             )
 
             batons = baton_rows(
                 snapshot,
-                workstream=self._workstream_filter,
+                baton=self._baton_filter,
+                role=self._role_filter,
                 host=self._host_filter,
                 history=self._show_history,
             )
-            self._baton_rows = {str(row["workstream"]): row for row in batons}
+            self._baton_rows = {str(row["name"]): row for row in batons}
             baton_table = self.query_one("#batons", DataTable)
-            baton_widths = _fitted_widths(baton_table, _BATON_COLUMNS, _BATON_GROWTH, len(batons))
+            baton_widths = _fitted_widths(
+                baton_table, _BATON_COLUMNS, _BATON_GROWTH, len(batons), _BATON_FLEXIBLE
+            )
+            full_baton_roles = baton_widths[2] >= _FULL_ROLE_WIDTH
             self._reconcile(
                 baton_table,
                 baton_widths,
                 {
-                    str(row["workstream"]): (
+                    str(row["name"]): (
                         _cell(row["state"], _STATE_STYLES.get(str(row["state"]))),
-                        _cell(row["workstream"]),
-                        _cell(_shown(row.get("parent_workstream"))),
+                        _cell(row["name"]),
+                        _role_cell(row.get("role"), full=full_baton_roles),
+                        _cell(_shown(row.get("parent_name"))),
                         _cell(_shown(row.get("host"))),
                         _number_cell(_shown(row.get("generation"))),
                         _cell(row["tmux"], _TMUX_STYLES.get(str(row["tmux"]))),
-                        _cell(_tail(_shown(row.get("start_dir")), baton_widths[_FLEXIBLE_COLUMN])),
+                        _cell(_tail(_shown(row.get("start_dir")), baton_widths[_BATON_FLEXIBLE])),
                         _number_cell(_shown(row.get("swaps"))),
                         _cell(row["age"]),
                     )
                     for row in batons
                 },
+                _BATON_FLEXIBLE,
             )
 
-            workstream_text = self._workstream_filter or "all workstreams"
+            baton_text = self._baton_filter or "all batons"
             host_text = self._host_filter or "all hosts"
             self._subjects["org"] = (
                 f"PORTULA │ ORG │ {sum(1 for n in nodes if n['status'] == 'active')} active · "
                 f"{sum(1 for n in nodes if n['status'] == 'waiting')} waiting · "
-                f"{workstream_text} · {self._role_filter or 'all roles'} · {host_text} · "
+                f"{baton_text} · {self._role_filter or 'all roles'} · {host_text} · "
                 f"history {'shown · h hide' if self._show_history else 'hidden · h show'} · v batons"
             )
             total = len(snap.coordinator_batons)
             opened = sum(1 for b in snap.coordinator_batons if b["status"] != "released")
             self._subjects["batons"] = (
-                f"PORTULA │ BATONS │ {opened} open · {total} total · {workstream_text} · "
-                f"{host_text} · history {'shown' if self._show_history else 'hidden'} · v org"
+                f"PORTULA │ BATONS │ {opened} open · {total} total · {baton_text} · "
+                f"{self._role_filter or 'all roles'} · {host_text} · "
+                f"history {'shown' if self._show_history else 'hidden'} · v org"
             )
-            damaged = len(snap.damaged_workstreams)
+            damaged = len(snap.damaged_batons)
             warning = (
-                f"{damaged} damaged {'workstream' if damaged == 1 else 'workstreams'} · "
+                f"{damaged} damaged {'baton' if damaged == 1 else 'batons'} · "
                 if damaged
                 else ""
             )
@@ -974,7 +995,7 @@ def build_app(
                 detail = node_detail(node, snapshot)
             else:
                 row = self._selected_baton()
-                rule = f"── workstream {row['workstream']}" if row else "── no workstream selected"
+                rule = f"── baton {row['name']}" if row else "── no baton selected"
                 detail = baton_detail(row, snapshot)
             self.query_one("#rule", Static).update(rule)
             self.query_one("#detail", Static).update(detail)
@@ -1008,10 +1029,10 @@ def build_app(
             elif event.data_table.id == "batons":
                 row = self._selected_baton()
                 if row is not None:
-                    name = str(row["workstream"])
+                    name = str(row["name"])
                     self.push_screen(
                         Show(
-                            f"Workstream {name}",
+                            f"Baton {name}",
                             baton_modal(name, snapshot),
                             wide=True,
                             live=("baton", name),
@@ -1020,10 +1041,6 @@ def build_app(
 
         # Keys.
 
-        def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-            # Batons have no role.
-            return self._view == "org" if action == "role" else True
-
         def action_view(self) -> None:
             self._view = "batons" if self._view == "org" else "org"
             for name in ("org", "batons"):
@@ -1031,7 +1048,6 @@ def build_app(
                 table.display = self._view == name
                 if self._view == name:
                     table.focus()
-            self.refresh_bindings()
             self._update_subject()
             self._update_detail()
 
@@ -1056,12 +1072,12 @@ def build_app(
                 FilterPicker(title, all_label, choices, getattr(self, attribute)), picked
             )
 
-        def action_workstream(self) -> None:
+        def action_baton(self) -> None:
             self._pick(
-                "Workstream filter",
-                "All workstreams",
-                sorted(self._known_workstreams, key=str.casefold),
-                "_workstream_filter",
+                "Baton filter",
+                "All batons",
+                sorted(self._known_batons, key=str.casefold),
+                "_baton_filter",
             )
 
         def action_role(self) -> None:
@@ -1087,8 +1103,8 @@ def build_app(
                             ("v, tab", "switch between the org chart and the batons"),
                             ("enter", "everything about the selected row"),
                             ("h", f"{history} finished and released history"),
-                            ("w", "workstream filter"),
-                            ("f", "role filter (org chart)"),
+                            ("b", "baton filter"),
+                            ("f", "role filter"),
                             ("o", "host filter"),
                             ("m", "the org chart for a chat: mobile and Mermaid"),
                             ("r", "read the store now"),
@@ -1108,7 +1124,7 @@ def run(
     store: BatonStore,
     *,
     env: Mapping[str, str],
-    workstream: str | None = None,
+    baton: str | None = None,
     refresh_interval: float = 1.0,
     now: str | None = None,
     stream: TextIO | None = None,
@@ -1118,7 +1134,7 @@ def run(
         print(_MISSING, file=stream if stream is not None else sys.stderr)
         return 2
     build_app(
-        store, env=env, workstream=workstream, refresh_interval=refresh_interval, now=now
+        store, env=env, baton=baton, refresh_interval=refresh_interval, now=now
     ).run()
     return 0
 

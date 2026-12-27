@@ -158,14 +158,6 @@ def find_project_roots(
     return base, None
 
 
-def repository_name(git_common_dir: Path) -> str:
-    """Return the repository's name, which is the same in every one of its linked worktrees."""
-    name = git_common_dir.name
-    if name.startswith("."):  # `<name>/.git`, or a bare repository kept in a hidden folder
-        return git_common_dir.parent.name
-    return name.removesuffix(".git")
-
-
 def expand_home(raw: str, env: Mapping[str, str]) -> Path:
     """Expand a leading ``~`` from *env*, so a caller's HOME always decides where its state is."""
     if raw == "~" or raw.startswith("~/"):
@@ -370,7 +362,7 @@ def resolve_roots(
     try:
         capture_root, common = find_project_roots(start, env=env_map)
     except PortulaError as exc:
-        # A named workstream does not depend on the folder the command runs from.
+        # A command that finds a baton does not depend on the folder the command runs from.
         capture_root, common, project_error = start.resolve(), None, exc
 
     explicit = state_dir if state_dir is not None else (env_map.get("PORTULA_STATE_DIR") or None)

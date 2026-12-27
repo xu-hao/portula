@@ -127,18 +127,18 @@ class Codex:
         )
         return json.loads(out.read_text())
 
-    def coordinator(self, workstream: str, *steps: dict[str, object]) -> list[list]:
-        """Run *steps* in the Codex that the loop of *workstream*'s pane starts; the pane then ends."""
+    def coordinator(self, name: str, *steps: dict[str, object]) -> list[list]:
+        """Run *steps* in the Codex that the loop of *name*'s pane starts; the pane then ends."""
         plan, out = self._plan(steps)
         code, _, err = run_cli(
-            ["_coord-run", "--no-loop", "--workstream", workstream], cwd=self.repo,
+            ["_coord-run", "--no-loop", "--name", name], cwd=self.repo,
             env={"PATH": self.path, "STUB_PLAN": plan, "PYTHONPATH": str(Path(process.__file__).parents[1])},
         )
         assert code == 0, err
         return json.loads(out.read_text())
 
-    def claim(self, workstream: str, *argv: str) -> dict:
-        return self.ok("coord", "--workstream", workstream, "--host", "codex", "--no-attach", *argv)
+    def claim(self, name: str, *argv: str) -> dict:
+        return self.ok("coord", "--name", name, "--host", "codex", "--no-attach", *argv)
 
     def ok(self, *argv: str) -> dict:
         code, out, err = run_cli([*argv, "--json"], cwd=self.repo, env={"PATH": self.path})
@@ -163,12 +163,12 @@ def test_a_codex_coordinator_gets_its_role_although_codex_shares_a_server(codex:
     codex.claim("cdx")
     ((code, out, err),) = codex.coordinator("cdx", codex.session_start("own"))
     assert (code, err) == (0, "")
-    assert "managed coordinator workstream=cdx generation=1 host=codex" in out
+    assert "managed coordinator baton=cdx generation=1 host=codex" in out
     assert codex.sessions() == {"own"}
     assert codex.server() is None
 
 
-def test_codex_coordinators_keep_their_own_workstreams_beside_a_shared_server(codex: Codex) -> None:
+def test_codex_coordinators_keep_their_own_batons_beside_a_shared_server(codex: Codex) -> None:
     codex.claim("cdx")
     codex.claim("cdx2")
     # The first coordinator's child starts the server, which keeps that coordinator's environment.
@@ -180,11 +180,11 @@ def test_codex_coordinators_keep_their_own_workstreams_beside_a_shared_server(co
     second, moved = codex.coordinator(
         "cdx2", codex.session_start("two"), codex.portula("two", "handoff", "--to", "claude")
     )
-    assert "workstream=cdx2 " in second[1]
+    assert "baton=cdx2 " in second[1]
     assert moved[0] == 0, moved[2]
-    batons = {b["workstream"]: b["generation"] for b in codex.ok("status")["coordinator_batons"]}
+    batons = {b["name"]: b["generation"] for b in codex.ok("status")["coordinator_batons"]}
     assert batons == {"cdx": 1, "cdx2": 2}
-    assert "workstream=cdx " in first[0][1]
+    assert "baton=cdx " in first[0][1]
 
 
 @pytest.mark.skipif(
@@ -202,7 +202,7 @@ def test_an_ordinary_session_of_a_server_that_a_coordinator_started_cannot_act_a
     before = codex.ok("status")
     started, moved, named = codex.terminal(
         codex.session_start("plain"), codex.portula("plain", "handoff", *action),
-        codex.portula("plain", "handoff", *action, "--workstream", "cdx"),
+        codex.portula("plain", "handoff", *action, "--name", "cdx"),
     )
     assert started == [0, "{}\n", ""]
     for code, _, err in (moved, named):
@@ -218,9 +218,9 @@ def test_every_codex_launch_uses_the_option_if_that_codex_has_it(codex: Codex, h
     plan = codex.claim("cdx", "--prompt", "- Go")["attach_plan"]
     assert plan["argv"] == ["codex", *option, "--", "- Go"]
     codex.coordinator("cdx")
-    assert codex.ok("attach", "--workstream", "cdx")["host_argv"] == ["codex", *option]
+    assert codex.ok("attach", "--name", "cdx")["host_argv"] == ["codex", *option]
     codex.coordinator("cdx")  # the pane is started again
-    moved = codex.ok("handoff", "--to", "codex", "--workstream", "cdx", "--resume-session-id", "t-1", "--prompt", "Next")
+    moved = codex.ok("handoff", "--to", "codex", "--name", "cdx", "--resume-session-id", "t-1", "--prompt", "Next")
     assert moved["attach_plan"]["argv"] == ["codex", "resume", *option, "t-1", "Next"]
     codex.coordinator("cdx")
     codex.coordinator("cdx")
@@ -232,7 +232,7 @@ def test_every_codex_launch_uses_the_option_if_that_codex_has_it(codex: Codex, h
 def test_pre_create_leaves_the_prompt_to_the_pane_when_coordinators_run_without_the_server(codex: Codex) -> None:
     codex.claim("cdx")
     moved = codex.ok(
-        "handoff", "--to", "codex", "--workstream", "cdx", "--resume-session-id", "t-1", "--prompt", "Next",
+        "handoff", "--to", "codex", "--name", "cdx", "--resume-session-id", "t-1", "--prompt", "Next",
         "--pre-create",
     )
     assert moved["pre_created"] is False
@@ -246,7 +246,7 @@ def test_a_codex_that_cannot_be_asked_is_not_launched_and_keeps_the_prompt(codex
     codex.claim("cdx", "--prompt", "Go")
     (codex.folder / "codex").write_text("#!/nonexistent/interpreter\n")
     code, _, err = run_cli(
-        ["_coord-run", "--workstream", "cdx"], cwd=codex.repo, env={"PATH": codex.path}
+        ["_coord-run", "--name", "cdx"], cwd=codex.repo, env={"PATH": codex.path}
     )
     assert code == 1 and "codex --help failed" in err
     (baton,) = codex.ok("status")["coordinator_batons"]
@@ -272,7 +272,7 @@ def test_no_pane_above_is_certain_only_if_nothing_is_hidden(
     if case != "unreadable":
         add(os.getppid(), 1, "codex", "app-server")
     if case == "container":  # the coordinator's pane can be seen, and is not above this process
-        add(99999999, 1, "python", "-m", "portula", "_coord-run", "--workstream", "ops")
+        add(99999999, 1, "python", "-m", "portula", "_coord-run", "--name", "ops")
     (proc / "self" / "ns").mkdir(parents=True)
     (proc / "self" / "ns" / "pid").symlink_to("pid:[4026531836]" if case == "system" else "pid:[4026532000]")
     monkeypatch.setattr(process, "_PROC", proc)

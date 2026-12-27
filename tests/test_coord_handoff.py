@@ -15,6 +15,7 @@ import uuid
 
 import pytest
 
+import legacy_stores
 from coordinator_pane import SRC, Pane
 from portula import coord
 from portula.cli import main as cli_main
@@ -55,8 +56,8 @@ def run_cli(
         clean_env.update(env)
     if argv[0] == "_coord-run":
         # A process of its own, as in the tmux pane: portula looks for it above the host's commands.
-        if "--workstream" not in argv:
-            argv = [*argv, "--workstream", cwd.name]
+        if "--name" not in argv:
+            argv = [*argv, "--name", "portfolio"]
         proc = subprocess.run(
             [sys.executable, "-P", "-m", "portula", *argv],
             cwd=cwd, env={**clean_env, "PYTHONPATH": str(SRC), "PWD": str(cwd)},
@@ -75,16 +76,16 @@ def run_cli(
 
 
 def register_session(
-    repo: Path, *, host: str, session_id: str, role: str = "workstream-coordinator", now: str | None = None
+    repo: Path, *, host: str, session_id: str, role: str = "portfolio-coordinator", now: str | None = None
 ) -> dict[str, object]:
     """Record a host session the way production does: through the ``session-start`` hook."""
     argv = ["hook", "session-start", "--host", host]
     if now is not None:
         argv += ["--now", now]
     payload = {"session_id": session_id, "cwd": str(repo)}
-    if role == "workstream-coordinator":
+    if role == "portfolio-coordinator":
         ((code, out, err),) = Pane(repo.parent).run(
-            managed_env(repo, "repo"), Pane.portula(*argv, stdin=payload), cwd=repo
+            managed_env(repo, "portfolio"), Pane.portula(*argv, stdin=payload), cwd=repo
         )
     else:
         code, out, err = run_cli(argv, cwd=repo, stdin_text=json.dumps(payload), env={"PORTULA_ROLE": role})
@@ -187,7 +188,7 @@ sys.exit(1 if "has-session" in args or "display-message" in args else 0)
 """
 
 
-# The same, but it remembers its sessions, as {name: workstream option}, with "$<name>" as their ID.
+# The same, but it remembers its sessions, as {name: baton option}, with "$<name>" as their ID.
 LIVE_TMUX = """
 import json, sys
 from pathlib import Path
@@ -217,10 +218,10 @@ def user_config() -> Path:
     return path
 
 
-def managed_env(repo: Path, workstream: str) -> dict[str, str]:
+def managed_env(repo: Path, name: str) -> dict[str, str]:
     """Return the environment `portula coord` gives the current holder of the baton."""
     config = load_config(start_dir=repo)
-    baton = BatonStore(config.roots).get_baton(workstream)
+    baton = BatonStore(config.roots).get_baton(name)
     assert baton is not None
     return coord.build_baton_env_vars(baton, state_root=config.roots.state_root)
 
@@ -426,29 +427,29 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     assert created["format"] == "portula-coord-v1"
     assert created["action"] == "created"
     assert created["attached"] is False
-    assert created["baton"]["workstream"] == "repo"
+    assert created["baton"]["name"] == "portfolio"
     assert created["baton"]["generation"] == 1
     assert created["baton"]["host"] == "agy"
     assert created["baton"]["status"] == "pending_launch"
     assert created["baton"]["pending_prompt"] == "Coordinate sprint."
     assert created["baton"]["launch_mode"] == "tmux"
     assert created["attach_plan"]["argv"] == ["agy", "-i=Coordinate sprint."]
-    assert created["tmux"]["session"] == "portula-repo"
+    assert created["tmux"]["session"] == "portula-portfolio"
     assert created["tmux"]["started"] is True
     socket = created["tmux"]["socket"]
     assert socket.startswith("portula-") and len(socket) == len("portula-") + 12
-    assert created["tmux"]["attach_command"] == f"tmux -L {socket} attach-session -t =portula-repo"
+    assert created["tmux"]["attach_command"] == f"tmux -L {socket} attach-session -t =portula-portfolio"
     new_sessions = [c for c in tmux_calls(fake_tmux_bin) if "new-session" in c]
     assert len(new_sessions) == 1
     run_argv = new_sessions[0][new_sessions[0].index("--") + 1 :]
     assert run_argv[1:5] == ["-P", "-m", "portula", "_coord-run"]
-    assert run_argv[run_argv.index("--workstream") + 1] == "repo"
-    assert run_argv[run_argv.index("--tmux-session") + 1] == "portula-repo"
+    assert run_argv[run_argv.index("--name") + 1] == "portfolio"
+    assert run_argv[run_argv.index("--tmux-session") + 1] == "portula-portfolio"
 
     register_session(repo, host="agy", session_id="agy-coord-1", now="2026-12-15T09:05:30Z")
     # From here on the session that was started is there.
     write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
-    (fake_tmux_bin / "sessions.json").write_text(json.dumps({"portula-repo": b"repo".hex()}))
+    (fake_tmux_bin / "sessions.json").write_text(json.dumps({"portula-portfolio": b"portfolio".hex()}))
 
     # Status exposes coordinator_batons additively without breaking sessions.
     code, out, err = run_cli(["status", "--json"], cwd=repo)
@@ -462,7 +463,7 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     code, text_status, err = run_cli(["status"], cwd=repo)
     assert code == 0, err
     assert "coordinator_batons (1):" in text_status
-    assert "repo gen=1 host=agy status=pending_launch" in text_status
+    assert "portfolio role=portfolio-coordinator gen=1 host=agy status=pending_launch" in text_status
 
     # Re-attach with same host or no host succeeds without incrementing generation.
     code, out, err = run_cli(["coord", "--no-attach", "--json"], cwd=repo)
@@ -474,18 +475,18 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     # Conflicting --host without --force-new is rejected.
     code, _, err = run_cli(["coord", "--host", "claude", "--no-attach"], cwd=repo)
     assert code == 1
-    assert "already has an active/pending baton on agy" in err
+    assert "is already active or pending on agy" in err
 
     # Conflicting --prompt on re-attach without --force-new is rejected.
     code, _, err = run_cli(["coord", "--prompt", "Override", "--no-attach"], cwd=repo)
     assert code == 1
     assert "omit --prompt to re-attach" in err
 
-    # Separate workstream coexists independently.
+    # Separate baton coexists independently.
     code, out, err = run_cli(
         [
             "coord",
-            "--workstream",
+            "--name",
             "release-ops",
             "--host",
             "codex",
@@ -497,7 +498,7 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
         cwd=repo,
     )
     assert code == 0, err
-    assert json.loads(out)["baton"]["workstream"] == "release-ops"
+    assert json.loads(out)["baton"]["name"] == "release-ops"
 
     # --force-new overrides default baton and logs attach-override audit entry.
     code, out, err = run_cli(
@@ -523,7 +524,7 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     # --force-new kills the replaced baton's tmux session before starting the new one.
     calls = tmux_calls(fake_tmux_bin)
     kill_idx = max(i for i, c in enumerate(calls) if "kill-session" in c)
-    assert calls[kill_idx][-2:] == ["-t", "$portula-repo"]
+    assert calls[kill_idx][-2:] == ["-t", "$portula-portfolio"]
     after_kill = calls[kill_idx + 1 :]
     start_idx = next(i for i, c in enumerate(after_kill) if "new-session" in c)
     # Only existence probes may run between the kill and the replacement session's start.
@@ -554,9 +555,9 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
     assert handoff["baton"]["host"] == "agy"
 
     # Release the baton (with caller env matching agy-coord-1 -> releases that session row).
-    release = ["--release", "--reason", "workstream complete", "--now", "2026-12-15T09:20:00Z", "--json"]
+    release = ["--release", "--reason", "baton complete", "--now", "2026-12-15T09:20:00Z", "--json"]
     ((code, out, err),) = Pane(tmp_path).run(
-        {**managed_env(repo, "repo"), "PORTULA_SESSION_ID": "agy-coord-1"},
+        {**managed_env(repo, "portfolio"), "PORTULA_SESSION_ID": "agy-coord-1"},
         Pane.portula("handoff", *release), cwd=repo,
     )
     assert code == 0, err
@@ -599,7 +600,7 @@ def test_baton_lifecycle_reattach_force_new_release_and_status(
 
     # Verify append-only audit log recorded every transition in order.
     store = BatonStore(load_config(start_dir=repo).roots)
-    history = store.list_handoffs(workstream="repo")
+    history = store.list_handoffs(name="portfolio")
     assert [(h["generation"], h["trigger"], h["to_host"]) for h in history] == [
         (1, "start", "agy"),
         (2, "attach-override", "claude"),
@@ -613,7 +614,7 @@ def test_baton_cas_conflict_caller_ownership_and_concurrent_handoff_race(tmp_pat
     store = BatonStore(load_config(start_dir=repo).roots)
     baton, _ = store.start_baton(
         start_dir=repo, start_repository=repo / ".git",
-        workstream="repo",
+        name="portfolio",
         host="agy",
         session_id="agy-sess-1",
         status="active",
@@ -636,7 +637,7 @@ def test_baton_cas_conflict_caller_ownership_and_concurrent_handoff_race(tmp_pat
         env={"CLAUDE_SESSION_ID": "claude-intruder"},
     )
     assert code == 1
-    assert "does not hold the baton" in err
+    assert "does not hold baton" in err
 
     # Matching host but mismatched session_id fails closed.
     code, _, err = run_cli(
@@ -645,13 +646,13 @@ def test_baton_cas_conflict_caller_ownership_and_concurrent_handoff_race(tmp_pat
         env={"ANTIGRAVITY_CONVERSATION_ID": "agy-other-session"},
     )
     assert code == 1
-    assert "does not hold the baton" in err
+    assert "does not hold baton" in err
 
     # Concurrent CAS handoff race: exactly one succeeds, the other fails closed.
     def attempt(target: str) -> tuple[str, bool, str]:
         try:
             new_baton, _, _ = store.handoff_baton(
-                workstream="repo",
+                name="portfolio",
                 to_host=target,
                 expected_generation=1,
                 caller_host="agy",
@@ -677,7 +678,7 @@ def test_baton_cas_conflict_caller_ownership_and_concurrent_handoff_race(tmp_pat
         cwd=repo,
         env={
             "PORTULA_COORD_MANAGED": "1",
-            "PORTULA_BATON_WORKSTREAM": "repo",
+            "PORTULA_BATON_NAME": "portfolio",
             "PORTULA_BATON_GENERATION": "1",
         },
     )
@@ -1011,7 +1012,7 @@ def test_coord_run_switch_loop_across_agy_claude_and_codex_in_one_pane(
 
     src_dir = Path(__file__).resolve().parents[1] / "src"
     env_keys = (
-        "PORTULA_COORD_MANAGED", "PORTULA_BATON_WORKSTREAM", "PORTULA_BATON_GENERATION",
+        "PORTULA_COORD_MANAGED", "PORTULA_BATON_NAME", "PORTULA_BATON_GENERATION",
         "PORTULA_ROLE", "PORTULA_STATE_DIR", "PORTULA_HOST", "PORTULA_SESSION_ID",
         "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID",
     )
@@ -1090,8 +1091,8 @@ assert json.loads(res.stdout)["baton"]["generation"] == 3
     assert code == 0, err
     result = json.loads(out)
     assert result["exited_reason"] == "exited"
-    assert "[portula coord] ws:repo · repo · gen:1 · agy" in err
-    assert "switching workstream 'repo' (gen 1 -> 2): agy -> claude" in err
+    assert "[portula coord] baton:portfolio · portfolio-coord · repo · gen:1 · agy" in err
+    assert "switching baton 'portfolio' (gen 1 -> 2): agy -> claude" in err
 
     calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
     assert [c["host"] for c in calls] == ["agy", "claude", "codex"]
@@ -1102,7 +1103,7 @@ assert json.loads(res.stdout)["baton"]["generation"] == 3
     uuid.UUID(claude_uuid)
     assert claude_argv[2:] == [
         "-n",
-        "portula coord (repo · gen 2)",
+        "portula coord (portfolio · gen 2)",
         "Take over #66.\nCheck ticket comment first.",
     ]
     assert calls[2]["argv"] == ["Finish verification on #66."]
@@ -1111,9 +1112,9 @@ assert json.loads(res.stdout)["baton"]["generation"] == 3
     state_root = str(Path(os.environ["XDG_STATE_HOME"]) / "portula")
     agy_env = calls[0]["env"]
     assert agy_env["PORTULA_COORD_MANAGED"] == "1"
-    assert agy_env["PORTULA_BATON_WORKSTREAM"] == "repo"
+    assert agy_env["PORTULA_BATON_NAME"] == "portfolio"
     assert agy_env["PORTULA_BATON_GENERATION"] == "1"
-    assert agy_env["PORTULA_ROLE"] == "workstream-coordinator"
+    assert agy_env["PORTULA_ROLE"] == "portfolio-coordinator"
     assert agy_env["PORTULA_STATE_DIR"] == state_root
     assert calls[1]["env"]["PORTULA_BATON_GENERATION"] == "2"
     assert calls[1]["env"]["PORTULA_SESSION_ID"] == claude_uuid
@@ -1127,16 +1128,16 @@ assert json.loads(res.stdout)["baton"]["generation"] == 3
         c[-1] for c in tmux_calls(fake_tmux_bin) if "set-option" in c and "status-left" in c
     ]
     assert [u.split("#[default] ")[1].strip() for u in status_updates] == [
-        "ws:repo · repo · gen:1 · agy",
-        "ws:repo · repo · gen:2 · claude",
-        "ws:repo · repo · gen:3 · codex",
+        "baton:portfolio · portfolio-coord · repo · gen:1 · agy",
+        "baton:portfolio · portfolio-coord · repo · gen:2 · claude",
+        "baton:portfolio · portfolio-coord · repo · gen:3 · codex",
     ]
     assert all(
         c[c.index("-L") + 1] == socket for c in tmux_calls(fake_tmux_bin) if "set-option" in c
     )
 
     store = BatonStore(load_config(start_dir=repo).roots)
-    final_baton = store.get_baton("repo")
+    final_baton = store.get_baton("portfolio")
     assert final_baton is not None
     assert final_baton["generation"] == 3
     assert final_baton["host"] == "codex"
@@ -1166,7 +1167,7 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     assert code == 0, err
     plan = json.loads(out)["attach_plan"]
     assert plan["argv"] == [
-        "claude", "--session-id", "<session_uuid>", "-n", "portula coord (repo · gen 1)", "Boot"
+        "claude", "--session-id", "<session_uuid>", "-n", "portula coord (portfolio · gen 1)", "Boot"
     ]
     assert "pre_launch_argv" not in plan
     assert not log_file.exists()
@@ -1179,13 +1180,13 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     assert calls[0][0] == "--session-id"
     assigned_uuid = calls[0][1]
     uuid.UUID(assigned_uuid)
-    assert calls[0][2:] == ["-n", "portula coord (repo · gen 1)", "Boot"]
-    assert calls[1] == ["--resume", assigned_uuid, "-n", "portula coord (repo · gen 1)"]
+    assert calls[0][2:] == ["-n", "portula coord (portfolio · gen 1)", "Boot"]
+    assert calls[1] == ["--resume", assigned_uuid, "-n", "portula coord (portfolio · gen 1)"]
 
     code, cmd_text, err = run_cli(["attach", "--print-command"], cwd=repo, env=env)
     assert code == 0, err
     assert cmd_text.startswith("tmux -L portula-")
-    assert cmd_text.rstrip().endswith("attach-session -t =portula-repo")
+    assert cmd_text.rstrip().endswith("attach-session -t =portula-portfolio")
 
 
 def test_codex_queue_precreate_and_no_loop_stop(tmp_path: Path) -> None:
@@ -1246,7 +1247,7 @@ subprocess.run(
     assert attach_info["baton"]["pending_prompt"] is None
     assert attach_info["host_argv"] == ["codex", "resume", "thread-xyz-789"]
     assert attach_info["argv"][:2] == ["tmux", "-L"]
-    assert attach_info["argv"][3:] == ["attach-session", "-t", "=portula-repo"]
+    assert attach_info["argv"][3:] == ["attach-session", "-t", "=portula-portfolio"]
 
     # Subsequent pane launch runs `codex resume thread-xyz-789`.
     code, _, err = run_cli(["_coord-run"], cwd=repo, env=env)
@@ -1337,7 +1338,7 @@ def test_agy_optional_conversation_service_precreate_and_fallback(tmp_path: Path
         assert code == 1
         assert "HTTP 500" in err
         store = BatonStore(load_config(start_dir=repo).roots)
-        assert store.get_baton("repo")["generation"] == 2  # untouched!
+        assert store.get_baton("portfolio")["generation"] == 2  # untouched!
 
         # Success creates conversation and stores launch_mode='agy-ls' with agy -r <id> attach cmd.
         server_state["status"] = 200
@@ -1487,11 +1488,11 @@ def test_relative_quota_cmd_claude_resume_session_and_release(
         "--resume",
         existing_uuid,
         "-n",
-        "portula coord (repo · gen 2)",
+        "portula coord (portfolio · gen 2)",
         "Resume interactive Claude.",
     ]
 
-    # Register active workstream-coordinator matching baton.session_id, then hand off -> released!
+    # Register active portfolio-coordinator matching baton.session_id, then hand off -> released!
     register_session(repo, host="claude", session_id=existing_uuid)
     code, out, err = run_cli(["handoff", "--to", "codex", "--json"], cwd=repo)
     assert code == 0, err
@@ -1573,7 +1574,7 @@ with open({str(log_file)!r}, "w", encoding="utf-8") as fh:
     assert bystander.read_text(encoding="utf-8") == "{}"
 
     # A symlink with a snapshot name is refused without following it.
-    link = state_root / ".coord-env.portula-repo.link.json"
+    link = state_root / ".coord-env.portula-portfolio.link.json"
     link.symlink_to(bystander)
     code, _, err = run_cli(["_coord-run", "--env-file", str(link)], cwd=repo)
     assert code == 1
@@ -1583,7 +1584,7 @@ with open({str(log_file)!r}, "w", encoding="utf-8") as fh:
 
     # A snapshot that cannot be used is still removed, and no host is launched.
     for bad in ("not json", "[]", '{"PATH": 1}'):
-        broken = state_root / ".coord-env.portula-repo.broken.json"
+        broken = state_root / ".coord-env.portula-portfolio.broken.json"
         broken.write_text(bad, encoding="utf-8")
         code, _, err = run_cli(["_coord-run", "--env-file", str(broken)], cwd=repo)
         assert code == 1
@@ -1592,7 +1593,7 @@ with open({str(log_file)!r}, "w", encoding="utf-8") as fh:
         assert not log_file.exists()
 
     # A valid snapshot is the host's environment, and is gone once it has been read.
-    good = state_root / ".coord-env.portula-repo.good.json"
+    good = state_root / ".coord-env.portula-portfolio.good.json"
     good.write_text(json.dumps({"PATH": path_env, "HOME": os.environ["HOME"], "FAKE_API_KEY": "from-snapshot"}), encoding="utf-8")
     code, _, err = run_cli(
         ["_coord-run", "--env-file", str(good)], cwd=repo, env={"FAKE_API_KEY": "from-tmux-server"}
@@ -1613,13 +1614,13 @@ def test_status_bar_failure_does_not_abort_the_handoff_loop(
     repo = init_git_repo(tmp_path / "repo")
     config = load_config(start_dir=repo)
     store = BatonStore(config.roots)
-    store.start_baton(start_dir=repo, start_repository=repo / ".git", workstream="repo", host="codex")
+    store.start_baton(start_dir=repo, start_repository=repo / ".git", name="portfolio", host="codex")
     launched: list[str] = []
 
     def fake_host(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         launched.append(Path(argv[0]).name)
         if launched == ["codex"]:
-            store.start_baton(start_dir=repo, start_repository=repo / ".git", workstream="repo", host="agy", force_new=True)
+            store.start_baton(start_dir=repo, start_repository=repo / ".git", name="portfolio", host="agy", force_new=True)
         return subprocess.CompletedProcess(argv, 0)
 
     def failing_status(*args: object, **kwargs: object) -> None:
@@ -1631,11 +1632,11 @@ def test_status_bar_failure_does_not_abort_the_handoff_loop(
     monkeypatch.setattr(coord.subprocess, "run", fake_host)
     target = coord.TmuxTarget(
         executable="tmux", socket="unused", config_path=tmp_path / "tmux.conf", session="unused",
-        workstream="repo",
+        name="portfolio",
     )
 
     result = coord.run_coord_loop(
-        store=store, config=config, workstream="repo", env={}, tmux_target=target
+        store=store, config=config, name="portfolio", env={}, tmux_target=target
     )
 
     assert launched == ["codex", "agy"]
@@ -1650,7 +1651,8 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
     store.register_session(
         host="codex",
         session_id="coord-codex-1",
-        role="workstream-coordinator",
+        role="portfolio-coordinator",
+        baton_holder=True,
         now="2026-12-15T12:00:00Z",
     )
     store.register_session(
@@ -1661,7 +1663,7 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
     )
     store.start_baton(
         start_dir=repo, start_repository=repo / ".git",
-        workstream="repo",
+        name="portfolio",
         host="codex",
         session_id="coord-codex-1",
         status="active",
@@ -1675,8 +1677,8 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
         env={"PORTULA_SESSION_ID": "worker-codex-1"},
     )
     assert code == 1
-    assert "does not hold the baton" in err or "delegated role" in err
-    assert store.get_baton("repo")["generation"] == 1
+    assert "does not hold baton" in err or "delegated role" in err
+    assert store.get_baton("portfolio")["generation"] == 1
     assert store.get_session(host="codex", session_id="worker-codex-1")["status"] == "active"
 
     # Also fail closed for an unregistered wrong PORTULA_SESSION_ID without PORTULA_HOST.
@@ -1686,15 +1688,15 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
         env={"PORTULA_SESSION_ID": "some-other-session"},
     )
     assert code == 1
-    assert "does not hold the baton" in err
-    assert store.get_baton("repo")["generation"] == 1
+    assert "does not hold baton" in err
+    assert store.get_baton("portfolio")["generation"] == 1
 
     # 2) Interactive baton with session_id=None on codex: same-host delegated child worker
     #    must be rejected (both via registered sessions.role and via PORTULA_ROLE env) and must
     #    never have its own worker session released.
     store.start_baton(
         start_dir=repo, start_repository=repo / ".git",
-        workstream="no-sid",
+        name="no-sid",
         host="codex",
         session_id=None,
         status="active",
@@ -1702,8 +1704,8 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
     )
     # Delegated worker via CODEX_THREAD_ID (registered in sessions as leaf-worker).
     for extra_args in (
-        ["handoff", "--workstream", "no-sid", "--to", "agy"],
-        ["handoff", "--workstream", "no-sid", "--release"],
+        ["handoff", "--name", "no-sid", "--to", "agy"],
+        ["handoff", "--name", "no-sid", "--release"],
     ):
         code, _, err = run_cli(
             extra_args,
@@ -1719,7 +1721,7 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
     # Delegated role via PORTULA_ROLE env (even without a sessions row) must be rejected.
     for role in ("leaf-worker", "reviewer", "epic-coordinator"):
         code, _, err = run_cli(
-            ["handoff", "--workstream", "no-sid", "--to", "agy"],
+            ["handoff", "--name", "no-sid", "--to", "agy"],
             cwd=repo,
             env={"PORTULA_ROLE": role},
         )
@@ -1729,13 +1731,13 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
     # Direct store release must never clobber a non-coordinator session even if its ID matches.
     store.start_baton(
         start_dir=repo, start_repository=repo / ".git",
-        workstream="guard-role",
+        name="guard-role",
         host="codex",
         session_id="worker-codex-1",
         status="active",
         now="2026-12-15T12:02:00Z",
     )
-    _, released = store.release_baton(workstream="guard-role", now="2026-12-15T12:02:05Z")
+    _, released = store.release_baton(name="guard-role", now="2026-12-15T12:02:05Z")
     assert released == []
     assert store.get_session(host="codex", session_id="worker-codex-1")["status"] == "active"
 
@@ -1759,7 +1761,7 @@ def test_missing_executable_preserves_pending_prompt_and_active_claude_none_sess
     assert code == 1
     assert "host executable 'codex' was not found on PATH" in err
     store = BatonStore(load_config(start_dir=repo).roots)
-    assert store.get_baton("repo") is None
+    assert store.get_baton("portfolio") is None
     assert not (tmux_only_bin / "tmux_calls.jsonl").exists() or not any(
         "new-session" in c for c in tmux_calls(tmux_only_bin)
     )
@@ -1768,7 +1770,7 @@ def test_missing_executable_preserves_pending_prompt_and_active_claude_none_sess
     #    activating baton or clearing pending_prompt.
     store.start_baton(
         start_dir=repo, start_repository=repo / ".git",
-        workstream="repo",
+        name="portfolio",
         host="codex",
         pending_prompt="Preserve this prompt",
         now="2026-12-15T12:00:00Z",
@@ -1776,7 +1778,7 @@ def test_missing_executable_preserves_pending_prompt_and_active_claude_none_sess
     code, _, err = run_cli(["_coord-run"], cwd=repo, env={"PATH": path_with_git(empty_bin)})
     assert code == 1
     assert "not found on PATH" in err
-    baton = store.get_baton("repo")
+    baton = store.get_baton("portfolio")
     assert baton is not None
     assert baton["status"] == "pending_launch"
     assert baton["pending_prompt"] == "Preserve this prompt"
@@ -1802,16 +1804,16 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
         "codex",
         "Preserve this prompt",
     ]
-    assert store.get_baton("repo")["status"] == "active"
-    assert store.get_baton("repo")["pending_prompt"] is None
+    assert store.get_baton("portfolio")["status"] == "active"
+    assert store.get_baton("portfolio")["pending_prompt"] is None
 
     # 2) Pending claude baton with missing `claude` must NOT persist a phantom UUID.
     store.start_baton(
         start_dir=repo, start_repository=repo / ".git",
-        workstream="claude-miss", host="claude", pending_prompt="Keep me", now="2026-12-15T12:05:00Z"
+        name="claude-miss", host="claude", pending_prompt="Keep me", now="2026-12-15T12:05:00Z"
     )
     code, _, err = run_cli(
-        ["_coord-run", "--workstream", "claude-miss"], cwd=repo, env={"PATH": path_with_git(empty_bin)}
+        ["_coord-run", "--name", "claude-miss"], cwd=repo, env={"PATH": path_with_git(empty_bin)}
     )
     assert code == 1
     assert "not found on PATH" in err
@@ -1824,7 +1826,7 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     #    `--session-id <uuid>`, NEVER execute `claude --resume None`.
     store.start_baton(
         start_dir=repo, start_repository=repo / ".git",
-        workstream="claude-active-none",
+        name="claude-active-none",
         host="claude",
         session_id=None,
         status="active",
@@ -1840,7 +1842,7 @@ with open({str(claude_log)!r}, "a", encoding="utf-8") as fh:
 """,
     )
     code, _, err = run_cli(
-        ["_coord-run", "--workstream", "claude-active-none"], cwd=repo, env={"PATH": path_with_git(real_bin)}
+        ["_coord-run", "--name", "claude-active-none"], cwd=repo, env={"PATH": path_with_git(real_bin)}
     )
     assert code == 0, err
     invoked = json.loads(claude_log.read_text(encoding="utf-8").splitlines()[0])
@@ -1920,7 +1922,7 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     code, _, err = run_cli(
         [
             "coord",
-            "--workstream",
+            "--name",
             "ci",
             "--host",
             "claude",
@@ -1931,7 +1933,7 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
         env=env,
     )
     assert code == 0, err
-    code, _, err = run_cli(["_coord-run", "--workstream", "ci"], cwd=repo, env=env)
+    code, _, err = run_cli(["_coord-run", "--name", "ci"], cwd=repo, env=env)
     assert code == 0, err
 
     # Agy fresh attach with hyphen-leading bullet prompt uses `-i=<prompt>`.
@@ -2116,7 +2118,7 @@ def test_agy_resume_with_precreate_ls_address_validation_subdir_quota_cooldown_a
         cwd=subdir,
         env={
             "PORTULA_COORD_MANAGED": "1",
-            "PORTULA_BATON_WORKSTREAM": "repo",
+            "PORTULA_BATON_NAME": "portfolio",
             "PORTULA_BATON_GENERATION": "1",  # baton is now at gen 2!
         },
     )
@@ -2194,7 +2196,7 @@ class CoordinatorHosts:
         return str(json.loads(lines[-1])["session_id"])
 
     def start(self, *action: str) -> str:
-        """Claim a Claude baton on the default workstream and run its coordinator."""
+        """Claim a Claude baton on the default baton and run its coordinator."""
         self.claim()
         return self.launch(*action)
 
@@ -2233,7 +2235,7 @@ def test_resume_keeps_a_coordinator_released_after_the_next_coordinator_hands_of
     first = hosts.start("handoff", "--release")
     assert recorded_sessions(repo) == {("claude", first): "released"}
 
-    # A second coordinator reuses the workstream and hands the baton to another host.
+    # A second coordinator reuses the baton and hands the baton to another host.
     second = hosts.start("handoff", "--to", "codex")
     assert second != first
     assert recorded_sessions(repo) == {("claude", first): "released", ("claude", second): "released"}
@@ -2310,16 +2312,16 @@ def _session_columns(repo: Path) -> list[str]:
 
 
 def _make_state_pre_migration(repo: Path) -> None:
-    """Remove the session column that this change adds, leaving the rows an older release wrote."""
+    """Leave the tables and rows that a release before ``baton_released_at`` wrote."""
     database = load_config(start_dir=repo).roots.database_path
-    if "baton_released_at" in _session_columns(repo):
-        conn = sqlite3.connect(database)
-        try:
-            conn.execute("ALTER TABLE sessions DROP COLUMN baton_released_at")
-            conn.commit()
-        finally:
-            conn.close()
-    assert "baton_released_at" not in _session_columns(repo)
+    legacy_stores.downgrade(database, "unreleased")
+    conn = sqlite3.connect(database)
+    try:
+        conn.execute("ALTER TABLE sessions DROP COLUMN baton_released_at")
+        conn.commit()
+    finally:
+        conn.close()
+    assert {"baton_released_at", "baton_holder"}.isdisjoint(_session_columns(repo))
 
 
 def test_a_state_database_from_before_the_migration_keeps_released_coordinators_released(

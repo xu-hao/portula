@@ -9,7 +9,7 @@ from .validation import HOSTS
 
 # launched: the host that `portula coord` runs in the coordinator pane (hooks and tools included).
 # nested: another agent session that the coordinator started, however it got there.
-# outside: no coordinator pane of this workstream is above this process.
+# outside: no coordinator pane of this baton is above this process.
 # unknown: the processes above cannot be read, or a sandbox hides them.
 Origin = Literal["launched", "nested", "outside", "unknown"]
 
@@ -37,12 +37,15 @@ def _parent_and_group(pid: int) -> tuple[int, int]:
         return 0, 0
 
 
-def runs_workstream(argv: Sequence[str], workstream: str) -> bool:
-    """Whether *argv* is the loop that holds *workstream*'s tmux pane, of this release or 0.1.0."""
+def runs_baton(argv: Sequence[str], name: str) -> bool:
+    """Whether *argv* is the loop that holds *name*'s tmux pane, of this release or an earlier one."""
     if "_coord-run" not in argv:
         return False
     options = argv[argv.index("_coord-run") + 1 :]
-    return ("--workstream", workstream) in zip(options, options[1:])
+    # A pane that 0.1.0 or 0.2.0 started names it with --workstream, and may still run.
+    return any(
+        flag in ("--name", "--workstream") and value == name for flag, value in zip(options, options[1:])
+    )
 
 
 def _is_host(argv: Sequence[str], *, script: bool) -> bool:
@@ -50,7 +53,7 @@ def _is_host(argv: Sequence[str], *, script: bool) -> bool:
     return any(os.path.basename(arg) in HOSTS for arg in argv[: 2 if script else 1])
 
 
-def _sees_every_process(workstream: str) -> bool:
+def _sees_every_process(name: str) -> bool:
     """Whether a chain that ends at PID 1 is the whole chain, and not the inside of a sandbox.
 
     In a container, PID 1 is not the system's, but a sandbox within it would hide the pane as well.
@@ -61,10 +64,10 @@ def _sees_every_process(workstream: str) -> bool:
         pids = [int(name) for name in os.listdir(_PROC) if name.isdecimal()]
     except OSError:
         return False
-    return any(runs_workstream(process_argv(pid), workstream) for pid in pids)
+    return any(runs_baton(process_argv(pid), name) for pid in pids)
 
 
-def launch_origin(workstream: str) -> Origin:
+def launch_origin(name: str) -> Origin:
     """Tell the coordinator that `portula coord` launched from any session below it.
 
     An environment and a first-come session ID cannot: children inherit the one and may be first
@@ -77,13 +80,13 @@ def launch_origin(workstream: str) -> Origin:
         argv = process_argv(pid)
         if not argv:
             return "unknown"
-        if runs_workstream(argv, workstream):
+        if runs_baton(argv, name):
             break
         parent, group = _parent_and_group(pid)
         above.append((argv, group))
         pid = parent
     else:
-        return "outside" if _sees_every_process(workstream) else "unknown"
+        return "outside" if _sees_every_process(name) else "unknown"
     above.reverse()
     if not above:
         return "outside"
@@ -98,4 +101,4 @@ def launch_origin(workstream: str) -> Origin:
     return "nested" if any(_is_host(argv, script=True) for argv, _ in above[host + 1 :]) else "launched"
 
 
-__all__ = ["Origin", "launch_origin", "process_argv", "runs_workstream"]
+__all__ = ["Origin", "launch_origin", "process_argv", "runs_baton"]

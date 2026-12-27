@@ -14,18 +14,18 @@ from .config import load_config
 from .files import atomic_write
 from .process import launch_origin
 from .state import _check_non_symlink_path
-from .store import BatonSnapshot, BatonStore, ConversationOfOtherWorkstream
+from .store import BatonSnapshot, BatonStore, ConversationOfOtherBaton
 from .validation import (
     DELEGATED_ROLES,
     ROLES,
     PortulaError,
+    normalize_baton_name,
     normalize_generation,
     normalize_host,
     normalize_identifier,
     normalize_label,
     normalize_node_id,
     normalize_role,
-    normalize_workstream,
 )
 
 HOOK_EVENTS: tuple[str, ...] = ("session-start", "pre-invocation")
@@ -189,15 +189,40 @@ def managed_baton(store: BatonStore, env: Mapping[str, str]) -> dict[str, object
     if env.get("PORTULA_COORD_MANAGED") != "1":
         return None
     try:
-        workstream = normalize_workstream(env.get("PORTULA_BATON_WORKSTREAM"))
+        name = normalize_baton_name(env.get("PORTULA_BATON_NAME"))
         generation = normalize_generation(int(str(env.get("PORTULA_BATON_GENERATION", "")).strip()))
         baton_host = normalize_host(env.get("PORTULA_HOST"))
     except (PortulaError, ValueError):
         return None
-    baton = store.get_baton(workstream)
+    baton = store.get_baton(name)
     if baton is None or baton["status"] == "released":
         return None
     return baton if (baton["generation"], baton["host"]) == (generation, baton_host) else None
+
+
+def _explicit_delegated_role(store: BatonStore, env: Mapping[str, str]) -> str | None:
+    """Return the role that ``PORTULA_ROLE`` delegates to this session, if it does.
+
+    Every process below a coordinator inherits the coordinator's own ``PORTULA_ROLE``, which may be
+    one that is also delegated. It counts as delegated only if it differs from the baton's role, or
+    if a parent node or a label was given with it: the pane never exports those.
+    """
+    try:
+        role = normalize_role(env.get("PORTULA_ROLE"), allowed=DELEGATED_ROLES)
+    except PortulaError:
+        return None
+    if env.get("PORTULA_COORD_MANAGED") != "1" or any(
+        (env.get(key) or "").strip() for key in ("PORTULA_PARENT_NODE", "PORTULA_LABEL")
+    ):
+        return role
+    baton_role: str | None = None
+    if (env.get("PORTULA_BATON_ROLE") or "").strip():
+        with contextlib.suppress(PortulaError):
+            baton_role = normalize_role(env.get("PORTULA_BATON_ROLE"))
+    if baton_role is None:
+        managed = managed_baton(store, env)
+        baton_role = str(managed["role"]) if managed is not None else None
+    return None if role == baton_role else role
 
 
 def _coordinated_baton(
@@ -206,8 +231,8 @@ def _coordinated_baton(
     session_id: str,
     *,
     env: Mapping[str, str],
-) -> tuple[bool, dict[str, object] | None]:
-    """Return whether this session is a coordinator, and the managed baton it runs under.
+) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+    """Return the baton this session holds, and the managed baton it runs under.
 
     Only ``portula coord`` makes a coordinator: an open baton names the session, or the session
     runs in the very host process that was launched for an open baton. Its environment alone
@@ -219,15 +244,14 @@ def _coordinated_baton(
         and managed["host"] == host
         and (
             managed["session_id"] == session_id
-            or launch_origin(str(managed["workstream"])) == "launched"
+            or launch_origin(str(managed["name"])) == "launched"
         )
     ):
-        return True, managed
-    named = any(
-        (b["host"], b["session_id"]) == (host, session_id) and b["status"] != "released"
-        for b in store.list_batons()
-    )
-    return named, None
+        return managed, managed
+    for baton in store.list_batons():
+        if (baton["host"], baton["session_id"]) == (host, session_id) and baton["status"] != "released":
+            return baton, None
+    return None, None
 
 
 def _helper_payload(host: str, payload: Mapping[str, object]) -> bool:
@@ -269,7 +293,7 @@ def _may_record_session(host: str, payload: Mapping[str, object]) -> bool:
 
 def _managed_summary(baton: Mapping[str, object]) -> str:
     return (
-        f"portula coord: managed coordinator workstream={baton['workstream']} "
+        f"portula coord: managed coordinator baton={baton['name']} "
         f"generation={baton['generation']} host={baton['host']}"
     )
 
@@ -374,13 +398,12 @@ def _match_live_parent_node(
         # Prefer source='baton', and among non-baton rows pick the most recently updated.
         baton_matches = [n for n in candidates if n["source"] == "baton"]
         best = baton_matches[0] if baton_matches else candidates[-1]
-        ws = str(best["workstream"]) if best.get("workstream") is not None else None
-        return str(best["node_id"]), ws
+        name = str(best["baton"]) if best.get("baton") is not None else None
+        return str(best["node_id"]), name
 
     for baton in snap.coordinator_batons:
         if baton["host"] == host and baton["session_id"] == session_id and baton["status"] != "released":
-            ws_name = str(baton["workstream"])
-            return f"ws:{ws_name}", ws_name
+            return f"baton:{baton['name']}", str(baton["name"])
     return None
 
 
@@ -426,8 +449,8 @@ def _record_helper_org_node(
             if cand_parent != node_id:
                 for node in snap.org_nodes:
                     if node["node_id"] == cand_parent:
-                        ws = str(node["workstream"]) if node.get("workstream") is not None else None
-                        resolved_parent = (cand_parent, ws)
+                        name = str(node["baton"]) if node.get("baton") is not None else None
+                        resolved_parent = (cand_parent, name)
                         break
 
     # 2. Antigravity parentConversationId, falling back to rootConversationId.
@@ -463,28 +486,21 @@ def _record_helper_org_node(
     if resolved_parent is None:
         managed = managed_baton(store, env)
         if managed is not None:
-            ws_name = str(managed["workstream"])
-            resolved_parent = (f"ws:{ws_name}", ws_name)
+            resolved_parent = (f"baton:{managed['name']}", str(managed["name"]))
 
     if resolved_parent is None:
         return
 
-    parent_id, parent_ws = resolved_parent
+    parent_id, parent_baton = resolved_parent
 
     # An explicit delegated PORTULA_ROLE wins, then a delegated agent_type. With neither, a new
     # node is a leaf-worker and a node already recorded keeps its role.
-    explicit_role: str | None = None
-    raw_env_role = (env.get("PORTULA_ROLE") or "").strip()
+    explicit_role = _explicit_delegated_role(store, env)
     raw_agent_type = payload.get("agent_type")
-    if raw_env_role:
-        with contextlib.suppress(PortulaError):
-            explicit_role = normalize_role(
-                raw_env_role, allow_workstream=False, field="PORTULA_ROLE"
-            )
     if explicit_role is None and isinstance(raw_agent_type, str) and raw_agent_type.strip():
         with contextlib.suppress(PortulaError):
             explicit_role = normalize_role(
-                raw_agent_type, allow_workstream=False, field="agent_type"
+                raw_agent_type, allowed=DELEGATED_ROLES, field="agent_type"
             )
 
     label: str | None = None
@@ -506,8 +522,8 @@ def _record_helper_org_node(
             keep_existing_role=explicit_role is None,
             source="hook",
             parent_node_id=parent_id,
-            inherit_parent_workstream=True,
-            workstream=parent_ws,
+            inherit_parent_baton=True,
+            baton=parent_baton,
             host=host,
             session_id=child_sid,
             agent_id=agent_id,
@@ -532,7 +548,7 @@ def _record_delegated_org_node(
         return
     node_id = f"{host}:{session_id}"
     parent_id: str | None = None
-    workstream: str | None = None
+    baton_name: str | None = None
 
     raw_parent = (env.get("PORTULA_PARENT_NODE") or "").strip()
     if raw_parent:
@@ -541,20 +557,12 @@ def _record_delegated_org_node(
             if cand != node_id:
                 parent_id = cand
     if parent_id is None:
-        raw_baton_ws = (env.get("PORTULA_BATON_WORKSTREAM") or "").strip()
-        if raw_baton_ws:
-            with contextlib.suppress(PortulaError):
-                norm_ws = normalize_workstream(raw_baton_ws, field="PORTULA_BATON_WORKSTREAM")
-                baton = store.get_baton(norm_ws)
-                if baton is not None and baton["status"] != "released":
-                    parent_id = f"ws:{norm_ws}"
-                    workstream = norm_ws
-
-    if workstream is None:
-        raw_ws = (env.get("PORTULA_WORKSTREAM") or "").strip()
-        if raw_ws:
-            with contextlib.suppress(PortulaError):
-                workstream = normalize_workstream(raw_ws, field="PORTULA_WORKSTREAM")
+        with contextlib.suppress(PortulaError):
+            cand_name = normalize_baton_name(env.get("PORTULA_BATON_NAME"))
+            baton = store.get_baton(cand_name)
+            if baton is not None and baton["status"] != "released":
+                parent_id = f"baton:{cand_name}"
+                baton_name = cand_name
 
     label: str | None = None
     raw_label = (env.get("PORTULA_LABEL") or "").strip()
@@ -571,8 +579,8 @@ def _record_delegated_org_node(
             role=role,
             source="hook",
             parent_node_id=parent_id,
-            inherit_parent_workstream=True,
-            workstream=workstream,
+            inherit_parent_baton=True,
+            baton=baton_name,
             host=host,
             session_id=session_id,
             pid=pid,
@@ -598,56 +606,59 @@ def _handle_session_start(
     if sid is None:
         return {}
 
-    raw_role = (env.get("PORTULA_ROLE") or "").strip()
-    env_role = normalize_role(raw_role, field="PORTULA_ROLE") if raw_role else None
+    delegated_role = _explicit_delegated_role(store, env)
     session = store.get_session(host=host, session_id=sid)
+    holder: dict[str, object] | None = None
     managed: dict[str, object] | None = None
-    if session is not None and session["role"] != "workstream-coordinator":
-        pass  # Delegated roles are never promoted or reactivated on resume.
-    elif session is None and env_role in DELEGATED_ROLES:
-        session = store.register_session(host=host, session_id=sid, role=str(env_role), now=now)
+    if session is not None and not session["baton_holder"]:
+        pass  # Delegated sessions are never promoted or reactivated on resume.
+    elif session is None and delegated_role is not None:
+        session = store.register_session(host=host, session_id=sid, role=delegated_role, now=now)
         _record_delegated_org_node(
-            store, host=host, session_id=sid, role=str(env_role), env=env, now=now
+            store, host=host, session_id=sid, role=delegated_role, env=env, now=now
         )
     else:
-        coordinates, managed = _coordinated_baton(store, host, sid, env=env)
+        holder, managed = _coordinated_baton(store, host, sid, env=env)
         try:
             if managed is not None and _may_record_session(host, payload):
                 # The launched coordinator's own conversation, now or after /new, /clear or a resume.
                 # None when the baton moved on.
                 session = store.adopt_coordinator_session(
-                    workstream=str(managed["workstream"]),
+                    name=str(managed["name"]),
                     generation=int(str(managed["generation"])),
                     host=host,
                     session_id=sid,
                     now=now,
                 )
-            elif coordinates:
+            elif holder is not None:
                 # A coordinator whose baton left it stays released unless it was handed the baton again.
                 # A helper's ID that is not recorded is still registered.
                 session = store.register_session(
                     host=host,
                     session_id=sid,
-                    role="workstream-coordinator",
+                    role=str(holder["role"]),
+                    baton_holder=True,
                     unless_baton_superseded=True,
-                    workstream=None if managed is None else str(managed["workstream"]),
+                    name=None if managed is None else str(managed["name"]),
                     now=now,
                 )
-        except ConversationOfOtherWorkstream as exc:
-            # Another workstream keeps this conversation: say so, and export nothing for it.
+        except ConversationOfOtherBaton as exc:
+            # Another baton keeps this conversation: say so, and export nothing for it.
             return _refusal_output(
                 host,
-                f"portula: this conversation belongs to workstream {exc.holder!r}, so workstream "
-                f"{str(managed['workstream'])!r} keeps its own.",
+                f"portula: this conversation belongs to baton {exc.holder!r}, so baton "
+                f"{str(managed['name'])!r} keeps its own.",
             )
-        if not coordinates or session is None or session["status"] != "active":
+        if holder is None or session is None or session["status"] != "active":
             # An ordinary session has no role. Its ID still lets `portula handoff` refuse it.
             if host in ("claude", "codex"):
                 _append_claude_env(env, sid, None, base_dir=base_dir)
             return {}
 
     if host in ("claude", "codex"):
-        _append_claude_env(env, sid, str(session["role"]), base_dir=base_dir)
+        # A holder outside its pane gets no role: what it starts would take it for a delegated one.
+        role = str(session["role"]) if managed is not None or not session["baton_holder"] else None
+        _append_claude_env(env, sid, role, base_dir=base_dir)
     return _context_output(
         host,
         "SessionStart",
@@ -676,9 +687,9 @@ def _handle_pre_invocation(
     if session is None:
         return {}
     managed: str | None = None
-    if session["role"] == "workstream-coordinator":
-        coordinates, baton = _coordinated_baton(store, host, sid, env=env)
-        if not coordinates or session["status"] != "active":
+    if session["baton_holder"]:
+        holder, baton = _coordinated_baton(store, host, sid, env=env)
+        if holder is None or session["status"] != "active":
             return {}
         managed = _managed_summary(baton) if baton is not None else None
     digest_input = json.dumps(
