@@ -2090,9 +2090,10 @@ class BatonStore:
         *,
         failed: bool = False,
         label: str | None = None,
+        recursive: bool = False,
         now: str | None = None,
-    ) -> dict[str, object]:
-        """Mark an existing non-baton ``org_nodes`` row as ``done`` or ``failed``."""
+    ) -> tuple[dict[str, object], list[str]]:
+        """Mark an existing non-baton ``org_nodes`` row (and optional active/waiting subtree) ``done`` or ``failed``."""
         norm_id = normalize_node_id(node_id, field="node_id")
         norm_label = normalize_label(label, field="--label") if label is not None else None
         target_status = "failed" if failed else "done"
@@ -2121,12 +2122,52 @@ class BatonStore:
                 """,
                 (target_status, norm_label, timestamp, timestamp, norm_id),
             )
+            updated_ids: list[str] = [norm_id]
+
+            if recursive:
+                children_by_parent: dict[str, list[sqlite3.Row]] = {}
+                for child_row in conn.execute(
+                    "SELECT node_id, parent_node_id, status, source FROM org_nodes "
+                    "ORDER BY rtrim(created_at, 'Z'), node_id ASC"
+                ).fetchall():
+                    raw_parent = child_row["parent_node_id"]
+                    if raw_parent is not None:
+                        children_by_parent.setdefault(str(raw_parent), []).append(child_row)
+
+                visited: set[str] = {norm_id}
+                descendants_to_finish: list[str] = []
+                stack = list(reversed(children_by_parent.get(norm_id, ())))
+                while stack:
+                    child = stack.pop()
+                    cid = str(child["node_id"])
+                    if cid in visited:
+                        continue
+                    visited.add(cid)
+                    if child["source"] == "baton":
+                        continue
+                    if child["status"] in ("active", "waiting"):
+                        descendants_to_finish.append(cid)
+                    stack.extend(reversed(children_by_parent.get(cid, ())))
+
+                if descendants_to_finish:
+                    conn.executemany(
+                        """
+                        UPDATE org_nodes
+                        SET status = ?,
+                            updated_at = later_timestamp(updated_at, ?),
+                            finished_at = ?
+                        WHERE node_id = ?
+                        """,
+                        [(target_status, timestamp, timestamp, cid) for cid in descendants_to_finish],
+                    )
+                    updated_ids.extend(descendants_to_finish)
+
             row = conn.execute(
                 "SELECT * FROM org_nodes WHERE node_id = ?",
                 (norm_id,),
             ).fetchone()
             assert row is not None
-            return _org_node_dict(row)
+            return _org_node_dict(row), updated_ids
 
     def status(self) -> dict[str, object]:
         """Return the ``portula-status-v1`` summary of sessions, batons, handoffs, and org nodes."""

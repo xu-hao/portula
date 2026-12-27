@@ -223,10 +223,15 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   `--session-id`, `--parent` (`PORTULA_PARENT_NODE`, else `baton:<name>` when
   managed), and `--baton` from the environment.
 - `portula org update NODE_ID [--status STATUS] [--label TEXT] [--parent NODE_ID | --clear-parent] [--role ROLE] [--baton NAME] [--json]` and
-  `portula org done NODE_ID [--failed] [--label TEXT] [--json]` — update attributes on
+  `portula org done NODE_ID [--failed] [--label TEXT] [--recursive] [--json]` — update attributes on
   an existing org node (cycle-checking `--parent`, and setting `finished_at` on
   `done`, `failed`, or `released` while clearing it if moved back to `active` or
-  `waiting`) or mark a delegated node `done` / `failed`.
+  `waiting`) or mark a delegated node `done` / `failed`. With `--recursive`, `org done`
+  atomically marks `NODE_ID` (applying `--label` only to `NODE_ID`) and every `active` or
+  `waiting` non-`baton` descendant in its subtree `done` (or `failed`), guarding against
+  cycles, preserving already-terminal descendants (`done`, `failed`, `released`) and their
+  labels/timestamps, leaving any `source = 'baton'` child baton and its subtree untouched,
+  and reporting `recursive` and `updated_node_ids` in `portula-org-node-v1`.
 - `portula tui [--baton NAME] [--refresh-interval SECONDS]` — browse the org
   chart and the batons in an [interactive view](#interactive-view-portula-tui)
   that reads the store every `--refresh-interval` seconds (default `1`, any number
@@ -383,8 +388,10 @@ Coordinator TUIs receive `PORTULA_COORD_MANAGED=1`, `PORTULA_BATON_NAME`,
 `PORTULA_STATE_DIR`, and `PORTULA_HOST`, and never the `PORTULA_PARENT_NODE` or
 `PORTULA_LABEL` of the session that ran `portula coord`. With these set, `portula hook session-start`
 appends `portula coord: managed coordinator baton=<name> generation=<N>
-host=<host>` to the session summary and, for Claude Code, also emits it as a
-visible top-level `systemMessage`. Every baton launches with
+host=<host>` to the session summary (plus concise conversational front-door guidance
+when the managed baton's role is `portfolio-coordinator`) and, for Claude Code, emits the
+one-line `portula coord: managed coordinator baton=...` banner as a visible top-level
+`systemMessage`. Every baton launches with
 `launch_mode = "tmux"`, except successors pre-created with `codex-queue` or
 `agy-ls`.
 
@@ -502,8 +509,10 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     resumes it (see [conversations](#conversations)). The hook
     returns `portula: role=<role>;
     portula coord: managed coordinator baton=<name> generation=<N> host=<host>` as
-    session context (the second part is also shown to Claude Code users as a visible
-    message). A coordinator resumed after its baton left it (it handed off, released, or
+    session context (appending concise front-door `portfolio-coordinator` guidance when the
+    managed baton's role is `portfolio-coordinator`, while keeping Claude Code's visible
+    top-level `systemMessage` to the one-line `portula coord: managed coordinator ...`
+    banner). A coordinator resumed after its baton left it (it handed off, released, or
     was overridden) is no longer one, unless it was handed the baton again.
   - *Delegated sessions*, started with `PORTULA_ROLE` set to `project-coordinator`,
     `epic-coordinator`, `leaf-worker`, or `reviewer`. The hook

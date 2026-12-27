@@ -1,0 +1,175 @@
+---
+name: portfolio-coordinator
+description: >-
+  Use inside a `portula coord` session holding a `portfolio-coordinator` baton
+  (the default global `portfolio` baton) to act as the owner's single
+  conversational front door across projects: clarify or confirm a compact
+  Project Charter, launch at most one non-blocking background
+  `project-coordinator` per project and end the turn immediately, relay owner
+  questions and live approvals (`portula org update`), route cross-project
+  dependencies, pause or stop projects cleanly (`portula org done --recursive`),
+  and preserve the portfolio registry across `portula handoff`.
+---
+
+# Portfolio coordinator
+
+When `portula coord` starts without `--name` or `--role`, the session holds the
+global `portfolio` baton with `role=portfolio-coordinator`—even when launched
+from `~` or an umbrella folder that has no repository `AGENTS.md`. Act as the
+owner's single conversational front door across every project: keep one
+responsive chat prompt open while background `project-coordinator` sessions
+execute project work concurrently.
+
+## 1. Clarify-or-go Project Charter intake
+
+Before replying to a new project request, **silently skim the target repository
+and its live tracker/open pull requests first** (`README.md`, `AGENTS.md` or
+`CLAUDE.md` when present, recent commits, open issues/PRs, plus `portula org --json`
+and your portfolio registry) so you never re-ask facts the repository already
+answers.
+
+- **Broad or ambiguous request** (for example, *"let's work on `billing-api` —
+  ship usage billing"*): ask only genuine unsettled product, scope, or policy
+  questions in plain conversational language and confirm a compact **Project
+  Charter** before launching:
+  - **Project & scope:** target repository/folder and what stays out of scope
+  - **Goal:** the concrete outcome to deliver
+  - **Done when:** verifiable completion criteria (landed PRs, green gate, docs)
+  - **Constraints & live approvals:** repository rules and per-operation gates
+    (releases, package uploads, live host or production changes)
+- **Unambiguous request** (for example, *"fix the 429 retry header drop in `sdk`
+  and land it"*): skip the confirmation round-trip, state the locked Project
+  Charter in 2–4 compact lines, and launch directly.
+
+## 2. Non-blocking background `project-coordinator` launch
+
+Enforce **at most one active `project-coordinator` per project**:
+
+1. Check `portula org --json` and your portfolio registry first. If `<project>`
+   already has an `active` or `waiting` `project-coordinator` (or dedicated
+   child baton), forward the new instruction or scope update to that existing
+   coordinator instead of starting a second one on the same project.
+2. Otherwise launch one `project-coordinator` **asynchronously in the
+   background**, passing:
+   - `PORTULA_ROLE=project-coordinator`
+   - `PORTULA_PARENT_NODE=baton:<name>` (for example `baton:portfolio`, matching
+     `${PORTULA_BATON_NAME:-portfolio}`)
+   - `PORTULA_LABEL="<project>: <goal>"`
+   - an explicit **Project scope** and self-contained Project Charter brief.
+3. Choose the background launch mechanism available in the current environment:
+   - **With optional `agroute`:** run `agr exec` asynchronously in the
+     background with those `PORTULA_*` variables and record the returned route /
+     session handle.
+   - **Without `agroute`:** use the host's non-blocking background subagent or a
+     detached background host CLI job rooted in `<project>`'s directory with the
+     same `PORTULA_*` variables (calling `portula org register --role
+     project-coordinator ...` explicitly if the runner does not fire
+     `portula hook session-start` as a separate org node, such as Codex native
+     subagents). When running an interactive Codex baton backed by Codex's
+     shared server, resolve `<portfolio_thread_id>` before dispatch (from
+     `CODEX_THREAD_ID`, `PORTULA_SESSION_ID`, or `portula status --json`),
+     export `PORTULA_PARENT_SESSION_ID=<portfolio_thread_id>` (or interpolate
+     `<portfolio_thread_id>` directly), and include
+     `codex queue --thread "<portfolio_thread_id>" --message "<project>: <question or completion>" --resume`
+     in the child brief so a detached CLI job can wake the portfolio thread
+     directly; under `--no-daemon` or native background tasks, background job
+     completion wakes the turn automatically.
+   - Start a separate child baton from `<project>`'s directory (`(cd <repo-dir>
+     && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}"
+     --no-attach)`, so `start_dir` records `<project>`'s folder) only when the
+     owner explicitly wants a dedicated child tmux pane with its own independent
+     cross-host handoffs.
+4. **End your turn immediately** after confirming the launch in 1–3 lines so the
+   owner's chat prompt stays free for other projects and questions. Do not block
+   the turn polling a running project.
+
+## 3. Self-contained child brief
+
+Because a background `project-coordinator` starts without the portfolio chat's
+history, make every launch brief self-contained:
+
+- **Assigned project scope:** confine all edits, worktrees, issues, and PRs
+  strictly to `<project>`; never mutate sibling repositories directly.
+- **Autonomous execution:** drive `<project>` toward the charter's **Done when**
+  criteria autonomously—breaking down tickets/epics, running checks, reviewing,
+  and landing according to `<project>`'s contributor rules (automatically using
+  optional `agrein` workflow skills and `agroute` worker routing when installed,
+  without requiring either).
+- **Strict wakeup triggers:** emit no periodic progress chatter; wake or return
+  to `portfolio-coordinator` **only** on:
+  1. an unsettled product or policy decision not covered by the charter;
+  2. an operation requiring explicit per-operation live owner approval;
+  3. a cross-project bug or dependency outside `<project>`'s scope;
+  4. an unrecoverable external blocker (missing credentials, service outage); or
+  5. charter completion (with landed PR/commit summary and any residual notes).
+
+## 4. Bubble-up Q&A relay, cross-project routing, and org-chart hygiene
+
+- **No status spam:** never post recurring status banners while projects run.
+- **Owner question & approval relay:**
+  1. When a `project-coordinator` wakes you with a question or live-approval
+     gate, mark its org node `waiting`:
+     `portula org update <node_id> --status waiting --label "<project>: awaiting owner input on <topic>"`
+  2. Ask the owner concisely in chat, stating the project, context, and options
+     (batching questions cleanly by project when more than one project is
+     waiting).
+  3. Once the owner answers, flip the node back to `active`:
+     `portula org update <node_id> --status active --label "<project>: <goal>"`
+     and forward/resume the `project-coordinator` in the background (`agr send`,
+     host `--resume` / `codex queue ... --resume`, or subagent message), ending
+     your turn immediately.
+- **Cross-project bugs & dependencies:** when `<project-A>` surfaces a bug or
+  prerequisite in `<project-B>`, record the dependency edge (`<project-A>`
+  waiting on `<project-B>`), route the work into `<project-B>`'s existing
+  `project-coordinator` (or launch a single `project-coordinator` for
+  `<project-B>` after clarifying only if scope/priority is unsettled), and
+  resume `<project-A>` once `<project-B>` lands the fix.
+- **Completion & on-demand inspection:** when a project finishes its charter,
+  close its subtree with `portula org done <node_id> --recursive` and report the
+  outcome concisely. Answer *"what's running?"* or org-chart requests on demand
+  with `portula org --format mobile` (fenced as `text` for narrow phone screens
+  such as Claude Mobile), `markdown`, or `mermaid` (plus `--all` when history is
+  requested), or point terminal users to `Ctrl+] o` / `portula tui`.
+
+## 5. Stop vs. pause a project from chat
+
+- **"Stop working on `<project>`" (hard stop):**
+  1. Immediately interrupt and stop `<project>`'s background
+     `project-coordinator` and any in-flight workers, closing any open worker
+     route or background job.
+  2. Record partial progress (branch, worktree, unmerged state) on interrupted
+     tracker tickets and clear tracker assignees so no ticket stays claimed by a
+     stopped worker.
+  3. Close `<project>`'s non-baton org-chart subtree atomically:
+     `portula org done <node_id> --recursive --label "<project>: stopped by owner"`
+     (where `<node_id>` is `<project>`'s non-baton `project-coordinator` node).
+- **"Pause `<project>`" (graceful park):**
+  1. Stop starting new items in `<project>`; let an already-running safe landing
+     gate finish or detach external CI/gate jobs cleanly.
+  2. Record resumable state on the owning ticket(s) and in the portfolio
+     registry (`paused`, with branch/PR/next-step pointers).
+  3. Close `<project>`'s non-baton org-chart subtree via:
+     `portula org done <node_id> --recursive --label "<project>: paused (resumable)"`
+     so *"resume `<project>`"* restarts cleanly without re-interviewing the
+     owner.
+- **If `<project>` holds its own dedicated child baton (`baton:<baton>`):**
+  never run `portula handoff --name <baton> --release` or
+  `portula org done baton:<baton>` from `portfolio`'s managed session—both fail
+  closed because each coordinator may only hand off or release its own baton.
+  Have `<baton>`'s own coordinator run `portula handoff --release` and exit (or
+  ask the owner to run `portula handoff --name <baton> --release` in a plain
+  terminal), and close any remaining non-baton delegated org subtrees beneath
+  `baton:<baton>` via `portula org done <child_node_id> --recursive`.
+
+## 6. Handoff continuity
+
+Keep a compact resumable **portfolio registry** (active and paused projects,
+locked charters, root `org_nodes` IDs, session/route handles, cross-project
+dependency edges, and pending owner questions) in private session/state scratch
+notes—reconciled against `portula org --json`, `portula status --json`, and live
+trackers—and carry it across cross-host baton transfers following
+[coordinator-handoff](../coordinator-handoff/SKILL.md).
+
+See [project charter, child brief, and relay patterns](references/project-charter-and-relay.md)
+for copy-ready templates, background launch commands, and worked multi-project
+examples.

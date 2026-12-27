@@ -2,7 +2,7 @@
 
 - This repository ships the `portula` Python package (`src/portula/`, console command
   `portula`; stdlib-only core CLI and hooks, with `textual` imported lazily by
-  `portula tui`) and a one-skill, three-host plugin (`skills/`, `hooks.json`,
+  `portula tui`) and a two-skill, three-host plugin (`skills/`, `hooks.json`,
   `hooks/hooks.json`, and the plugin manifests) for Codex, Claude Code, and Antigravity.
   Keep one shared `skills/` tree without host-specific copies, and register only the
   `session-start` hook (plus Antigravity `pre-invocation`); add no tool-call hooks.

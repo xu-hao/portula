@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Added
+
+- Add the `portfolio-coordinator` plugin skill (`skills/portfolio-coordinator/SKILL.md`
+  and `references/project-charter-and-relay.md`) across Codex, Claude Code, and
+  Antigravity, plus managed `portfolio-coordinator` hook guidance in `session-start` and
+  Antigravity `pre-invocation`, so `portula coord` acts out of the box as a single
+  conversational front door across projects even outside a repository (#30):
+  - Clarify-or-go Project Charter intake skims the target repository and live tracker
+    first, clarifying only unsettled decisions on broad requests and launching
+    unambiguous requests directly.
+  - Delegates at most one non-blocking background `project-coordinator` per project
+    (`PORTULA_ROLE=project-coordinator`, `PORTULA_PARENT_NODE=baton:<name>`,
+    `PORTULA_LABEL="<project>: <goal>"`) and ends the turn immediately so chat stays
+    responsive, relaying owner rulings and live approvals (`portula org update`
+    `waiting`/`active`), routing cross-project dependencies without colliding project
+    coordinators, handling project pause vs. hard stop, and carrying the portfolio
+    registry across `portula handoff`.
+  - Claude Code's visible `systemMessage` remains the one-line
+    `portula coord: managed coordinator baton=<name> generation=<N> host=claude` banner
+    while the agent context receives the front-door guidance.
+- Add `--recursive` to `portula org done NODE_ID`: atomically marks `NODE_ID` (applying
+  `--label` only to `NODE_ID`) and every `active` or `waiting` non-`baton` descendant in
+  its subtree `done` (or `failed` with `--failed`), guarding against cycles, leaving
+  already-terminal descendants (`done`, `failed`, `released`) and `source = "baton"`
+  subtrees untouched, and reporting `recursive` and `updated_node_ids` in
+  `portula-org-node-v1` (#30).
+
 ## 0.3.0 (2026-12-27)
 
 ### Added

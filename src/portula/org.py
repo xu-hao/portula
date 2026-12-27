@@ -649,14 +649,23 @@ def org_done(
     node_id: str,
     failed: bool = False,
     label: str | None = None,
+    recursive: bool = False,
     now: str | None = None,
 ) -> dict[str, object]:
-    """Mark an existing org node ``done`` or ``failed`` and return ``portula-org-node-v1``."""
-    node = store.finish_org_node(node_id, failed=failed, label=label, now=now)
+    """Mark an existing org node (and optional subtree) ``done`` or ``failed`` and return ``portula-org-node-v1``."""
+    node, updated_node_ids = store.finish_org_node(
+        node_id,
+        failed=failed,
+        label=label,
+        recursive=recursive,
+        now=now,
+    )
     return {
         "format": "portula-org-node-v1",
         "action": "done",
         "node": node,
+        "recursive": bool(recursive),
+        "updated_node_ids": updated_node_ids,
     }
 
 
@@ -688,6 +697,9 @@ def format_org_node_result_text(result: Mapping[str, object]) -> str:
         bits.append(f"host={node['host']}")
     if node.get("label"):
         bits.append(f"label={_clean_single_line(node['label'])!r}")
+    updated_ids = result.get("updated_node_ids")
+    if isinstance(updated_ids, list) and len(updated_ids) > 1:
+        bits.append(f"updated={len(updated_ids)}")
     return " ".join(bits) + "\n"
 
 

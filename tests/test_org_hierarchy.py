@@ -1246,3 +1246,291 @@ def test_the_role_a_helper_inherits_from_its_baton_is_not_its_own(
     assert fire("labelled", "reviewer", PORTULA_LABEL="Epic #3") == baton_role
     assert fire("parented", "reviewer", PORTULA_PARENT_NODE="baton:ops") == baton_role
     assert fire("rev", PORTULA_ROLE="leaf-worker") == "leaf-worker"
+
+
+# ---------------------------------------------------------------------------
+# 7. Recursive org-subtree completion (`portula org done <node_id> --recursive`)
+# ---------------------------------------------------------------------------
+
+
+def test_org_done_recursive_completes_multi_level_subtree_safely(repo: Path) -> None:
+    run_json(
+        [
+            "coord",
+            "--name",
+            "portfolio",
+            "--host",
+            "claude",
+            "--no-attach",
+            "--now",
+            "2026-12-27T09:00:00Z",
+        ],
+        cwd=repo,
+    )
+    # Direct `org done --recursive` on an unknown node or a baton node fails closed without mutating anything.
+    code, _, err = run_cli(["org", "done", "missing:proj", "--recursive"], cwd=repo)
+    assert code == 1 and "unknown org node 'missing:proj'" in err
+
+    run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "project-coordinator",
+            "--id",
+            "proj:billing",
+            "--parent",
+            "baton:portfolio",
+            "--host",
+            "claude",
+            "--label",
+            "billing-api: usage metering",
+            "--now",
+            "2026-12-27T09:01:00Z",
+        ],
+        cwd=repo,
+    )
+    code, _, err = run_cli(["org", "done", "baton:portfolio", "--recursive"], cwd=repo)
+    assert code == 1 and "portula handoff --release" in err
+    assert store_for(repo).get_org_node("proj:billing")["status"] == "active"  # type: ignore[index]
+
+    # Build a multi-level subtree under `proj:billing`:
+    # - epic:1 (active) -> worker:1a (already done @ 09:05), worker:1b (active), rev:1b (waiting), worker:1c (already failed @ 09:06)
+    # - epic:2 (already done @ 09:07) -> worker:2a (waiting straggler), worker:2b (already released @ 09:08)
+    # - baton:child-ops (source='baton', re-parented under proj:billing) -> worker:baton-owned (active)
+    # And a sibling project `proj:sdk` -> `worker:sdk-1` that must stay untouched.
+    nodes_to_register = [
+        ("epic-coordinator", "epic:1", "proj:billing", "active", "Epic #1 metering", "2026-12-27T09:02:00Z"),
+        ("leaf-worker", "worker:1a", "epic:1", "done", "Ticket #1a schema", "2026-12-27T09:05:00Z"),
+        ("leaf-worker", "worker:1b", "epic:1", "active", "Ticket #1b aggregator", "2026-12-27T09:05:10Z"),
+        ("reviewer", "rev:1b", "epic:1", "waiting", "Review PR #1b", "2026-12-27T09:05:20Z"),
+        ("leaf-worker", "worker:1c", "epic:1", "failed", "Ticket #1c spike", "2026-12-27T09:06:00Z"),
+        ("epic-coordinator", "epic:2", "proj:billing", "done", "Epic #2 invoices", "2026-12-27T09:07:00Z"),
+        ("leaf-worker", "worker:2a", "epic:2", "waiting", "Ticket #2a straggler", "2026-12-27T09:07:30Z"),
+        ("leaf-worker", "worker:2b", "epic:2", "released", "Ticket #2b released", "2026-12-27T09:08:00Z"),
+        ("project-coordinator", "proj:sdk", "baton:portfolio", "active", "sdk: 429 retry headers", "2026-12-27T09:09:00Z"),
+        ("leaf-worker", "worker:sdk-1", "proj:sdk", "active", "Ticket #42 retry", "2026-12-27T09:09:30Z"),
+    ]
+    for role, nid, parent, status, label, stamp in nodes_to_register:
+        run_json(
+            [
+                "org",
+                "register",
+                "--role",
+                role,
+                "--id",
+                nid,
+                "--parent",
+                parent,
+                "--host",
+                "codex",
+                "--status",
+                status,
+                "--label",
+                label,
+                "--now",
+                stamp,
+            ],
+            cwd=repo,
+        )
+
+    run_json(
+        ["coord", "--name", "child-ops", "--host", "agy", "--no-attach", "--now", "2026-12-27T09:10:00Z"],
+        cwd=repo,
+    )
+    run_json(
+        ["org", "update", "baton:child-ops", "--parent", "proj:billing", "--now", "2026-12-27T09:10:10Z"],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org",
+            "register",
+            "--role",
+            "leaf-worker",
+            "--id",
+            "worker:baton-owned",
+            "--parent",
+            "baton:child-ops",
+            "--host",
+            "agy",
+            "--label",
+            "Owned by separate child baton",
+            "--now",
+            "2026-12-27T09:10:20Z",
+        ],
+        cwd=repo,
+    )
+
+    # Complete `proj:billing` recursively with `--json`.
+    finish_ts = "2026-12-27T09:20:00Z"
+    res = run_json(
+        [
+            "org",
+            "done",
+            "proj:billing",
+            "--recursive",
+            "--label",
+            "billing-api: paused (resumable)",
+            "--now",
+            finish_ts,
+        ],
+        cwd=repo,
+    )
+    assert res["format"] == "portula-org-node-v1"
+    assert res["action"] == "done"
+    assert res["recursive"] is True
+    assert res["updated_node_ids"] == [
+        "proj:billing",
+        "epic:1",
+        "worker:1b",
+        "rev:1b",
+        "worker:2a",
+    ]
+    assert res["node"]["status"] == "done"  # type: ignore[index]
+    assert res["node"]["label"] == "billing-api: paused (resumable)"  # type: ignore[index]
+    assert res["node"]["finished_at"] == finish_ts  # type: ignore[index]
+
+    store = store_for(repo)
+    # Newly finished descendants get status='done' and finished_at=finish_ts, keeping their own labels!
+    for nid, expected_label in (
+        ("epic:1", "Epic #1 metering"),
+        ("worker:1b", "Ticket #1b aggregator"),
+        ("rev:1b", "Review PR #1b"),
+        ("worker:2a", "Ticket #2a straggler"),
+    ):
+        node = store.get_org_node(nid)
+        assert node is not None
+        assert (node["status"], node["label"], node["finished_at"]) == ("done", expected_label, finish_ts)
+
+    # Already-terminal descendants keep their original status, label, updated_at, and finished_at untouched!
+    for nid, exp_status, exp_label, exp_ts in (
+        ("worker:1a", "done", "Ticket #1a schema", "2026-12-27T09:05:00Z"),
+        ("worker:1c", "failed", "Ticket #1c spike", "2026-12-27T09:06:00Z"),
+        ("epic:2", "done", "Epic #2 invoices", "2026-12-27T09:07:00Z"),
+        ("worker:2b", "released", "Ticket #2b released", "2026-12-27T09:08:00Z"),
+    ):
+        node = store.get_org_node(nid)
+        assert node is not None
+        assert (node["status"], node["label"], node["updated_at"], node["finished_at"]) == (
+            exp_status,
+            exp_label,
+            exp_ts,
+            exp_ts,
+        )
+
+    # Child baton (`source == "baton"`) and its worker, plus sibling `proj:sdk`, remain active!
+    for nid in ("baton:child-ops", "worker:baton-owned", "proj:sdk", "worker:sdk-1"):
+        node = store.get_org_node(nid)
+        assert node is not None and node["status"] == "active"
+
+    # Human-readable CLI text output shows `updated=2` when >1 node is finished, and omits `updated=` for 1 node.
+    code, text_multi, err = run_cli(
+        ["org", "done", "proj:sdk", "--recursive", "--failed", "--label", "sdk: stopped", "--now", "2026-12-27T09:25:00Z"],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    assert "org node proj:sdk action=done role=project-coordinator status=failed" in text_multi
+    assert "label='sdk: stopped'" in text_multi
+    assert "updated=2" in text_multi
+    assert store.get_org_node("worker:sdk-1")["status"] == "failed"  # type: ignore[index]
+    assert store.get_org_node("worker:sdk-1")["label"] == "Ticket #42 retry"  # type: ignore[index]
+
+    code, text_single, err = run_cli(
+        ["org", "done", "worker:baton-owned", "--now", "2026-12-27T09:26:00Z"],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    assert "updated=" not in text_single
+
+
+def test_org_done_non_recursive_leaves_active_and_waiting_children_untouched(repo: Path) -> None:
+    for role, nid, parent, status, label in (
+        ("project-coordinator", "proj:solo", None, "active", "solo project"),
+        ("epic-coordinator", "epic:solo-1", "proj:solo", "active", "active child"),
+        ("reviewer", "rev:solo-1", "proj:solo", "waiting", "waiting child"),
+    ):
+        argv = [
+            "org",
+            "register",
+            "--role",
+            role,
+            "--id",
+            nid,
+            "--status",
+            status,
+            "--label",
+            label,
+            "--now",
+            "2026-12-27T10:00:00Z",
+        ]
+        if parent is not None:
+            argv.extend(["--parent", parent])
+        run_json(argv, cwd=repo)
+
+    res = run_json(
+        ["org", "done", "proj:solo", "--label", "parent closed only", "--now", "2026-12-27T10:05:00Z"],
+        cwd=repo,
+    )
+    assert res["format"] == "portula-org-node-v1"
+    assert res["action"] == "done"
+    assert res["recursive"] is False
+    assert res["updated_node_ids"] == ["proj:solo"]
+    assert res["node"]["status"] == "done"  # type: ignore[index]
+    assert res["node"]["label"] == "parent closed only"  # type: ignore[index]
+
+    store = store_for(repo)
+    assert store.get_org_node("epic:solo-1")["status"] == "active"  # type: ignore[index]
+    assert store.get_org_node("epic:solo-1")["finished_at"] is None  # type: ignore[index]
+    assert store.get_org_node("rev:solo-1")["status"] == "waiting"  # type: ignore[index]
+    assert store.get_org_node("rev:solo-1")["finished_at"] is None  # type: ignore[index]
+
+    # Direct BatonStore.finish_org_node(..., recursive=False) also leaves children untouched.
+    node_dict, updated_ids = store.finish_org_node(
+        "epic:solo-1",
+        failed=True,
+        recursive=False,
+        now="2026-12-27T10:06:00Z",
+    )
+    assert node_dict["status"] == "failed"
+    assert updated_ids == ["epic:solo-1"]
+    assert store.get_org_node("rev:solo-1")["status"] == "waiting"  # type: ignore[index]
+
+
+def test_org_done_recursive_guards_against_preexisting_db_cycles(repo: Path) -> None:
+    for nid in ("cycle:a", "cycle:b", "cycle:c"):
+        run_json(
+            [
+                "org",
+                "register",
+                "--role",
+                "epic-coordinator",
+                "--id",
+                nid,
+                "--status",
+                "waiting" if nid == "cycle:c" else "active",
+                "--label",
+                f"Label {nid}",
+                "--now",
+                "2026-12-27T10:00:00Z",
+            ],
+            cwd=repo,
+        )
+    # Inject a parent_node_id cycle directly in SQLite (`cycle:a -> cycle:b -> cycle:c -> cycle:a`).
+    conn = sqlite3.connect(store_for(repo).db_path)
+    conn.execute("UPDATE org_nodes SET parent_node_id = 'cycle:c' WHERE node_id = 'cycle:a'")
+    conn.execute("UPDATE org_nodes SET parent_node_id = 'cycle:a' WHERE node_id = 'cycle:b'")
+    conn.execute("UPDATE org_nodes SET parent_node_id = 'cycle:b' WHERE node_id = 'cycle:c'")
+    conn.commit()
+    conn.close()
+
+    res = run_json(
+        ["org", "done", "cycle:a", "--recursive", "--now", "2026-12-27T10:05:00Z"],
+        cwd=repo,
+    )
+    assert res["recursive"] is True
+    assert res["updated_node_ids"] == ["cycle:a", "cycle:b", "cycle:c"]
+    for nid in ("cycle:a", "cycle:b", "cycle:c"):
+        node = store_for(repo).get_org_node(nid)
+        assert node is not None and node["status"] == "done"
+        assert node["label"] == f"Label {nid}"

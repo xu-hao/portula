@@ -15,7 +15,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILLS = {"coordinator-handoff"}
+SKILLS = {"coordinator-handoff", "portfolio-coordinator"}
 MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")
 SKILL_DOCS = sorted((ROOT / "skills").rglob("*.md"))
 
@@ -116,6 +116,10 @@ def test_skill_and_reference_relative_links_resolve(document):
 # Links from each skill to its progressive references, as parsed links.
 SKILL_LINK_GRAPH = {
     "coordinator-handoff": {"references/automatic-handoff.md"},
+    "portfolio-coordinator": {
+        "coordinator-handoff",
+        "references/project-charter-and-relay.md",
+    },
 }
 
 
@@ -185,7 +189,10 @@ if strict:
     }
     assert (root / "hooks.json").read_bytes() == (Path.cwd() / "hooks.json").read_bytes()
     assert (root / ".antigravity-plugin" / "plugin.json").is_file()
-    assert {p.parent.name for p in root.glob("skills/*/SKILL.md")} == {"coordinator-handoff"}
+    assert {p.parent.name for p in root.glob("skills/*/SKILL.md")} == {
+        "coordinator-handoff",
+        "portfolio-coordinator",
+    }
     if case == "strict-exit":
         sys.exit(8)
 elif case == "checkout-exit":
@@ -200,7 +207,7 @@ if case == "strict-warning" and strict:
     findings = [{"severity": "warning", "message": "ignored payload field"}]
 if case == "strict-error" and strict:
     findings = [{"severity": "error", "message": "rejected payload"}]
-count = 1
+count = 2
 if (case == "checkout-count" and not strict) or (case == "strict-count" and strict):
     count = 0
 hooks_count = 1
@@ -485,6 +492,8 @@ def test_sdist_rejects_unexpected_symlink(tmp_path, verifier, path, expected):
     "hooks.json",
     "hooks/hooks.json",
     "skills/coordinator-handoff/references/automatic-handoff.md",
+    "skills/portfolio-coordinator/SKILL.md",
+    "skills/portfolio-coordinator/references/project-charter-and-relay.md",
     "src/portula/hooks.py",
     "src/portula/validation.py",
 ])

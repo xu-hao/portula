@@ -12,7 +12,8 @@ portula --version
 `tmux` and at least one of `claude`, `codex`, or `agy` must be on `PATH`.
 
 Optionally install the plugin so sessions learn their coordinator role and baton
-state at session start, and so the coordinator has the `coordinator-handoff` skill.
+state at session start, and so the coordinator has the `portfolio-coordinator` and
+`coordinator-handoff` skills.
 Register the GitHub repository (or a checkout path) with the host's own plugin
 commands, for example:
 
@@ -40,13 +41,36 @@ agy plugin install https://github.com/xu-hao/portula
 Install only into a host you are authorized to configure; the plugin never copies
 files into other projects.
 
-## Start a coordinator
+## Start a conversational portfolio chat
 
-From the folder it should work in:
+From any folder—including `~` or an umbrella workspace root without a repository
+`AGENTS.md`—start the global `portfolio` coordinator:
 
 ```sh
-portula coord --host claude --prompt "Coordinate the open release tickets."
+portula coord
 ```
+
+`portula coord` opens one conversational `portfolio-coordinator` chat across all your
+projects (picking the healthiest host via the configured quota command when `--host` is
+omitted, or taking an explicit `--host` and optional `--prompt` such as
+`portula coord --host claude --prompt "Coordinate the open release tickets."`):
+
+- **Clarify or go:** ask for a broad goal (*"let's work on `billing-api` — ship usage
+  billing"*) and it silently skims the repository and tracker first, asks only unsettled
+  product/policy questions, and confirms a compact **Project Charter** before launching.
+  Give an unambiguous request (*"fix the 429 retry header drop in `sdk` and land it"*) and
+  it states the locked charter briefly and launches immediately.
+- **Responsive single chat:** it delegates at most one background `project-coordinator`
+  per project (`PORTULA_ROLE=project-coordinator`, `PORTULA_PARENT_NODE=baton:portfolio`,
+  `PORTULA_LABEL="<project>: <goal>"`) and ends its turn right away so you can steer
+  several projects concurrently from one prompt.
+- **Quiet execution, bubble-up Q&A, and pause/stop:** background projects emit no
+  recurring status spam; they wake the chat only on unsettled decisions, per-operation
+  live approvals, cross-project bugs/dependencies, external blockers, or completion. Say
+  *"what's running?"* to inspect the org chart in chat, *"pause `billing-api`"* to park a
+  project gracefully with resumable state, or *"stop working on `billing-api`"* to halt
+  in-flight workers, clear interrupted ticket assignees, and close its org subtree
+  (`portula org done <node_id> --recursive`).
 
 A top status bar shows `[portula coord] baton:<name> · <role> · <folder> · gen:<N> · <host>`.
 Press `Ctrl+] o` to look at the org chart over the coordinator (`q` closes it), and
@@ -54,9 +78,6 @@ Press `Ctrl+] o` to look at the org chart over the coordinator (`q` closes it), 
 handoff closes the session and returns you to your shell; `portula attach` resumes
 the baton holder later, in the conversation it was in (see
 [CLI, state, and hooks](cli.md)).
-
-Without `--host`, `portula coord` asks the configured quota command (by default
-`agr usage show --json` from the optional agroute router) for the healthiest host.
 
 ## One portfolio, or several batons
 
@@ -103,9 +124,10 @@ history, `b`, `f`, and `o` filter by baton, role, and host, `m` previews the
 mobile and Mermaid renderings, and `?` lists the keys. The view only reads.
 
 Explicit layers above or below a baton (such as `project-coordinator`,
- `epic-coordinator`, `leaf-worker`, or `reviewer`) can also be
+`epic-coordinator`, `leaf-worker`, or `reviewer`) can also be
 registered and closed through `portula org register`, `portula org update`, and
-`portula org done`.
+`portula org done` (passing `--recursive` to close an entire active/waiting project or
+epic subtree at once).
 
 ## Hand off
 

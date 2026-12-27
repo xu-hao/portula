@@ -19,8 +19,11 @@ snapshot and can hand off automatically when the active host runs low.
   [Textual](https://textual.textualize.io/), which is installed with portula.
 - **Plugin** for all three hosts with a `session-start` hook (plus Antigravity
   `pre-invocation`) that tells a session its role and baton state while recording
-  tracked subagents and delegated sessions in the org chart, and one skill,
-  `coordinator-handoff`, for low-credit handoff at clean turn boundaries.
+  tracked subagents and delegated sessions in the org chart, and two skills:
+  `portfolio-coordinator` (conversational single-chat front door that clarifies
+  Project Charters, runs one background `project-coordinator` per project, relays
+  questions/approvals, and pauses or stops project subtrees) and
+  `coordinator-handoff` (low-credit handoff at clean turn boundaries).
 - Works on its own. agrein's workflow skills and the agroute router are optional
   companions. Needs Linux and `tmux`.
 
@@ -28,14 +31,30 @@ snapshot and can hand off automatically when the active host runs low.
 
 ```sh
 python3 -m pip install portula
-portula coord --host claude --prompt "Coordinate the open release tickets."   # from any folder
+portula coord                                  # from any folder: opens your conversational portfolio chat
+```
+
+Talk to that single `portfolio-coordinator` chat across all your projects—for example,
+*"let's work on `billing-api` — ship usage billing"* (it skims the repo/tracker, confirms
+a compact Project Charter, launches a background `project-coordinator`, and frees your
+prompt right away) or *"fix the 429 retry header drop in `sdk` and land it"* (it states
+the charter and launches immediately). Background project coordinators wake the chat only
+for unsettled decisions, live approvals, cross-project dependencies, blockers, or
+completion, and you can say *"pause `billing-api`"* or *"stop working on `billing-api`"*
+at any time.
+
+Pass `--host` or `--prompt` when you want to pin the starting host or seed an opening
+instruction, and switch hosts cleanly inside the coordinator with `portula handoff`:
+
+```sh
+portula coord --host claude --prompt "Coordinate the open release tickets."
 # inside the coordinator, when it is time to switch hosts:
 portula handoff --to codex --prompt "Continue from the latest ticket comment."
 ```
 
 Without `--name`, every command means the one global `portfolio` baton, whatever folder it
-runs in. Give a project or an epic a coordinator with its own session and handoffs like
-this:
+runs in. When a project or an epic needs a separate tmux pane and its own cross-host
+handoffs, give it a named child baton:
 
 ```sh
 portula coord --name billing --parent portfolio --host codex      # a project-coordinator
@@ -44,10 +63,12 @@ portula coord --name billing-api --parent billing --host claude   # an epic-coor
 
 Open the live org chart over the coordinator with `Ctrl+] o` (`q` closes it), detach with
 `Ctrl+] d`, return with `portula attach [--name NAME]`, inspect every baton with
-`portula status`, and view the coordinator and worker hierarchy with `portula org`
-(or `portula org --format mobile` / `markdown` / `mermaid` inside a remote chat
-session). `portula tui` shows the same hierarchy and the batons live in a terminal. With a quota command available, `portula handoff --check` and
-`portula handoff --auto` decide from host headroom, hysteresis, and cooldown.
+`portula status`, and view or close the coordinator and worker hierarchy with `portula org`
+(including `portula org --format mobile` / `markdown` / `mermaid` inside a remote chat
+session and `portula org done <node_id> --recursive` for whole project subtrees).
+`portula tui` shows the same hierarchy and the batons live in a terminal. With a quota
+command available, `portula handoff --check` and `portula handoff --auto` decide from host
+headroom, hysteresis, and cooldown.
 
 portula keeps its own state in `${XDG_STATE_HOME:-~/.local/state}/portula/`. It does not
 import state from [portula 0.1.0](docs/cli.md#state-from-portula-010) or

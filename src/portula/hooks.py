@@ -298,6 +298,22 @@ def _managed_summary(baton: Mapping[str, object]) -> str:
     )
 
 
+def _managed_guidance(baton: Mapping[str, object]) -> str | None:
+    if baton.get("role") != "portfolio-coordinator":
+        return None
+    baton_node = f"baton:{baton['name']}"
+    return (
+        "act as the owner's conversational front-door portfolio-coordinator across projects "
+        "(even outside a repository): follow the portfolio-coordinator skill to clarify or lock "
+        "a compact Project Charter, launch at most one background project-coordinator per project "
+        f"(PORTULA_ROLE=project-coordinator PORTULA_PARENT_NODE={baton_node} "
+        'PORTULA_LABEL="<project>: <goal>") and end your turn immediately so chat stays '
+        "responsive, relay owner questions/approvals via `portula org update` (waiting/active), "
+        "close stopped or paused project subtrees via `portula org done <node_id> --recursive`, "
+        "and follow coordinator-handoff (`portula handoff --check`) at clean turn boundaries."
+    )
+
+
 def _safe_non_symlink_path(raw: str | Path) -> Path | None:
     try:
         return _check_non_symlink_path(Path(raw), label="hook")
@@ -354,9 +370,18 @@ def _refusal_output(host: str, message: str) -> dict[str, object]:
     return {"systemMessage": message}
 
 
-def _context_output(host: str, event_name: str, summary: str, *, managed: str | None) -> dict[str, object]:
+def _context_output(
+    host: str,
+    event_name: str,
+    summary: str,
+    *,
+    managed: str | None,
+    guidance: str | None = None,
+) -> dict[str, object]:
     if managed is not None:
         summary = f"{summary}; {managed}"
+    if guidance is not None:
+        summary = f"{summary}; {guidance}"
     if host == "agy":
         return {"injectSteps": [{"systemMessage": {"systemMessage": summary}}]}
     output: dict[str, object] = {
@@ -664,6 +689,7 @@ def _handle_session_start(
         "SessionStart",
         format_role_summary(session),
         managed=_managed_summary(managed) if managed is not None else None,
+        guidance=_managed_guidance(managed) if managed is not None else None,
     )
 
 
@@ -687,13 +713,16 @@ def _handle_pre_invocation(
     if session is None:
         return {}
     managed: str | None = None
+    guidance: str | None = None
     if session["baton_holder"]:
         holder, baton = _coordinated_baton(store, host, sid, env=env)
         if holder is None or session["status"] != "active":
             return {}
-        managed = _managed_summary(baton) if baton is not None else None
+        if baton is not None:
+            managed = _managed_summary(baton)
+            guidance = _managed_guidance(baton)
     digest_input = json.dumps(
-        [sid, session["role"], session["status"], managed],
+        [sid, session["role"], session["status"], managed, guidance],
         separators=(",", ":"),
     ).encode("utf-8")
     digest = hashlib.sha256(digest_input).hexdigest()
@@ -742,6 +771,8 @@ def _handle_pre_invocation(
     summary = format_role_summary(session)
     if managed is not None:
         summary = f"{summary}; {managed}"
+    if guidance is not None:
+        summary = f"{summary}; {guidance}"
     return {
         "injectSteps": [{"systemMessage": {"systemMessage": summary}}],
         "terminationBehavior": "",

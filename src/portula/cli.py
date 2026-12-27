@@ -394,16 +394,22 @@ def build_parser() -> argparse.ArgumentParser:
     org_done_parser = org_sub.add_parser(
         "done",
         parents=[common],
-        help="Mark an existing delegated org node done (or failed with --failed).",
+        help="Mark an existing delegated org node (and optional subtree) done or failed.",
     )
     org_done_parser.add_argument("node_id", metavar="NODE_ID", help="Existing org node ID to finish.")
     org_done_parser.add_argument(
         "--failed",
         action="store_true",
         default=False,
-        help="Mark the node as failed instead of done.",
+        help="Mark the node (and any recursively finished descendants) as failed instead of done.",
     )
     org_done_parser.add_argument("--label", default=None, metavar="TEXT", help="Optional final label.")
+    org_done_parser.add_argument(
+        "--recursive",
+        action="store_true",
+        default=False,
+        help="Also finish active and waiting non-baton descendant nodes in this subtree.",
+    )
 
     # portula tui
     tui_parser = subparsers.add_parser(
@@ -799,6 +805,7 @@ def main(
                     node_id=args.node_id,
                     failed=args.failed,
                     label=args.label,
+                    recursive=args.recursive,
                     now=args.now,
                 )
                 if args.as_json:
