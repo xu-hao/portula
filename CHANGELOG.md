@@ -17,7 +17,8 @@
   coordinator when they inherit its launch environment. Repeated hooks preserve
   parent, role and label edits so recursive project cleanup includes those workers,
   even after a project moves or a native Claude worker is explicitly linked
-  to its project.
+  to its project. Workers that explicitly name their live parent keep their
+  requested role and label.
 
 ## 0.4.0 (2026-12-27)
 

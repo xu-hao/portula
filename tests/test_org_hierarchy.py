@@ -1323,6 +1323,38 @@ def test_native_claude_worker_keeps_explicit_project_parent_on_refire(repo: Path
     assert node is not None and node["status"] == "done"
 
 
+@pytest.mark.parametrize("host", ["agy", "claude"])
+def test_helper_explicit_assignment_to_direct_parent(repo: Path, host: str) -> None:
+    sid = "billing" if host == "agy" else "proj-1"
+    project = f"{host}:{sid}"
+    run_json(
+        ["org", "register", "--id", project, "--role", "project-coordinator",
+         "--host", host, "--session-id", sid],
+        cwd=repo,
+    )
+    if host == "agy":
+        payload = {"conversationId": "worker", "parentConversationId": sid}
+        worker = "agy:worker"
+    else:
+        payload = {"session_id": sid, "agent_id": "worker"}
+        worker = f"claude:{sid}:worker"
+
+    code, _, err = run_cli(
+        ["hook", "session-start", "--host", host],
+        cwd=repo,
+        stdin_text=json.dumps(payload),
+        env={
+            "PORTULA_PARENT_NODE": project,
+            "PORTULA_ROLE": "reviewer",
+            "PORTULA_LABEL": "review task",
+        },
+    )
+    assert (code, err) == (0, "")
+    node = store_for(repo).get_org_node(worker)
+    assert node is not None
+    assert (node["parent_node_id"], node["role"], node["label"]) == (project, "reviewer", "review task")
+
+
 def test_native_helper_root_fallback_and_explicit_worker_assignment(repo: Path) -> None:
     run_json(["org", "register", "--id", "project", "--role", "project-coordinator"], cwd=repo)
     run_json(

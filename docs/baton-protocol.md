@@ -137,13 +137,15 @@ For example, a portfolio launches a billing project, which starts one native
 worker. The hook matches the live project using the Claude session ID or the
 Antigravity parent conversation ID, trying the root conversation if needed.
 The project's launch environment stays fixed even if its parent changes.
-Only a strict descendant can override the matched parent. This means that
-following one or more parent links from the proposed node must reach the
-project. The walk stops at a missing row or a repeated ID. For example, the
-billing epic is one link below the project. The old portfolio baton and the
-project itself both fail this test, so the hook ignores their inherited parent,
-role and label. It also ignores a matching project role with an empty or
-matching label.
+If `PORTULA_PARENT_NODE` names the matched project itself, the hook keeps
+the worker's explicit role and label. For example, a worker naming `agy:billing`
+can request the `reviewer` role and the label `review task`.
+
+To change the parent, the proposed node must be a strict descendant of the
+project. Following one or more parent links must reach the project, as it
+does for a billing epic one link below it. The walk stops at a missing row
+or a repeated ID. A value outside the subtree, such as the old portfolio
+baton, causes the hook to ignore all three inherited fields.
 
 | Event | Worker parent | Worker role | Active workers after project cleanup |
 | --- | --- | --- | --- |

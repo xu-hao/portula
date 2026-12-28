@@ -545,8 +545,9 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     session. The helper starts under it with its own `agent_type` or the
     default `leaf-worker` role. Repeat hooks without a new explicit assignment
     preserve the recorded parent, role and label, including `portula org update`
-    edits. Only a descendant of the live delegated parent can override it
-    through `PORTULA_PARENT_NODE`. After a project moves, the worker inherits
+    edits. Setting `PORTULA_PARENT_NODE` to the matched parent itself preserves
+    the worker's explicit role and label. Only a descendant can replace that
+    parent through `PORTULA_PARENT_NODE`. After a project moves, the worker inherits
     its recorded parent's current baton on refresh.
     For native Claude projects, worker hooks identify only the root session
     and worker agent. Use `portula org update <worker_node_id> --parent <project_node_id>`

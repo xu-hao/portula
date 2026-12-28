@@ -525,7 +525,10 @@ def _record_helper_org_node(
     # it. Only a deeper node in its current subtree can be a worker override.
     keep_assignment = False
     if parent_row is not None and parent_row["source"] != "baton":
-        if env_parent is not None and not _is_strict_descendant(
+        if env_parent == parent_row["node_id"]:
+            # The worker confirms the payload parent and supplies its own role and label.
+            env_parent = None
+        elif env_parent is not None and not _is_strict_descendant(
             rows, env_parent, str(parent_row["node_id"])
         ):
             env_parent = None
