@@ -432,6 +432,25 @@ def _match_live_parent_node(
     return None
 
 
+def _is_strict_descendant(
+    rows: Mapping[str, Mapping[str, object]], node_id: str, ancestor_id: str
+) -> bool:
+    """Follow parent links, stopping at missing rows or a cycle."""
+    seen: set[str] = set()
+    while node_id not in seen:
+        if node_id == ancestor_id:
+            return bool(seen)
+        seen.add(node_id)
+        row = rows.get(node_id)
+        if row is None:
+            return False
+        parent = row["parent_node_id"]
+        if not isinstance(parent, str):
+            return False
+        node_id = parent
+    return False
+
+
 def _record_helper_org_node(
     store: BatonStore,
     host: str,
@@ -493,7 +512,7 @@ def _record_helper_org_node(
             require_null_agent=True,
         )
 
-    rows = {node["node_id"]: node for node in snap.org_nodes}
+    rows = {str(node["node_id"]): node for node in snap.org_nodes}
     parent_row = rows.get(resolved_parent[0]) if resolved_parent else None
     env_parent = None
     if raw_parent := (env.get("PORTULA_PARENT_NODE") or "").strip():
@@ -502,11 +521,13 @@ def _record_helper_org_node(
 
     explicit_role = _explicit_delegated_role(store, env)
     raw_label = (env.get("PORTULA_LABEL") or "").strip()
-    # A native helper inherits the delegated CLI's launch environment. Its
-    # PORTULA_PARENT_NODE usually points one level above the actual parent.
+    # A delegated CLI keeps its launch environment even after org update moves
+    # it. Only a deeper node in its current subtree can be a worker override.
     keep_assignment = False
     if parent_row is not None and parent_row["source"] != "baton":
-        if env_parent is not None and env_parent == parent_row["parent_node_id"]:
+        if env_parent is not None and not _is_strict_descendant(
+            rows, env_parent, str(parent_row["node_id"])
+        ):
             env_parent = None
             explicit_role, raw_label = None, ""
         elif explicit_role == parent_row["role"] and raw_label in ("", parent_row["label"]):
@@ -515,12 +536,19 @@ def _record_helper_org_node(
         # A repeated agent_type is an initial default, not a new assignment.
         keep_assignment = explicit_role is None and not raw_label
 
+    elif host == "claude" and parent_row is not None and env_parent is None:
+        # Claude reports the root session but no parent agent ID. A previously
+        # assigned non-baton parent is more specific than that session's baton.
+        existing = rows.get(node_id)
+        assigned_id = existing["parent_node_id"] if existing is not None else None
+        assigned = rows.get(assigned_id) if isinstance(assigned_id, str) else None
+        if assigned is not None and assigned["source"] != "baton":
+            keep_assignment = explicit_role is None and not raw_label
+
     if env_parent and env_parent != node_id and env_parent in rows:
-        override = rows[env_parent]
-        if override is not parent_row:
-            keep_assignment = False
-            baton = override["baton"]
-            resolved_parent = (env_parent, str(baton) if baton is not None else None)
+        keep_assignment = False
+        baton = rows[env_parent]["baton"]
+        resolved_parent = (env_parent, str(baton) if baton is not None else None)
 
     # Fall back to the managed baton when neither source identifies a parent.
     if resolved_parent is None:

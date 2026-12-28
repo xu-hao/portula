@@ -1815,7 +1815,7 @@ class BatonStore:
 
         With *keep_existing_role*, *role* applies only to a new row: a row already
         recorded keeps the role it has. With *keep_existing_assignment*, a
-        helper's parent, baton, role and label are all initial values only.
+        helper keeps its parent, role and label and follows the parent's baton.
         """
         norm_id = normalize_node_id(node_id, field="node_id")
         norm_source = normalize_org_source(source)
@@ -1860,8 +1860,8 @@ class BatonStore:
             # the hook took its parent-resolution snapshot.
             if keep_existing_assignment and existing is not None:
                 norm_parent = existing["parent_node_id"]
-                norm_baton = existing["baton"]
-                inherit_parent_baton = False
+                norm_baton = None
+                inherit_parent_baton = True
                 keep_existing_role = True
                 norm_label = None
 

@@ -116,6 +116,18 @@ history, make every launch brief self-contained:
     Repeat hooks with only inherited values preserve these edits and any
     explicit reparenting. If the host omits parent identity, verify the row
     with `portula org --json` and correct its parent or register it if missing.
+  - For a native Claude Code project (`claude:<portfolio_sid>:<proj_agent_id>`),
+    worker hooks report the root `session_id` and the worker's `agent_id` without
+    a `parent_agent_id`. Workers initially appear under `baton:<name>`. If Claude
+    allows only one subagent level, return the worker brief to the portfolio
+    coordinator for routed dispatch. Whoever launches the worker must run
+    `portula org update <worker_node_id> --parent "<project_node_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
+    or, if the row is missing, `portula org register --parent "<project_node_id>" --id <worker_node_id> --host claude --role <sub-worker-role> --label "<sub-worker-task>"`.
+    Verify the worker's parent in `portula org --json` before relying on
+    `portula org done <project_node_id> --recursive`. Repeat hooks with only the
+    root session and no explicit override preserve this assignment.
+  - Native Antigravity projects expose `parentConversationId` on worker hooks,
+    so workers attach automatically under the live `agy:<proj_conv_id>` row.
   - Codex native workers share the parent's `session_id`. Explicitly run
     `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
     This keeps workers in scope for `portula org done <project_node_id> --recursive`.

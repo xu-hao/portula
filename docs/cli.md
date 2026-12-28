@@ -545,7 +545,14 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     session. The helper starts under it with its own `agent_type` or the
     default `leaf-worker` role. Repeat hooks without a new explicit assignment
     preserve the recorded parent, role and label, including `portula org update`
-    edits. See the native helper examples in the [baton protocol](baton-protocol.md).
+    edits. Only a descendant of the live delegated parent can override it
+    through `PORTULA_PARENT_NODE`. After a project moves, the worker inherits
+    its recorded parent's current baton on refresh.
+    For native Claude projects, worker hooks identify only the root session
+    and worker agent. Use `portula org update <worker_node_id> --parent <project_node_id>`
+    and verify the link with `portula org --json` before recursive cleanup.
+    Repeat hooks without explicit overrides preserve that link.
+    See the native helper examples in the [baton protocol](baton-protocol.md).
     Untracked helper payloads never create a missing store or record nodes.
 
   Any other session is ordinary: it is not recorded, gets no context, and never creates

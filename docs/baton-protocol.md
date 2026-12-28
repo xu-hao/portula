@@ -136,10 +136,14 @@ both rows become siblings and closing the project leaves the worker active.
 For example, a portfolio launches a billing project, which starts one native
 worker. The hook matches the live project using the Claude session ID or the
 Antigravity parent conversation ID, trying the root conversation if needed.
-If the environment names the project's own parent, the hook ignores all three
-inherited assignment fields. It also ignores a matching project role with an
-empty or matching label. A distinct valid worker parent can still override
-the payload match.
+The project's launch environment stays fixed even if its parent changes.
+Only a strict descendant can override the matched parent. This means that
+following one or more parent links from the proposed node must reach the
+project. The walk stops at a missing row or a repeated ID. For example, the
+billing epic is one link below the project. The old portfolio baton and the
+project itself both fail this test, so the hook ignores their inherited parent,
+role and label. It also ignores a matching project role with an empty or
+matching label.
 
 | Event | Worker parent | Worker role | Active workers after project cleanup |
 | --- | --- | --- | --- |
@@ -150,9 +154,14 @@ The tradeoff is that a repeated agent type alone cannot revise this assignment.
 Use `portula org update` for a deliberate change. With no new worker override,
 the store keeps the existing parent, role and label in the same write transaction
 that refreshes the row. This also protects an edit made after parent lookup.
-The rule requires a live non-baton parent match. Direct baton helpers still use
-the table above. If the host omits identifying information, verify the tree
-manually. Codex shares a session ID and needs explicit worker registration.
+The worker takes its recorded parent's current baton when available.
+
+A native Claude project and its worker share a root session ID. Without a
+parent agent ID, both initially appear under the baton. Move the worker under
+the project with `portula org update --parent` and verify with `portula org --json`.
+A repeated hook that sees only the baton and no explicit assignment keeps
+this more specific link. A worker still directly under the baton follows the
+original baton rules. Codex needs explicit worker registration.
 
 ## Scenarios
 
