@@ -231,7 +231,11 @@ def fake_tmux_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Prepend a logging fake ``tmux`` and no-op host shims so in-process tests stay hermetic."""
     bin_dir = tmp_path / "_fake_tmux_bin"
     write_executable(bin_dir / "tmux", FAKE_TMUX)
-    for command in ("agy", "claude", "codex", "agr", "howhard"):
+    payload = bin_dir / "usage.json"
+    snapshot = make_snapshot({host: make_agent_usage() for host in ("agy", "claude", "codex")})
+    payload.write_text(json.dumps(snapshot), encoding="utf-8")
+    write_quota_stub(bin_dir, payload)
+    for command in ("agy", "claude", "codex", "howhard"):
         write_executable(bin_dir / command, "")
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     return bin_dir
@@ -395,13 +399,19 @@ def test_invalid_configuration_tables_fail_closed(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("quota", ["default", "custom", "disabled"])
 @pytest.mark.parametrize("missing", ["agr", "howhard"])
 @pytest.mark.parametrize("mode", ["implicit", "explicit", "force-new", "reattach"])
 def test_coord_requires_companions_before_baton_or_tmux_changes(
-    tmp_path: Path, fake_tmux_bin: Path, missing: str, mode: str
+    tmp_path: Path, fake_tmux_bin: Path, missing: str, mode: str, quota: str
 ) -> None:
     repo = init_git_repo(tmp_path / "repo")
     env = {"PATH": path_with_git(fake_tmux_bin)}
+    if quota == "custom":
+        write_quota_stub(fake_tmux_bin, fake_tmux_bin / "usage.json", name="custom-quota")
+        user_config().write_text('[coord]\nquota_cmd = ["custom-quota"]\n', encoding="utf-8")
+    elif quota == "disabled":
+        user_config().write_text("[coord]\nquota_cmd = []\n", encoding="utf-8")
     if mode in ("force-new", "reattach"):
         write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
         code, _, err = run_cli(["coord", "--host", "codex", "--no-attach"], cwd=repo, env=env)
@@ -940,6 +950,27 @@ def test_quota_evaluation_hysteresis_multipool_priority_cooldown_and_force(tmp_p
     assert post_cd["handed_off"] is True
     assert post_cd["baton"]["host"] == "codex"  # 85% beats 70%
     assert post_cd["baton"]["generation"] == 4
+
+
+def test_handoff_check_without_companions_accepts_custom_quota(
+    tmp_path: Path, fake_tmux_bin: Path
+) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    env = {"PATH": path_with_git(fake_tmux_bin)}
+    code, _, err = run_cli(["coord", "--host", "codex", "--no-attach"], cwd=repo, env=env)
+    assert code == 0, err
+    for command in ("agr", "howhard"):
+        (fake_tmux_bin / command).unlink()
+    code, _, err = run_cli(["handoff", "--check"], cwd=repo, env=env)
+    assert code == 1
+    assert "'agr'" in err and "[coord].quota_cmd" in err and "--to" in err
+    assert "howhard" not in err
+
+    write_quota_stub(fake_tmux_bin, fake_tmux_bin / "usage.json", name="custom-quota")
+    user_config().write_text('[coord]\nquota_cmd = ["custom-quota"]\n', encoding="utf-8")
+    code, out, err = run_cli(["handoff", "--check", "--json"], cwd=repo, env=env)
+    assert code == 0, err
+    assert json.loads(out)["active_host"] == "codex"
 
 
 def test_quota_unavailable_disabled_and_malformed_snapshots_fail_closed(

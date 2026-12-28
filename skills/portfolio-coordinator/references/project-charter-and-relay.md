@@ -57,8 +57,8 @@ Parent baton node: baton:<baton-name>
 ## 3. Non-blocking background launch & wakeup recipes
 
 Start in the project's Git checkout with `cd <repo-dir>`, even when the
-portfolio launched from a non-Git parent folder. Prepare the charter and
-child environment before planning. For a Codex shared-server portfolio, resolve
+portfolio launched from a non-Git parent folder. Prepare the self-contained
+brief above before planning. For a Codex shared-server portfolio, resolve
 the portfolio thread from `CODEX_THREAD_ID`, `PORTULA_SESSION_ID` or
 `portula status --json`. Export `PORTULA_PARENT_SESSION_ID="<portfolio_thread_id>"`
 for CLI children and include this wakeup on questions or completion in the brief.
@@ -73,24 +73,35 @@ Invoke the installed `agroute` and `howhard` skills in that checkout. Follow
 quota or a trust prompt directly to the owner and stop. Never approve trust
 automatically with `agr config trust` or launch an unrouted child.
 
-Set the environment for the child only and save its route, handle and node ID.
+Save the route, handle and node ID for either background mode.
 
-```sh
-export PORTULA_ROLE=project-coordinator
-export PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"
-export PORTULA_LABEL="<project>: <goal>"
-```
+- **`execution_mode == "native"`** Call Codex `spawn_agent`, Claude Code `Agent`
+  or Antigravity `swarm` / `invoke_subagent` with the exact `invocation.parameters`.
+  Native tools have no shell `env` parameter. Exports in a separate shell cannot
+  reach them. Supply the role, project scope and parent baton via the brief above.
+  Tell the child to set `PORTULA_ROLE=project-coordinator`,
+  `PORTULA_PARENT_NODE="baton:<baton-name>"` and `PORTULA_LABEL="<project>: <goal>"`
+  when invoking portula or sub-worker CLI commands. Use native messages for replies.
+  - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
+    `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
+  - On Claude Code and Antigravity, `portula hook session-start` registers the
+    tracked subagent under the parent baton in `org_nodes`. The portfolio coordinator
+    runs `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`.
+    If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --label "<project>: <goal>"`.
+- **`execution_mode == "cli"`** Run the planned `agr exec` asynchronously inside
+  `<repo-dir>`. In the same background command, export the following variables
+  before executing the plan so the child CLI's `portula hook session-start`
+  receives them directly and registers its `org_nodes` row automatically.
 
-- **`execution_mode == "native"`** Use the host's native background tool with
-  the plan's exact `invocation.parameters`. Codex hooks share the parent
-  `session_id`, so run `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
-  On Claude Code or Antigravity refine the hook-registered row if needed via
-  `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`.
-  Use native messages for replies.
-- **`execution_mode == "cli"`** Run `agr exec` asynchronously in `<repo-dir>`
-  with the exports above. Relay decisions with `agr send <route_id> "<owner decision>"`
-  in the background. For Codex with `--no-daemon`, let background task completion
-  wake the portfolio turn.
+  ```sh
+  export PORTULA_ROLE=project-coordinator
+  export PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"
+  export PORTULA_LABEL="<project>: <goal>"
+  ```
+
+  Include the shared-server parent session ID above when applicable.
+  Relay decisions with `agr send <route_id> "<owner decision>"` in the background.
+  For Codex with `--no-daemon`, let background task completion wake the portfolio turn.
 - **Dedicated child baton (opt-in only):**
   - Run `(cd <repo-dir> && portula coord --name <project> --parent
     "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` from `<project>`'s

@@ -60,7 +60,8 @@ def resolve_quota_cmd(
     if agr_path is None:
         raise PortulaError(
             "quota: 'agr' was not found on PATH and [coord].quota_cmd is not configured; "
-            "run gardenia host setup or install agroute and howhard on PATH"
+            "install agroute (for example via gardenia host setup), set [coord].quota_cmd, "
+            "or use handoff --to explicitly"
         )
     return [agr_path, *DEFAULT_QUOTA_CMD[1:]]
 

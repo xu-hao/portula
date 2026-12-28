@@ -56,19 +56,28 @@ Enforce **at most one active `project-coordinator` per project**:
    `price_request` and `needs_review` per those skills. If routing or quota is
    unavailable or trust approval is required, show the owner the error and stop.
    Never run `agr config trust` automatically or bypass the plan.
-3. Launch the resolved plan **in the background** in that repository with
-   `PORTULA_ROLE=project-coordinator`,
-   `PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"` and
-   `PORTULA_LABEL="<project>: <goal>"`. Save the route, child node and handle.
-   - For `execution_mode == "native"`, use the host's background delegation tool
-     with the exact `invocation.parameters`. Codex hooks share the parent's
-     `session_id`, so explicitly run `portula org register --role project-coordinator
-     --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}"
-     --host codex --label "<project>: <goal>"`. On Claude Code or Antigravity,
-     refine the hook's row with `portula org update` if needed.
-   - For `execution_mode == "cli"`, export those variables and run `agr exec`
-     asynchronously. On Codex's shared server, export `PORTULA_PARENT_SESSION_ID`
-     and include `codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <question or completion>" --resume`
+3. Launch the resolved plan **in the background** in that repository.
+   Save the route, child node and handle.
+   - For `execution_mode == "native"`, call `spawn_agent`, `Agent`, `swarm` or
+     `invoke_subagent` with the plan's exact `invocation.parameters`. These tools
+     have no shell `env` parameter and cannot inherit a separate shell's exports.
+     Before planning, include `Role: project-coordinator`, `Project scope: <repo-dir>`
+     and `Parent baton node: baton:<baton-name>` in the brief. Tell the child to
+     set `PORTULA_ROLE=project-coordinator`, `PORTULA_PARENT_NODE="baton:<baton-name>"`
+     and `PORTULA_LABEL="<project>: <goal>"` for its own portula or sub-worker CLI calls.
+     - Codex hooks share the parent's `session_id`. Register the child explicitly
+       with `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
+     - On Claude Code and Antigravity, `portula hook session-start` registers the
+       tracked subagent under the parent baton in `org_nodes`. Refine it with
+       `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`.
+       If no separate subagent hook fired, use `portula org register` instead.
+   - For `execution_mode == "cli"`, export `PORTULA_ROLE=project-coordinator`,
+     `PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"` and
+     `PORTULA_LABEL="<project>: <goal>"` in the same background command that runs
+     `agr exec`. The child CLI's `portula hook session-start` receives them and
+     registers its `org_nodes` row automatically. On Codex's shared server, also
+     export `PORTULA_PARENT_SESSION_ID` there and include
+     `codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <question or completion>" --resume`
      in the brief before planning (see the [wakeup recipe](references/project-charter-and-relay.md)).
    - Only if the owner explicitly requests a dedicated tmux pane with independent
      cross-host handoffs, use a child baton instead of background delegation
