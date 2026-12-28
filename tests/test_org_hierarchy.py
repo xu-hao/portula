@@ -1203,6 +1203,79 @@ def test_helper_discovery_honors_explicit_role_and_keeps_refined_role_on_refire(
     assert fire("a-plain", "reviewer", {"PORTULA_ROLE": "leaf-worker"}, 13)["role"] == "leaf-worker"
 
 
+@pytest.mark.parametrize("host", ["claude", "agy"])
+def test_native_worker_keeps_project_membership_and_cli_refinements(repo: Path, host: str) -> None:
+    store = store_for(repo)
+    store.start_baton(name="portfolio", host="codex", start_dir=repo, session_id="root", status="active")
+    env = {
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_LABEL": "billing: ship billing",
+    }
+    project = f"{host}:billing"
+    if host == "claude":
+        session = {"session_id": "billing"}
+        helper = {**session, "agent_id": "worker", "agent_type": "leaf-worker"}
+        worker = "claude:billing:worker"
+    else:
+        session = {"conversationId": "billing"}
+        helper = {"conversationId": "worker", "parentConversationId": "billing", "rootConversationId": "root"}
+        worker = "agy:worker"
+
+    def fire(event: str, payload: dict[str, str]) -> None:
+        code, _, err = run_cli(
+            ["hook", event, "--host", host], cwd=repo, env=env, stdin_text=json.dumps(payload)
+        )
+        assert (code, err) == (0, "")
+
+    fire("session-start", session)
+    fire("session-start", helper)
+    node = store.get_org_node(worker)
+    assert node is not None
+    assert (node["parent_node_id"], node["role"]) == (project, "leaf-worker")
+    assert node["label"] != env["PORTULA_LABEL"]
+
+    run_json(["org", "register", "--id", "epic", "--role", "epic-coordinator", "--parent", project], cwd=repo)
+    run_json(
+        ["org", "update", worker, "--parent", "epic", "--role", "reviewer", "--label", "PR #12 review"],
+        cwd=repo,
+    )
+    for event in (["session-start", "pre-invocation"] if host == "agy" else ["session-start"]):
+        fire(event, helper)
+        node = store.get_org_node(worker)
+        assert node is not None
+        assert (node["parent_node_id"], node["role"], node["label"]) == ("epic", "reviewer", "PR #12 review")
+
+    run_json(["org", "done", project, "--recursive"], cwd=repo)
+    for key in (project, "epic", worker):
+        node = store.get_org_node(key)
+        assert node is not None and node["status"] == "done"
+
+
+def test_native_helper_root_fallback_and_explicit_worker_assignment(repo: Path) -> None:
+    run_json(["org", "register", "--id", "project", "--role", "project-coordinator"], cwd=repo)
+    run_json(
+        ["org", "register", "--id", "epic", "--role", "epic-coordinator", "--host", "agy",
+         "--session-id", "billing", "--parent", "project", "--label", "Billing"],
+        cwd=repo,
+    )
+    run_json(["org", "register", "--id", "sub", "--role", "epic-coordinator", "--parent", "epic"], cwd=repo)
+    payload = {"conversationId": "child", "parentConversationId": "unknown",
+               "rootConversationId": "billing", "agent_type": "reviewer"}
+    for env, expected in [
+        ({"PORTULA_ROLE": "epic-coordinator", "PORTULA_LABEL": "Billing"}, ("epic", "reviewer", "reviewer")),
+        ({"PORTULA_PARENT_NODE": "sub", "PORTULA_ROLE": "leaf-worker", "PORTULA_LABEL": "Fix"},
+         ("sub", "leaf-worker", "Fix")),
+    ]:
+        code, _, err = run_cli(
+            ["hook", "session-start", "--host", "agy"], cwd=repo, env=env, stdin_text=json.dumps(payload)
+        )
+        assert (code, err) == (0, "")
+        node = store_for(repo).get_org_node("agy:child")
+        assert node is not None
+        assert (node["parent_node_id"], node["role"], node["label"]) == expected
+
+
 @pytest.mark.parametrize("baton_role", ["project-coordinator", "epic-coordinator"])
 @pytest.mark.parametrize("exported", [True, False], ids=["baton-role-exported", "baton-role-looked-up"])
 def test_the_role_a_helper_inherits_from_its_baton_is_not_its_own(

@@ -126,6 +126,34 @@ for helpers of type `reviewer` below a `project-coordinator` baton.
 | `epic-coordinator` | — | `epic-coordinator` |
 | `project-coordinator` | `Epic 3` | `project-coordinator` |
 
+## Native helpers of delegated sessions
+
+The goal is to keep every worker reachable from its project during recursive
+cleanup. A delegated CLI runs under a baton but has its own org row. Its native
+helpers inherit the CLI environment. If a helper copies the CLI's parent field,
+both rows become siblings and closing the project leaves the worker active.
+
+For example, a portfolio launches a billing project, which starts one native
+worker. The hook matches the live project using the Claude session ID or the
+Antigravity parent conversation ID, trying the root conversation if needed.
+If the environment names the project's own parent, the hook ignores all three
+inherited assignment fields. It also ignores a matching project role with an
+empty or matching label. A distinct valid worker parent can still override
+the payload match.
+
+| Event | Worker parent | Worker role | Active workers after project cleanup |
+| --- | --- | --- | --- |
+| First hook with inherited project values and no agent type | Billing project | `leaf-worker` | 0 |
+| Move the worker under a billing epic and repeat the hook | Billing epic | `reviewer` after role update | 0 |
+
+The tradeoff is that a repeated agent type alone cannot revise this assignment.
+Use `portula org update` for a deliberate change. With no new worker override,
+the store keeps the existing parent, role and label in the same write transaction
+that refreshes the row. This also protects an edit made after parent lookup.
+The rule requires a live non-baton parent match. Direct baton helpers still use
+the table above. If the host omits identifying information, verify the tree
+manually. Codex shares a session ID and needs explicit worker registration.
+
 ## Scenarios
 
 | Scenario | What happens |

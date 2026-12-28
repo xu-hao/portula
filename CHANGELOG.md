@@ -11,6 +11,12 @@
   plan in the project Git checkout and record outcomes and usage on completion
   or stop. The agrein workflow remains optional and portula keeps its own store.
 
+### Fixed
+
+- Claude Code and Antigravity native workers now stay under their live delegated
+  coordinator when they inherit its launch environment. Repeated hooks preserve
+  parent, role and label edits so recursive project cleanup includes those workers.
+
 ## 0.4.0 (2026-12-27)
 
 ### Added

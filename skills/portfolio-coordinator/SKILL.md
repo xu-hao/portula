@@ -104,14 +104,21 @@ history, make every launch brief self-contained:
   If the project row is missing or ambiguous, resolve it with the portfolio
   coordinator before launching workers. Never reuse the project coordinator's
   role or its baton parent for a worker.
-  - For each CLI worker, override any inherited values in its launch command.
-    Export `PORTULA_ROLE="<worker_role>"` (choose `epic-coordinator`, `leaf-worker`
-    or `reviewer`), `PORTULA_PARENT_NODE="<project_node_id>"` and
-    `PORTULA_LABEL="<ticket-or-epic>"`.
-  - For each native worker, use `portula org update` on its hook row or
-    `portula org register` for a new row with `--parent "<project_node_id>"`,
-    `--role <worker_role>` and `--label "<ticket-or-epic>"`. This keeps workers
-    in scope for `portula org done <project_node_id> --recursive`.
+  - For CLI workers, export `PORTULA_ROLE="<sub-worker-role>"` (choose
+    `epic-coordinator`, `leaf-worker` or `reviewer`), `PORTULA_PARENT_NODE="<project_node_id>"`
+    and `PORTULA_LABEL="<sub-worker-task>"` in the command wrapping `agr exec`.
+  - Native workers (`Agent`, `swarm`, `invoke_subagent`, `spawn_agent`) inherit
+    the parent process environment. The tools accept no per-call `env` map.
+    On Claude Code and Antigravity, when the hook identifies the live delegated
+    CLI parent, it ignores that parent's inherited role, parent node and label
+    and attaches the worker under `<project_node_id>`. Refine the row with
+    `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
+    Repeat hooks with only inherited values preserve these edits and any
+    explicit reparenting. If the host omits parent identity, verify the row
+    with `portula org --json` and correct its parent or register it if missing.
+  - Codex native workers share the parent's `session_id`. Explicitly run
+    `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
+    This keeps workers in scope for `portula org done <project_node_id> --recursive`.
 - **Strict wakeup triggers:** emit no periodic progress chatter; wake or return
   to `portfolio-coordinator` **only** on:
   1. an unsettled product or policy decision not covered by the charter;

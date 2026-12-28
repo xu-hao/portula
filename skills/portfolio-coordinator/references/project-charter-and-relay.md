@@ -44,10 +44,18 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
   If missing or ambiguous, resolve it with the portfolio coordinator first.
 - Give each worker its own role (epic-coordinator, leaf-worker or reviewer).
   Never pass your project-coordinator role or the baton parent to a worker.
-- For CLI workers, export `PORTULA_ROLE="<worker_role>"`, `PORTULA_PARENT_NODE="<project_node_id>"`
-  and `PORTULA_LABEL="<ticket-or-epic>"` in each worker launch, overriding inherited values.
-- For native workers, update the hook row or register a new worker row with
-  `--role <worker_role> --parent "<project_node_id>" --label "<ticket-or-epic>"`.
+- For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`, `PORTULA_PARENT_NODE="<project_node_id>"`
+  and `PORTULA_LABEL="<sub-worker-task>"` in the command wrapping `agr exec`.
+- Native workers (`Agent`, `swarm`, `invoke_subagent`, `spawn_agent`) inherit the parent process
+  environment. These tools take no per-call `env` map. When the Claude Code or Antigravity
+  hook identifies the live delegated CLI parent, it ignores inherited `PORTULA_PARENT_NODE`,
+  `PORTULA_ROLE` and `PORTULA_LABEL` and places the worker under `<project_node_id>`.
+  Run `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
+  Repeat hooks with only inherited values preserve the role, label and any updated parent.
+  If the host omits parent identity, inspect `portula org --json` and repair the parent with
+  `--parent "<project_node_id>"` or register a missing row.
+- Codex native hooks share the parent's session ID. Register each worker explicitly with
+  `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
   This lets `portula org done <project_node_id> --recursive` close the entire project subtree.
 
 ### Project Charter

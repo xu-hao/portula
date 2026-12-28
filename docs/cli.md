@@ -538,6 +538,14 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     `status = 'active'`, role from a valid delegated `PORTULA_ROLE` or `agent_type`
     else `leaf-worker`, label from `PORTULA_LABEL` or `agent_type`) and still prints
     `{}` without modifying `coordinator_baton`, `sessions`, or `CLAUDE_ENV_FILE`.
+    For a native helper, the hook first looks up the live parent by Claude
+    session ID or Antigravity parent conversation ID, falling back to the root
+    conversation ID. When the parent is a delegated session, its inherited
+    `PORTULA_PARENT_NODE`, `PORTULA_ROLE` and `PORTULA_LABEL` belong to that
+    session. The helper starts under it with its own `agent_type` or the
+    default `leaf-worker` role. Repeat hooks without a new explicit assignment
+    preserve the recorded parent, role and label, including `portula org update`
+    edits. See the native helper examples in the [baton protocol](baton-protocol.md).
     Untracked helper payloads never create a missing store or record nodes.
 
   Any other session is ordinary: it is not recorded, gets no context, and never creates
