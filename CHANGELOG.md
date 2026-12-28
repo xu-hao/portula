@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.0 (2026-12-28)
+
+### Upgrade
+
+Run `gardenia host setup` before upgrading Portula, then upgrade Portula
+explicitly with its installer. Gardenia accepts 0.4.0 and may keep it installed.
+
 ### Changed
 
 - `portula coord` now requires agroute (`agr`) and howhard (`howhard`) on `PATH`
