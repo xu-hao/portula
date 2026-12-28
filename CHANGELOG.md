@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Changed
+
+- `portula coord` now requires agroute (`agr`) and howhard (`howhard`) on `PATH`
+  before starting, replacing or reattaching a baton, even with `--host` or a
+  custom quota command. Use `gardenia host setup` or install both tools and
+  their skills separately. Portfolio background launches now follow the routing
+  plan in the project Git checkout and record outcomes and usage on completion
+  or stop. The agrein workflow remains optional and portula keeps its own store.
+
+### Fixed
+
+- Claude Code and Antigravity native workers now stay under their live delegated
+  coordinator when they inherit its launch environment. Repeated hooks preserve
+  parent, role and label edits so recursive project cleanup includes those workers,
+  even after a project moves or a native Claude worker is explicitly linked
+  to its project. Workers that explicitly name their live parent keep their
+  requested role and label.
+
 ## 0.4.0 (2026-12-27)
 
 ### Added

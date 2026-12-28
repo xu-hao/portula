@@ -432,6 +432,25 @@ def _match_live_parent_node(
     return None
 
 
+def _is_strict_descendant(
+    rows: Mapping[str, Mapping[str, object]], node_id: str, ancestor_id: str
+) -> bool:
+    """Follow parent links, stopping at missing rows or a cycle."""
+    seen: set[str] = set()
+    while node_id not in seen:
+        if node_id == ancestor_id:
+            return bool(seen)
+        seen.add(node_id)
+        row = rows.get(node_id)
+        if row is None:
+            return False
+        parent = row["parent_node_id"]
+        if not isinstance(parent, str):
+            return False
+        node_id = parent
+    return False
+
+
 def _record_helper_org_node(
     store: BatonStore,
     host: str,
@@ -466,20 +485,8 @@ def _record_helper_org_node(
     snap = store.snapshot()
     resolved_parent: tuple[str, str | None] | None = None
 
-    # 1. Explicit PORTULA_PARENT_NODE matching an existing org_nodes row.
-    raw_env_parent = (env.get("PORTULA_PARENT_NODE") or "").strip()
-    if raw_env_parent:
-        with contextlib.suppress(PortulaError):
-            cand_parent = normalize_node_id(raw_env_parent, field="PORTULA_PARENT_NODE")
-            if cand_parent != node_id:
-                for node in snap.org_nodes:
-                    if node["node_id"] == cand_parent:
-                        name = str(node["baton"]) if node.get("baton") is not None else None
-                        resolved_parent = (cand_parent, name)
-                        break
-
-    # 2. Antigravity parentConversationId, falling back to rootConversationId.
-    if resolved_parent is None and host == "agy":
+    # Identify the session that spawned this helper before interpreting its environment.
+    if host == "agy":
         for key in ("parentConversationId", "rootConversationId"):
             raw_conv = payload.get(key)
             if not (isinstance(raw_conv, str) and raw_conv.strip()):
@@ -496,9 +503,7 @@ def _record_helper_org_node(
             )
             if resolved_parent is not None:
                 break
-
-    # 3. Claude Code parent session_id matching a top-level org_node or active baton.
-    if resolved_parent is None and host == "claude" and child_sid is not None:
+    elif host == "claude" and child_sid is not None:
         resolved_parent = _match_live_parent_node(
             snap,
             host="claude",
@@ -507,7 +512,48 @@ def _record_helper_org_node(
             require_null_agent=True,
         )
 
-    # 4. Managed baton in this coordinator process tree's environment.
+    rows = {str(node["node_id"]): node for node in snap.org_nodes}
+    parent_row = rows.get(resolved_parent[0]) if resolved_parent else None
+    env_parent = None
+    if raw_parent := (env.get("PORTULA_PARENT_NODE") or "").strip():
+        with contextlib.suppress(PortulaError):
+            env_parent = normalize_node_id(raw_parent, field="PORTULA_PARENT_NODE")
+
+    explicit_role = _explicit_delegated_role(store, env)
+    raw_label = (env.get("PORTULA_LABEL") or "").strip()
+    # A delegated CLI keeps its launch environment even after org update moves
+    # it. Only a deeper node in its current subtree can be a worker override.
+    keep_assignment = False
+    if parent_row is not None and parent_row["source"] != "baton":
+        if env_parent == parent_row["node_id"]:
+            # The worker confirms the payload parent and supplies its own role and label.
+            env_parent = None
+        elif env_parent is not None and not _is_strict_descendant(
+            rows, env_parent, str(parent_row["node_id"])
+        ):
+            env_parent = None
+            explicit_role, raw_label = None, ""
+        elif explicit_role == parent_row["role"] and raw_label in ("", parent_row["label"]):
+            explicit_role, raw_label = None, ""
+
+        # A repeated agent_type is an initial default, not a new assignment.
+        keep_assignment = explicit_role is None and not raw_label
+
+    elif host == "claude" and parent_row is not None and env_parent is None:
+        # Claude reports the root session but no parent agent ID. A previously
+        # assigned non-baton parent is more specific than that session's baton.
+        existing = rows.get(node_id)
+        assigned_id = existing["parent_node_id"] if existing is not None else None
+        assigned = rows.get(assigned_id) if isinstance(assigned_id, str) else None
+        if assigned is not None and assigned["source"] != "baton":
+            keep_assignment = explicit_role is None and not raw_label
+
+    if env_parent and env_parent != node_id and env_parent in rows:
+        keep_assignment = False
+        baton = rows[env_parent]["baton"]
+        resolved_parent = (env_parent, str(baton) if baton is not None else None)
+
+    # Fall back to the managed baton when neither source identifies a parent.
     if resolved_parent is None:
         managed = managed_baton(store, env)
         if managed is not None:
@@ -520,7 +566,6 @@ def _record_helper_org_node(
 
     # An explicit delegated PORTULA_ROLE wins, then a delegated agent_type. With neither, a new
     # node is a leaf-worker and a node already recorded keeps its role.
-    explicit_role = _explicit_delegated_role(store, env)
     raw_agent_type = payload.get("agent_type")
     if explicit_role is None and isinstance(raw_agent_type, str) and raw_agent_type.strip():
         with contextlib.suppress(PortulaError):
@@ -529,7 +574,6 @@ def _record_helper_org_node(
             )
 
     label: str | None = None
-    raw_label = (env.get("PORTULA_LABEL") or "").strip()
     if raw_label:
         with contextlib.suppress(PortulaError):
             label = normalize_label(raw_label, field="PORTULA_LABEL")
@@ -545,6 +589,7 @@ def _record_helper_org_node(
             node_id=node_id,
             role=explicit_role or "leaf-worker",
             keep_existing_role=explicit_role is None,
+            keep_existing_assignment=keep_assignment,
             source="hook",
             parent_node_id=parent_id,
             inherit_parent_baton=True,

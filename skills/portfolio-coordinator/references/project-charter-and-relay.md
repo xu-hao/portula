@@ -37,11 +37,43 @@ Role: project-coordinator
 Project: <project>
 Project scope: <repo-dir> (strictly confine all edits, worktrees, issues, and PRs to this project; never edit sibling repositories)
 Parent baton node: baton:<baton-name>
+Project node ID: <project_node_id> (if unknown, resolve with `portula org --json` before dispatch)
+
+### Worker registration
+- Whether launched natively or by CLI, confirm your project row exists before dispatch.
+  If missing or ambiguous, resolve it with the portfolio coordinator first.
+- Give each worker its own role (epic-coordinator, leaf-worker or reviewer).
+  Never pass your project-coordinator role or the baton parent to a worker.
+- For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`, `PORTULA_PARENT_NODE="<project_node_id>"`
+  and `PORTULA_LABEL="<sub-worker-task>"` in the command wrapping `agr exec`.
+- Native workers (`Agent`, `swarm`, `invoke_subagent`, `spawn_agent`) inherit the parent process
+  environment. These tools take no per-call `env` map. When the Claude Code or Antigravity
+  hook identifies the live delegated CLI parent, it ignores inherited `PORTULA_PARENT_NODE`,
+  `PORTULA_ROLE` and `PORTULA_LABEL` and places the worker under `<project_node_id>`.
+  Run `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
+  Repeat hooks with only inherited values preserve the role, label and any updated parent.
+  If the host omits parent identity, inspect `portula org --json` and repair the parent with
+  `--parent "<project_node_id>"` or register a missing row.
+- For a native Claude Code project (`claude:<portfolio_sid>:<proj_agent_id>`),
+  worker hooks report the root `session_id` and the worker's `agent_id` without
+  a `parent_agent_id`. Workers initially appear under `baton:<name>`. If Claude
+  allows only one subagent level, return the worker brief to the portfolio
+  coordinator for routed dispatch. Whoever launches the worker must run
+  `portula org update <worker_node_id> --parent "<project_node_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
+  or, if the row is missing, `portula org register --parent "<project_node_id>" --id <worker_node_id> --host claude --role <sub-worker-role> --label "<sub-worker-task>"`.
+  Verify the worker's parent in `portula org --json` before relying on
+  `portula org done <project_node_id> --recursive`. Repeat hooks with only the
+  root session and no explicit override preserve this assignment.
+- Native Antigravity projects expose `parentConversationId` on worker hooks,
+  so workers attach automatically under the live `agy:<proj_conv_id>` row.
+- Codex native hooks share the parent's session ID. Register each worker explicitly with
+  `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
+  This lets `portula org done <project_node_id> --recursive` close the entire project subtree.
 
 ### Project Charter
 - Goal: <goal>
 - Done when: <acceptance criteria>
-- Constraints: follow `<repo-dir>/AGENTS.md` (and optional `agrein` / `agroute` skills if installed; otherwise execute/delegate directly with isolated worktrees, tests, and repository gate commands).
+- Constraints: follow `<repo-dir>/AGENTS.md`. Use agroute and howhard for delegation in this repository. The agrein workflow skills are optional.
 - Live-approval gates: pause and escalate before any release, package upload, or live/production mutation.
 
 ### Operating Contract
@@ -56,60 +88,55 @@ Parent baton node: baton:<baton-name>
 
 ## 3. Non-blocking background launch & wakeup recipes
 
-Export the child hierarchy environment on every `project-coordinator` launch so
-`portula hook session-start` attaches the session under `baton:<name>` in
-`org_nodes` without touching `coordinator_baton`:
+Start in the project's Git checkout with `cd <repo-dir>`, even when the
+portfolio launched from a non-Git parent folder. Prepare the self-contained
+brief above before planning. For a Codex shared-server portfolio, resolve
+the portfolio thread from `CODEX_THREAD_ID`, `PORTULA_SESSION_ID` or
+`portula status --json`. Export `PORTULA_PARENT_SESSION_ID="<portfolio_thread_id>"`
+for CLI children and include this wakeup on questions or completion in the brief.
 
 ```sh
-PORTULA_ROLE=project-coordinator
-PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"
-PORTULA_LABEL="<project>: <goal>"
+codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <question or completion>" --resume
 ```
 
-- **Optional `agroute` (`agr exec` / `agr send`):**
-  - Launch asynchronously in the background with those `PORTULA_*` variables set
-    in the command environment and record the route ID and child `org_nodes`
-    `node_id` (`<host>:<session_id>`).
-  - Relay owner rulings back with `agr send <route_id> "<owner decision>"` in
-    the background.
-- **Host-native background subagents:**
-  - **Claude Code and Antigravity:** spawn a background subagent rooted at
-    `<repo-dir>` with the self-contained brief above. `portula hook session-start`
-    auto-registers tracked subagents in `org_nodes` (using
-    `PORTULA_ROLE=project-coordinator` and `PORTULA_LABEL="<project>: <goal>"`
-    when environment passthrough is available, or refine the registered row via
-    `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`).
-  - **Codex:** Codex native subagent hooks reuse the parent `session_id` and do
-    not auto-register a separate `org_nodes` row, so register the project node
-    explicitly via `portula org register --role project-coordinator --id
-    project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host
-    codex --label "<project>: <goal>"`.
-  - End your turn right away; the host wakes `portfolio-coordinator`
-    automatically when the background subagent asks a question or completes.
-- **Detached background host CLI without `agroute`:**
-  - Start the background CLI job inside `<repo-dir>` with `PORTULA_ROLE`,
-    `PORTULA_PARENT_NODE`, and `PORTULA_LABEL` exported (if the child runner has
-    no `session-start` hook enabled, register `project:<project>` via
-    `portula org register --role project-coordinator --id project:<project>
-    --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --label "<project>: <goal>"`).
-  - Under an interactive Codex coordinator running with Codex's shared server,
-    resolve `<portfolio_thread_id>` before dispatch (from `CODEX_THREAD_ID`,
-    `PORTULA_SESSION_ID`, or `portula status --json`) and export
-    `PORTULA_PARENT_SESSION_ID="<portfolio_thread_id>"` into the child
-    environment (or interpolate `<portfolio_thread_id>` into the child brief) so
-    the detached job can wake the portfolio thread directly on question or
-    completion via:
-    ```sh
-    codex queue --thread "$PORTULA_PARENT_SESSION_ID" \
-      --message "[<project>] <question, blocker, or completion summary>" \
-      --resume
-    ```
-    When Codex runs with `--no-daemon` (portula's default where supported) or
-    under Claude Code / Antigravity background tasks, let the background command
-    exit with its concise question or completion report so the host's
-    background-task completion notification wakes the portfolio turn, then
-    resume the child conversation (`claude --resume`, `codex resume
-    --no-daemon`, or `agy -r`) once the owner answers.
+Invoke the installed `agroute` and `howhard` skills in that checkout. Follow
+`agr candidates` → `howhard` → `agr plan`, respecting `price_request` and
+`needs_review` as instructed by the skills. Report unavailable routing, exhausted
+quota or a trust prompt directly to the owner and stop. Never approve trust
+automatically with `agr config trust` or launch an unrouted child.
+
+For either background mode, save the route, handle and project row’s
+`org_nodes` ID as `<project_node_id>`. Include the ID in the brief if known.
+Otherwise the child can find it with `portula org --json`. Use the recorded ID
+(for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
+
+- **`execution_mode == "native"`** Call Codex `spawn_agent`, Claude Code `Agent`
+  or Antigravity `swarm` / `invoke_subagent` with the exact `invocation.parameters`.
+  Native tools accept no shell `env` map, so the launch sets no `PORTULA_*`
+  variables on the native session. The brief carries the role, project scope
+  and parent baton. The portfolio coordinator records the project row and
+  uses native messages for replies.
+  - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
+    `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
+  - On Claude Code and Antigravity, `portula hook session-start` registers the
+    tracked subagent under the parent baton in `org_nodes`. The portfolio coordinator
+    runs `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`.
+    If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --label "<project>: <goal>"`.
+- **`execution_mode == "cli"`** Run the planned `agr exec` asynchronously inside
+  `<repo-dir>`. In the same background command, export the following variables
+  before executing the plan so the child CLI's `portula hook session-start`
+  receives them directly and automatically registers `<project_node_id>`
+  (`<host>:<session_id>`) under `baton:<name>`.
+
+  ```sh
+  export PORTULA_ROLE=project-coordinator
+  export PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"
+  export PORTULA_LABEL="<project>: <goal>"
+  ```
+
+  Include the shared-server parent session ID above when applicable.
+  Relay decisions with `agr send <route_id> "<owner decision>"` in the background.
+  For Codex with `--no-daemon`, let background task completion wake the portfolio turn.
 - **Dedicated child baton (opt-in only):**
   - Run `(cd <repo-dir> && portula coord --name <project> --parent
     "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` from `<project>`'s
@@ -158,6 +185,10 @@ idempotency header needed by `billing-api`:
 3. Record `billing-api -> sdk` in the portfolio registry. When `sdk` lands the
    fix, forward the commit/PR/version to `billing-api`'s `project-coordinator`
    and flip `billing-api` back to `active`.
+
+When a routed project completes or stops, record its actual outcome and
+measured usage in `<repo-dir>` using `howhard` and `agr close` per the installed
+skills. Close its non-baton subtree with `portula org done <node_id> --recursive`.
 
 ### Stop vs. pause subtree cleanup (`portula org done --recursive`)
 

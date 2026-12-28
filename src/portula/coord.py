@@ -1473,6 +1473,12 @@ def coord_start(
         raise PortulaError(f"coord: baton {norm_name!r} cannot be its own parent")
     norm_prompt = normalize_prompt(prompt, field="--prompt") if prompt is not None else None
     state_root = config.roots.state_root
+    for command in ("agr", "howhard"):
+        if shutil.which(command, path=env.get("PATH", "")) is None:
+            raise PortulaError(
+                f"coord: required executable {command!r} was not found on PATH; "
+                "run gardenia host setup or install agroute and howhard on PATH"
+            )
     target = resolve_tmux_target(state_root=state_root, name=norm_name, env=env, action="coord")
 
     def reattachable() -> dict[str, object] | None:

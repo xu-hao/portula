@@ -1808,12 +1808,14 @@ class BatonStore:
         label: str | None = None,
         status: str = "active",
         keep_existing_role: bool = False,
+        keep_existing_assignment: bool = False,
         now: str | None = None,
     ) -> dict[str, object]:
         """Create or update an ``org_nodes`` row with cycle checking.
 
         With *keep_existing_role*, *role* applies only to a new row: a row already
-        recorded keeps the role it has.
+        recorded keeps the role it has. With *keep_existing_assignment*, a
+        helper keeps its parent, role and label and follows the parent's baton.
         """
         norm_id = normalize_node_id(node_id, field="node_id")
         norm_source = normalize_org_source(source)
@@ -1853,6 +1855,15 @@ class BatonStore:
                 raise PortulaError(
                     f"org: cannot overwrite coordinator baton node {norm_id!r} via {norm_source!r}"
                 )
+
+            # Read refinements in this transaction, even if org update ran after
+            # the hook took its parent-resolution snapshot.
+            if keep_existing_assignment and existing is not None:
+                norm_parent = existing["parent_node_id"]
+                norm_baton = None
+                inherit_parent_baton = True
+                keep_existing_role = True
+                norm_label = None
 
             eff_parent = (
                 norm_parent

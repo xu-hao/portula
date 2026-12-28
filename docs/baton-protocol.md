@@ -4,6 +4,26 @@ This report explains the rule that decides who may hold, hand off, or release a 
 and which role a session gets. It is for engineers who know SQL and processes but not
 distributed coordination. The command reference is in [CLI, state, and hooks](cli.md).
 
+## Admission before a start or reattachment
+
+The startup objective is zero baton changes and zero tmux calls when a required
+routing tool is missing. This trades availability for a consistent prerequisite
+across all `coord` paths. A preflight is a check before work begins. Here it
+looks for executable files on the caller's `PATH` without launching either tool.
+
+| Request | Executables found | Decision |
+| --- | --- | --- |
+| First start without a host | Only `agr` | Stop before requesting a quota snapshot |
+| Explicit host or replacement | Only `howhard` | Stop before creating or replacing a row |
+| Reattach to an existing baton | Only `agr` | Leave the existing row and pane alone |
+| First start with both tools and snapshots disabled | Both | Require an explicit host |
+
+The last case separates admission from host selection. An explicit host skips
+the snapshot. It cannot supply a missing executable. The check cannot prove
+that either tool works, that its skill is installed, or that the repository
+is trusted. The portfolio coordinator must still obtain a plan inside the
+project checkout and stop on a routing, trust or quota error.
+
 ## Objective and tradeoffs
 
 **Objective:** for each baton, keep the number of sessions recorded as its holder at most
@@ -105,6 +125,45 @@ for helpers of type `reviewer` below a `project-coordinator` baton.
 | `project-coordinator` | — | `reviewer` |
 | `epic-coordinator` | — | `epic-coordinator` |
 | `project-coordinator` | `Epic 3` | `project-coordinator` |
+
+## Native helpers of delegated sessions
+
+The goal is to keep every worker reachable from its project during recursive
+cleanup. A delegated CLI runs under a baton but has its own org row. Its native
+helpers inherit the CLI environment. If a helper copies the CLI's parent field,
+both rows become siblings and closing the project leaves the worker active.
+
+For example, a portfolio launches a billing project, which starts one native
+worker. The hook matches the live project using the Claude session ID or the
+Antigravity parent conversation ID, trying the root conversation if needed.
+The project's launch environment stays fixed even if its parent changes.
+If `PORTULA_PARENT_NODE` names the matched project itself, the hook keeps
+the worker's explicit role and label. For example, a worker naming `agy:billing`
+can request the `reviewer` role and the label `review task`.
+
+To change the parent, the proposed node must be a strict descendant of the
+project. Following one or more parent links must reach the project, as it
+does for a billing epic one link below it. The walk stops at a missing row
+or a repeated ID. A value outside the subtree, such as the old portfolio
+baton, causes the hook to ignore all three inherited fields.
+
+| Event | Worker parent | Worker role | Active workers after project cleanup |
+| --- | --- | --- | --- |
+| First hook with inherited project values and no agent type | Billing project | `leaf-worker` | 0 |
+| Move the worker under a billing epic and repeat the hook | Billing epic | `reviewer` after role update | 0 |
+
+The tradeoff is that a repeated agent type alone cannot revise this assignment.
+Use `portula org update` for a deliberate change. With no new worker override,
+the store keeps the existing parent, role and label in the same write transaction
+that refreshes the row. This also protects an edit made after parent lookup.
+The worker takes its recorded parent's current baton when available.
+
+A native Claude project and its worker share a root session ID. Without a
+parent agent ID, both initially appear under the baton. Move the worker under
+the project with `portula org update --parent` and verify with `portula org --json`.
+A repeated hook that sees only the baton and no explicit assignment keeps
+this more specific link. A worker still directly under the baton follows the
+original baton rules. Codex needs explicit worker registration.
 
 ## Scenarios
 

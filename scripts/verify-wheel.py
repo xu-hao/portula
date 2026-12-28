@@ -292,7 +292,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         )
         state_root = home / ".local" / "state" / "portula"
 
-        # Deterministic fake `tmux` / `codex`: `portula coord` requires tmux and checks the host exists.
+        # Keep coord smoke tests independent of installed hosts and routing companions.
         fake_bin = root / "fake-bin"
         fake_bin.mkdir()
         tmux_log = root / "tmux_calls.jsonl"
@@ -303,7 +303,8 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
             "sys.exit(1 if 'has-session' in sys.argv else 0)\n",
             encoding="utf-8",
         )
-        (fake_bin / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        for command in ("codex", "agr", "howhard"):
+            (fake_bin / command).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         for shim in fake_bin.iterdir():
             shim.chmod(0o755)
         env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"

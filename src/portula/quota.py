@@ -1,4 +1,4 @@
-"""Optional companion quota evaluation (``agroute-usage-snapshot-v1``)."""
+"""Evaluate quota snapshots from required coord companion agroute or a configured command."""
 
 from collections.abc import Mapping
 import json
@@ -60,7 +60,8 @@ def resolve_quota_cmd(
     if agr_path is None:
         raise PortulaError(
             "quota: 'agr' was not found on PATH and [coord].quota_cmd is not configured; "
-            "install agroute, set [coord].quota_cmd, or pass --host / --to explicitly"
+            "install agroute (for example via gardenia host setup), set [coord].quota_cmd, "
+            "or use handoff --to explicitly"
         )
     return [agr_path, *DEFAULT_QUOTA_CMD[1:]]
 
