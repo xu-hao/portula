@@ -57,14 +57,13 @@ Enforce **at most one active `project-coordinator` per project**:
    unavailable or trust approval is required, show the owner the error and stop.
    Never run `agr config trust` automatically or bypass the plan.
 3. Launch the resolved plan **in the background** in that repository.
-   Save the route, child node and handle.
+   Save the route, handle and project row’s `org_nodes` ID as `<project_node_id>`.
    - For `execution_mode == "native"`, call `spawn_agent`, `Agent`, `swarm` or
-     `invoke_subagent` with the plan's exact `invocation.parameters`. These tools
-     have no shell `env` parameter and cannot inherit a separate shell's exports.
-     Before planning, include `Role: project-coordinator`, `Project scope: <repo-dir>`
-     and `Parent baton node: baton:<baton-name>` in the brief. Tell the child to
-     set `PORTULA_ROLE=project-coordinator`, `PORTULA_PARENT_NODE="baton:<baton-name>"`
-     and `PORTULA_LABEL="<project>: <goal>"` for its own portula or sub-worker CLI calls.
+     `invoke_subagent` with the plan's exact `invocation.parameters`.
+     Native tools accept no shell `env` map, so this launch sets no `PORTULA_*`
+     variables on the native session. Before planning, put `Role: project-coordinator`,
+     `Project scope: <repo-dir>` and `Parent baton node: baton:<baton-name>` in
+     the brief. As portfolio coordinator, record the project node yourself.
      - Codex hooks share the parent's `session_id`. Register the child explicitly
        with `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
      - On Claude Code and Antigravity, `portula hook session-start` registers the
@@ -75,7 +74,8 @@ Enforce **at most one active `project-coordinator` per project**:
      `PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"` and
      `PORTULA_LABEL="<project>: <goal>"` in the same background command that runs
      `agr exec`. The child CLI's `portula hook session-start` receives them and
-     registers its `org_nodes` row automatically. On Codex's shared server, also
+     registers `<project_node_id>` (`<host>:<session_id>`) under `baton:<name>`
+     automatically. On Codex's shared server, also
      export `PORTULA_PARENT_SESSION_ID` there and include
      `codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <question or completion>" --resume`
      in the brief before planning (see the [wakeup recipe](references/project-charter-and-relay.md)).
@@ -98,6 +98,20 @@ history, make every launch brief self-contained:
   and landing according to `<project>`'s contributor rules (automatically using
   the installed `agroute` and `howhard` skills for worker routing and
   optional `agrein` workflow skills when available).
+- **Worker registration in both modes:** before dispatching workers, confirm
+  `<project_node_id>` from the brief or resolve it with `portula org --json`
+  (for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
+  If the project row is missing or ambiguous, resolve it with the portfolio
+  coordinator before launching workers. Never reuse the project coordinator's
+  role or its baton parent for a worker.
+  - For each CLI worker, override any inherited values in its launch command.
+    Export `PORTULA_ROLE="<worker_role>"` (choose `epic-coordinator`, `leaf-worker`
+    or `reviewer`), `PORTULA_PARENT_NODE="<project_node_id>"` and
+    `PORTULA_LABEL="<ticket-or-epic>"`.
+  - For each native worker, use `portula org update` on its hook row or
+    `portula org register` for a new row with `--parent "<project_node_id>"`,
+    `--role <worker_role>` and `--label "<ticket-or-epic>"`. This keeps workers
+    in scope for `portula org done <project_node_id> --recursive`.
 - **Strict wakeup triggers:** emit no periodic progress chatter; wake or return
   to `portfolio-coordinator` **only** on:
   1. an unsettled product or policy decision not covered by the charter;

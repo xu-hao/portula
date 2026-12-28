@@ -37,6 +37,18 @@ Role: project-coordinator
 Project: <project>
 Project scope: <repo-dir> (strictly confine all edits, worktrees, issues, and PRs to this project; never edit sibling repositories)
 Parent baton node: baton:<baton-name>
+Project node ID: <project_node_id> (if unknown, resolve with `portula org --json` before dispatch)
+
+### Worker registration
+- Whether launched natively or by CLI, confirm your project row exists before dispatch.
+  If missing or ambiguous, resolve it with the portfolio coordinator first.
+- Give each worker its own role (epic-coordinator, leaf-worker or reviewer).
+  Never pass your project-coordinator role or the baton parent to a worker.
+- For CLI workers, export `PORTULA_ROLE="<worker_role>"`, `PORTULA_PARENT_NODE="<project_node_id>"`
+  and `PORTULA_LABEL="<ticket-or-epic>"` in each worker launch, overriding inherited values.
+- For native workers, update the hook row or register a new worker row with
+  `--role <worker_role> --parent "<project_node_id>" --label "<ticket-or-epic>"`.
+  This lets `portula org done <project_node_id> --recursive` close the entire project subtree.
 
 ### Project Charter
 - Goal: <goal>
@@ -73,15 +85,17 @@ Invoke the installed `agroute` and `howhard` skills in that checkout. Follow
 quota or a trust prompt directly to the owner and stop. Never approve trust
 automatically with `agr config trust` or launch an unrouted child.
 
-Save the route, handle and node ID for either background mode.
+For either background mode, save the route, handle and project row’s
+`org_nodes` ID as `<project_node_id>`. Include the ID in the brief if known.
+Otherwise the child can find it with `portula org --json`. Use the recorded ID
+(for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
 
 - **`execution_mode == "native"`** Call Codex `spawn_agent`, Claude Code `Agent`
   or Antigravity `swarm` / `invoke_subagent` with the exact `invocation.parameters`.
-  Native tools have no shell `env` parameter. Exports in a separate shell cannot
-  reach them. Supply the role, project scope and parent baton via the brief above.
-  Tell the child to set `PORTULA_ROLE=project-coordinator`,
-  `PORTULA_PARENT_NODE="baton:<baton-name>"` and `PORTULA_LABEL="<project>: <goal>"`
-  when invoking portula or sub-worker CLI commands. Use native messages for replies.
+  Native tools accept no shell `env` map, so the launch sets no `PORTULA_*`
+  variables on the native session. The brief carries the role, project scope
+  and parent baton. The portfolio coordinator records the project row and
+  uses native messages for replies.
   - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
     `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
   - On Claude Code and Antigravity, `portula hook session-start` registers the
@@ -91,7 +105,8 @@ Save the route, handle and node ID for either background mode.
 - **`execution_mode == "cli"`** Run the planned `agr exec` asynchronously inside
   `<repo-dir>`. In the same background command, export the following variables
   before executing the plan so the child CLI's `portula hook session-start`
-  receives them directly and registers its `org_nodes` row automatically.
+  receives them directly and automatically registers `<project_node_id>`
+  (`<host>:<session_id>`) under `baton:<name>`.
 
   ```sh
   export PORTULA_ROLE=project-coordinator
