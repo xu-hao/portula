@@ -9,7 +9,21 @@ python3 -m pip install portula
 portula --version
 ```
 
-`tmux` and at least one of `claude`, `codex`, or `agy` must be on `PATH`.
+For `portula coord`, put `tmux`, at least one of `claude`, `codex`, or `agy`,
+and both agroute (`agr`) and howhard (`howhard`) on `PATH`. Use `gardenia host setup`
+or install the companion CLIs separately and enable their skills in your host.
+
+```sh
+uv tool install agroute
+uv tool install howhard
+command -v agr
+command -v howhard
+```
+
+Even `--host`, `--force-new` and reattachment through `coord` require both CLIs.
+Portfolio routing uses both skills inside the target project's Git checkout,
+even when the chat starts elsewhere. The agrein workflow skills are optional.
+Portula keeps its own per-user state store.
 
 Optionally install the plugin so sessions learn their coordinator role and baton
 state at session start, and so the coordinator has the `portfolio-coordinator` and

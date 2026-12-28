@@ -4,6 +4,26 @@ This report explains the rule that decides who may hold, hand off, or release a 
 and which role a session gets. It is for engineers who know SQL and processes but not
 distributed coordination. The command reference is in [CLI, state, and hooks](cli.md).
 
+## Admission before a start or reattachment
+
+The startup objective is zero baton changes and zero tmux calls when a required
+routing tool is missing. This trades availability for a consistent prerequisite
+across all `coord` paths. A preflight is a check before work begins. Here it
+looks for executable files on the caller's `PATH` without launching either tool.
+
+| Request | Executables found | Decision |
+| --- | --- | --- |
+| First start without a host | Only `agr` | Stop before requesting a quota snapshot |
+| Explicit host or replacement | Only `howhard` | Stop before creating or replacing a row |
+| Reattach to an existing baton | Only `agr` | Leave the existing row and pane alone |
+| First start with both tools and snapshots disabled | Both | Require an explicit host |
+
+The last case separates admission from host selection. An explicit host skips
+the snapshot. It cannot supply a missing executable. The check cannot prove
+that either tool works, that its skill is installed, or that the repository
+is trusted. The portfolio coordinator must still obtain a plan inside the
+project checkout and stop on a routing, trust or quota error.
+
 ## Objective and tradeoffs
 
 **Objective:** for each baton, keep the number of sessions recorded as its holder at most

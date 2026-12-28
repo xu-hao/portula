@@ -49,8 +49,8 @@ run a read-only check:
 portula handoff --check --json
 ```
 
-`portula` invokes the configured `[coord].quota_cmd` (auto-detecting
-`agr usage show --json` from the optional agroute router when it is on `PATH`;
+`portula` invokes the configured `[coord].quota_cmd` (defaulting to
+`agr usage show --json` from agroute,
 `quota_cmd = []` disables it) and parses its `agroute-usage-snapshot-v1` output:
 
 - **Low-credit trigger:** the active host is low-credit when
@@ -69,8 +69,11 @@ portula handoff --check --json
   returns `"status": "no_eligible_target"` and leaves the active baton untouched.
   Keep working if headroom remains, or notify the owner that all hosts are low.
 
-Explicit `--host` on `portula coord` and `--to <host>` on `portula handoff` work
-with zero dependency on `agroute`.
+Explicit `--host` on `portula coord` and `--to <host>` on `portula handoff` skip
+snapshot evaluation. Every `portula coord` still requires agroute (`agr`) and
+howhard (`howhard`) on `PATH`. Run `gardenia host setup` to install the companions.
+Portfolio routing requires their installed skills in the project Git directory.
+The agrein workflow is optional and portula keeps its own isolated state.
 
 ## Owner-gate and session-bound safety
 

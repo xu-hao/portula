@@ -124,6 +124,8 @@ class TmuxHarness:
         self.ctl = tmp_path / "ctl"
         self.ctl.mkdir()
         bin_dir = tmp_path / "bin"
+        for command in ("agr", "howhard"):
+            write_executable(bin_dir / command, "")
         for host in ("agy", "claude", "codex"):
             write_executable(
                 bin_dir / host, FAKE_HOST.format(ctl=str(self.ctl), recorded=_RECORDED_ENV)
@@ -419,7 +421,8 @@ class PtyClient:
 def test_missing_tmux_fails_closed_before_recording_a_baton(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     bin_dir = tmp_path / "bin"
-    write_executable(bin_dir / "codex", "")
+    for command in ("codex", "agr", "howhard"):
+        write_executable(bin_dir / command, "")
     git = shutil.which("git")
     assert git is not None
     (bin_dir / "git").symlink_to(git)

@@ -3,9 +3,9 @@
 portula keeps one agent coordinator going across Codex, Claude Code, and
 Antigravity. It runs the coordinator TUI in an isolated tmux server, gives each
 coordinator a baton that one session holds at a time, and hands off to another
-host by relaunching it in the same pane with a short successor prompt. With the
-optional agroute router installed, it picks the host from the router's quota
-snapshot and can hand off automatically when the active host runs low.
+host by relaunching it in the same pane with a short successor prompt. By default
+it picks the host from agroute's quota snapshot and can hand off automatically
+when the active host runs low.
 
 - Python 3.11+ package and console command `portula` with a **stdlib-only** core CLI
   and hooks; one private SQLite store for the user, so one global
@@ -24,13 +24,16 @@ snapshot and can hand off automatically when the active host runs low.
   Project Charters, runs one background `project-coordinator` per project, relays
   questions/approvals, and pauses or stops project subtrees) and
   `coordinator-handoff` (low-credit handoff at clean turn boundaries).
-- Works on its own. agrein's workflow skills and the agroute router are optional
-  companions. Needs Linux and `tmux`.
+- Requires Linux and `tmux`. Every `portula coord` invocation checks for agroute
+  (`agr`) and howhard (`howhard`) on `PATH`, including reattachment and explicit
+  `--host`. Enable both companion skills in the host. Portfolio routing runs
+  in the target project's Git checkout. The agrein workflow skills are optional.
 
 ## Quick start
 
 ```sh
 python3 -m pip install portula
+gardenia host setup                            # or install both CLIs and skills manually (see Quickstart)
 portula coord                                  # from any folder: opens your conversational portfolio chat
 ```
 

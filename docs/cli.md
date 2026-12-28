@@ -168,7 +168,7 @@ place of the user's file is refused.
 # state_dir = "/path/to/state"
 
 [coord]
-# Optional quota command (omit to auto-detect `agr usage show --json`; set `[]` to
+# Quota override (omit to use `agr usage show --json`; set `[]` to
 # disable; relative paths resolve from the configuration file's directory).
 # quota_cmd = ["agr", "usage", "show", "--json"]
 host_priority = ["agy", "claude", "codex"]
@@ -194,8 +194,13 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   repository file that is ignored, the state root, and the `[coord]` settings.
 - `portula coord [--host {agy,claude,codex}] [--name NAME] [--role ROLE] [--parent BATON] [--prompt TEXT] [--no-attach] [--force-new] [--json]` —
   start or re-attach the coordinator of one baton, `portfolio` by default (see
-  [names and roles](#batons-names-roles-and-start-folders)), inside its isolated tmux session. Requires `tmux` on `PATH` (fails
-  closed otherwise). `--parent BATON` links a new or `--force-new` baton under a parent
+  [names and roles](#batons-names-roles-and-start-folders)), inside its isolated tmux session. Requires `tmux`, agroute
+  (`agr`) and howhard (`howhard`) on `PATH`. Run `gardenia host setup` or see the
+  [quickstart](quickstart.md). The companion check precedes host selection,
+  baton changes and tmux access even for `--host`, `--force-new` and reattachment.
+  Portfolio dispatch uses both installed skills from the project Git checkout.
+  The agrein workflow skills remain optional. Portula stores its state separately.
+  `--parent BATON` links a new or `--force-new` baton under a parent
   baton, refusing self-parenting and cycles across `parent_name` links, and `--role`
   sets its role. Re-attaches when an active or pending baton exists
   (refusing a conflicting `--host`, `--prompt`, `--parent`, or `--role` unless `--force-new` is
@@ -464,12 +469,14 @@ Antigravity sends `rootConversationId` only from CLI 1.5.22 on. An older one get
 but its conversation is not recorded on the baton, so `portula attach` starts a new
 conversation.
 
-### Optional quota integration
+### Quota evaluation
 
-`portula` has no hard dependency on the optional agroute router. Explicit `portula coord --host`
+The quota override changes only how portula fetches snapshots. Setting
+`quota_cmd = []` disables snapshots and prevents implicit host selection.
+Neither setting waives the companion check for `coord`. Explicit `portula coord --host`
 and `portula handoff --to` never invoke a quota command. When `--auto`, `--check`,
 or implicit host selection runs, `portula` invokes `[coord].quota_cmd` (or
-auto-detected `agr usage show --json` when on `PATH`) and strictly validates
+`agr usage show --json` by default) and strictly validates
 `agroute-usage-snapshot-v1`. For `--auto` and `--check` the command runs in the
 baton's start folder, so the answer does not depend on where you run portula; if that
 folder is gone, and when `portula coord` chooses a host for a new baton, it runs in the

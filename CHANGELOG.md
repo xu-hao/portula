@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- `portula coord` now requires agroute (`agr`) and howhard (`howhard`) on `PATH`
+  before starting, replacing or reattaching a baton, even with `--host` or a
+  custom quota command. Use `gardenia host setup` or install both tools and
+  their skills separately. Portfolio background launches now follow the routing
+  plan in the project Git checkout and record outcomes and usage on completion
+  or stop. The agrein workflow remains optional and portula keeps its own store.
+
 ## 0.4.0 (2026-12-27)
 
 ### Added

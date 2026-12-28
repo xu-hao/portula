@@ -49,36 +49,30 @@ Enforce **at most one active `project-coordinator` per project**:
    already has an `active` or `waiting` `project-coordinator` (or dedicated
    child baton), forward the new instruction or scope update to that existing
    coordinator instead of starting a second one on the same project.
-2. Otherwise launch one `project-coordinator` **asynchronously in the
-   background**, passing:
-   - `PORTULA_ROLE=project-coordinator`
-   - `PORTULA_PARENT_NODE=baton:<name>` (for example `baton:portfolio`, matching
-     `${PORTULA_BATON_NAME:-portfolio}`)
-   - `PORTULA_LABEL="<project>: <goal>"`
-   - an explicit **Project scope** and self-contained Project Charter brief.
-3. Choose the background launch mechanism available in the current environment:
-   - **With optional `agroute`:** run `agr exec` asynchronously in the
-     background with those `PORTULA_*` variables and record the returned route /
-     session handle.
-   - **Without `agroute`:** use the host's non-blocking background subagent or a
-     detached background host CLI job rooted in `<project>`'s directory with the
-     same `PORTULA_*` variables (calling `portula org register --role
-     project-coordinator ...` explicitly if the runner does not fire
-     `portula hook session-start` as a separate org node, such as Codex native
-     subagents). When running an interactive Codex baton backed by Codex's
-     shared server, resolve `<portfolio_thread_id>` before dispatch (from
-     `CODEX_THREAD_ID`, `PORTULA_SESSION_ID`, or `portula status --json`),
-     export `PORTULA_PARENT_SESSION_ID=<portfolio_thread_id>` (or interpolate
-     `<portfolio_thread_id>` directly), and include
-     `codex queue --thread "<portfolio_thread_id>" --message "<project>: <question or completion>" --resume`
-     in the child brief so a detached CLI job can wake the portfolio thread
-     directly; under `--no-daemon` or native background tasks, background job
-     completion wakes the turn automatically.
-   - Start a separate child baton from `<project>`'s directory (`(cd <repo-dir>
-     && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}"
-     --no-attach)`, so `start_dir` records `<project>`'s folder) only when the
-     owner explicitly wants a dedicated child tmux pane with its own independent
-     cross-host handoffs.
+2. For background delegation, `cd <repo-dir>` into the project's Git repository
+   first, even if the portfolio started in a home or workspace directory.
+   Invoke the installed `agroute` and `howhard` skills there. Run `agr candidates`
+   → `howhard` → `agr plan` for the self-contained Project Charter, honoring
+   `price_request` and `needs_review` per those skills. If routing or quota is
+   unavailable or trust approval is required, show the owner the error and stop.
+   Never run `agr config trust` automatically or bypass the plan.
+3. Launch the resolved plan **in the background** in that repository with
+   `PORTULA_ROLE=project-coordinator`,
+   `PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"` and
+   `PORTULA_LABEL="<project>: <goal>"`. Save the route, child node and handle.
+   - For `execution_mode == "native"`, use the host's background delegation tool
+     with the exact `invocation.parameters`. Codex hooks share the parent's
+     `session_id`, so explicitly run `portula org register --role project-coordinator
+     --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}"
+     --host codex --label "<project>: <goal>"`. On Claude Code or Antigravity,
+     refine the hook's row with `portula org update` if needed.
+   - For `execution_mode == "cli"`, export those variables and run `agr exec`
+     asynchronously. On Codex's shared server, export `PORTULA_PARENT_SESSION_ID`
+     and include `codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <question or completion>" --resume`
+     in the brief before planning (see the [wakeup recipe](references/project-charter-and-relay.md)).
+   - Only if the owner explicitly requests a dedicated tmux pane with independent
+     cross-host handoffs, use a child baton instead of background delegation
+     via `(cd <repo-dir> && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}" --no-attach)`.
 4. **End your turn immediately** after confirming the launch in 1–3 lines so the
    owner's chat prompt stays free for other projects and questions. Do not block
    the turn polling a running project.
@@ -93,8 +87,8 @@ history, make every launch brief self-contained:
 - **Autonomous execution:** drive `<project>` toward the charter's **Done when**
   criteria autonomously—breaking down tickets/epics, running checks, reviewing,
   and landing according to `<project>`'s contributor rules (automatically using
-  optional `agrein` workflow skills and `agroute` worker routing when installed,
-  without requiring either).
+  the installed `agroute` and `howhard` skills for worker routing and
+  optional `agrein` workflow skills when available).
 - **Strict wakeup triggers:** emit no periodic progress chatter; wake or return
   to `portfolio-coordinator` **only** on:
   1. an unsettled product or policy decision not covered by the charter;
@@ -115,15 +109,17 @@ history, make every launch brief self-contained:
      waiting).
   3. Once the owner answers, flip the node back to `active`:
      `portula org update <node_id> --status active --label "<project>: <goal>"`
-     and forward/resume the `project-coordinator` in the background (`agr send`,
-     host `--resume` / `codex queue ... --resume`, or subagent message), ending
-     your turn immediately.
+     and forward/resume the `project-coordinator` in the background (`agr send`
+     or a native subagent message), ending your turn immediately.
 - **Cross-project bugs & dependencies:** when `<project-A>` surfaces a bug or
   prerequisite in `<project-B>`, record the dependency edge (`<project-A>`
   waiting on `<project-B>`), route the work into `<project-B>`'s existing
   `project-coordinator` (or launch a single `project-coordinator` for
   `<project-B>` after clarifying only if scope/priority is unsettled), and
   resume `<project-A>` once `<project-B>` lands the fix.
+- **On completion or stop**, return to `<repo-dir>` and record the truthful
+  route outcome and measured usage with `howhard` and `agr close` per both
+  skills alongside org cleanup. Never count an interruption as a success.
 - **Completion & on-demand inspection:** when a project finishes its charter,
   close its subtree with `portula org done <node_id> --recursive` and report the
   outcome concisely. Answer *"what's running?"* or org-chart requests on demand
