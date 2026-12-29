@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- Show the live org chart (`portula tui`, falling back to `portula org` without Textual)
+  in a right-hand tmux split pane (`~45%` width, keeping focus in the coordinator chat
+  pane) instead of a floating `display-popup`. `Ctrl+] o` toggles the tagged
+  `@portula-org` pane without stacking duplicates across all tmux versions (removing the
+  tmux 3.3 guard), `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus alongside
+  mouse clicks, `portula attach` reloads the updated bindings, open org panes stay live
+  across `portula handoff` generation switches and close cleanly with the session on
+  permanent exit or release, and `portula tui` adapts gracefully to narrow 55–79 column
+  split-pane widths while preserving 80+ and 100+ column layouts (#56).
+
 ### Added
 
 - Add strictly read-only `portula org events` (`portula-ledger-v1`) and

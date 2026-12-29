@@ -375,6 +375,7 @@ def _resolve_executable(name: str, env: Mapping[str, str], *, action: str) -> st
 
 TMUX_CONF_NAME = "tmux.conf"
 TMUX_BATON_OPTION = "@portula-baton"
+TMUX_ORG_PANE_OPTION = "@portula-org"
 # How 0.1.0 and 0.2.0 tagged sessions, which may still run.
 _LEGACY_TMUX_WORKSTREAM_OPTION = "@portula-workstream"
 _TAG_FORMAT = (
@@ -405,6 +406,10 @@ unbind -q -T root WheelDownStatus
 set -g prefix C-]
 bind C-] send-prefix
 bind d detach-client
+bind Left select-pane -L
+bind Right select-pane -R
+bind \\; last-pane
+bind o run-shell "@ORG_TOGGLE@"
 set -g status on
 set -g status-position top
 set -g status-interval 0
@@ -415,12 +420,7 @@ set -g window-status-current-format ""
 set -g status-left-length 200
 set -g status-right-length 50
 set -g status-left "#[bg=colour31,fg=colour231,bold] [portula coord] #[default] "
-set -g status-right "#[fg=colour245] detach: Ctrl+] d "
-# An older tmux has no titled popup, and would reject this whole file for it.
-%if "#{>=:#{version},3.3}"
-bind o display-popup -E -w 94% -h 90% -T " portula org " "@POPUP@"
 set -g status-right "#[fg=colour245]@STATUS_RIGHT@"
-%endif
 """
 _TMUX_STRIP_ENV: tuple[str, ...] = ("TMUX", "TMUX_PANE")
 # Variables tmux itself sets for a pane; everything else comes from the caller's snapshot.
@@ -539,22 +539,38 @@ def resolve_tmux_target(
 
 
 def tmux_conf_text(state_root: Path) -> str:
-    """Return the isolated server's configuration, whose popup shows the org chart of *state_root*."""
+    """Return the isolated server's configuration, with a right-hand org-chart split toggle."""
     root = str(Path(state_root).resolve())
 
     def portula(command: str) -> str:
         return shlex.join([sys.executable, "-P", "-m", "portula", command, "--state-dir", root])
 
     # `portula tui` exits with 2 if Textual is not installed; the plain chart then stays until Enter.
-    script = (
+    inner_script = (
         f"{portula('tui')}; if [ $? -eq 2 ]; then {portula('org')}; "
         "printf '\\nPress Enter to close...'; read -r _; fi"
     )
-    # tmux runs a popup's command with the user's login shell, which need not be a POSIX one.
-    command = shlex.join(["/bin/sh", "-c", script])
+    # Toggle a single tagged right-hand split pane (~45% width), leaving focus on the left pane.
+    toggle_script = (
+        f'existing=$(tmux list-panes -t "$1" -F "#{{pane_id}} #{{{TMUX_ORG_PANE_OPTION}}}" | '
+        'while read -r p tag; do [ "$tag" = 1 ] && printf "%s\\n" "$p"; done); '
+        'if [ -n "$existing" ]; then '
+        'for p in $existing; do tmux kill-pane -t "$p"; done; '
+        'else '
+        'p=$(tmux split-window -h -d -t "$1" -l 45% -P -F "#{pane_id}" -- /bin/sh -c "$2"); '
+        f'if [ -n "$p" ]; then tmux set-option -p -t "$p" {TMUX_ORG_PANE_OPTION} 1; fi; '
+        'fi'
+    )
+    # `run-shell` format-expands its argument before executing `/bin/sh`: double `#` in the
+    # shell scripts and state path so only the explicit `#{window_id}` argument expands.
+    command = (
+        f"{shlex.join(['/bin/sh', '-c', toggle_script, 'portula-org']).replace('#', '##')} "
+        "'#{window_id}' "
+        f"{shlex.quote(inner_script).replace('#', '##')}"
+    )
     for character in ("\\", '"', "$"):
         command = command.replace(character, f"\\{character}")
-    return _TMUX_CONF_TEMPLATE.replace("@STATUS_RIGHT@", STATUS_RIGHT).replace("@POPUP@", command)
+    return _TMUX_CONF_TEMPLATE.replace("@STATUS_RIGHT@", STATUS_RIGHT).replace("@ORG_TOGGLE@", command)
 
 
 def write_tmux_conf(state_root: Path) -> Path:
@@ -1452,6 +1468,10 @@ def run_coord_loop(
             f"for baton {norm_name!r}"
         )
 
+    if tmux_target is not None and exited_reason in ("exited", "released"):
+        # Close any sibling org-chart split pane with the session on permanent exit or release.
+        with contextlib.suppress(PortulaError):
+            tmux_kill_session(tmux_target, env=env)
     final_baton = store.get_baton(norm_name)
     attach_hint = (
         _attach_hint(norm_name)

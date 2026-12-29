@@ -1718,6 +1718,7 @@ def test_status_bar_failure_does_not_abort_the_handoff_loop(
 
     monkeypatch.setattr(coord, "_resolve_executable", lambda name, env, *, action: name)
     monkeypatch.setattr(coord, "tmux_set_status", failing_status)
+    monkeypatch.setattr(coord, "tmux_kill_session", lambda *args, **kwargs: False)
     monkeypatch.setattr(coord, "codex_runs_alone", lambda env: False)
     monkeypatch.setattr(coord.subprocess, "run", fake_host)
     target = coord.TmuxTarget(
