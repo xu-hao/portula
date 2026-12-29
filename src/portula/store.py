@@ -1,20 +1,40 @@
 """Durable SQLite baton store (``<state_root>/portula.sqlite3``)."""
 
+from __future__ import annotations
+
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+import hashlib
+import json
 import os
 from pathlib import Path
 import shlex
 import shutil
 import sqlite3
 import tempfile
+from typing import TYPE_CHECKING
 
+from . import __version__
 from .files import refuse_symlink
+from .ledger import (
+    TERMINAL_ORG_STATUSES,
+    compute_fiber_durations,
+    compute_policy_config_sha256,
+    compute_step_wall_seconds,
+    format_fiber_id,
+    grade_transition,
+    normalize_expected_outcome,
+    normalize_p_success,
+    normalize_predicted_seconds,
+    role_tier,
+    score_claim_outcome,
+)
 from .state import StateRoots, claim, read_locked, store_locked
 from .validation import (
     BATON_STATUSES,
     COORDINATOR_ROLES,
+    FIBER_KINDS,
     HOSTS,
     ORG_NODE_SOURCES,
     ORG_NODE_STATUSES,
@@ -23,6 +43,7 @@ from .validation import (
     default_baton_role,
     later_timestamp,
     normalize_baton_name,
+    normalize_fiber_kind,
     normalize_generation,
     normalize_handoff_trigger,
     normalize_host,
@@ -40,6 +61,14 @@ from .validation import (
     normalize_role,
     utc_now,
 )
+
+if TYPE_CHECKING:
+    from .config import CoordConfig
+
+_DEFAULT_HOST_PRIORITY: tuple[str, ...] = ("agy", "claude", "codex")
+_DEFAULT_LOW_HEADROOM_PCT = 10.0
+_DEFAULT_MIN_TARGET_HEADROOM_PCT = 25.0
+_DEFAULT_COOLDOWN_SECONDS = 1800.0
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -113,7 +142,9 @@ CREATE TABLE IF NOT EXISTS org_nodes (
     source TEXT NOT NULL CHECK (source IN ('baton', 'hook', 'cli')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    fiber_id TEXT,
+    fiber_kind TEXT NOT NULL DEFAULT 'delegated' CHECK (fiber_kind IN ('baton', 'delegated', 'probe'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_org_nodes_baton
@@ -124,7 +155,138 @@ CREATE INDEX IF NOT EXISTS idx_org_nodes_parent
 
 CREATE INDEX IF NOT EXISTS idx_org_nodes_project
     ON org_nodes (project);
+
+CREATE INDEX IF NOT EXISTS idx_org_nodes_fiber_id
+    ON org_nodes (fiber_id);
+
+CREATE TABLE IF NOT EXISTS policy_epochs (
+    epoch_id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    config_sha256           TEXT NOT NULL,
+    portula_version         TEXT NOT NULL,
+    host_priority_json      TEXT NOT NULL,
+    low_headroom_pct        REAL NOT NULL,
+    min_target_headroom_pct REAL NOT NULL,
+    cooldown_seconds        REAL NOT NULL,
+    created_at              TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fiber_counter (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    next_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_seq >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_events (
+    seq                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at             TEXT NOT NULL,
+    policy_epoch_id         INTEGER NOT NULL REFERENCES policy_epochs(epoch_id),
+    baton                   TEXT,
+    baton_generation        INTEGER,
+    tier                    INTEGER CHECK (tier IS NULL OR tier IN (0, 1, 2, 3)),
+    fiber_id                TEXT NOT NULL,
+    node_id                 TEXT,
+    fiber_kind              TEXT NOT NULL CHECK (fiber_kind IN ('baton', 'delegated', 'probe')),
+    event_type              TEXT NOT NULL CHECK (event_type IN (
+        'genesis.backfill',
+        'baton.start', 'baton.activate', 'baton.adopt_session',
+        'baton.handoff', 'baton.override', 'baton.release',
+        'fiber.fork', 'fiber.reconcile', 'fiber.status', 'fiber.reparent', 'fiber.retire'
+    )),
+    trigger                 TEXT NOT NULL,
+    cause_seq               INTEGER REFERENCES ledger_events(seq),
+    from_status             TEXT,
+    to_status               TEXT,
+    from_role               TEXT,
+    to_role                 TEXT,
+    from_parent_node_id     TEXT,
+    to_parent_node_id       TEXT,
+    parent_fiber_id         TEXT,
+    source                  TEXT NOT NULL CHECK (source IN ('baton', 'hook', 'cli', 'migration')),
+    host                    TEXT CHECK (host IS NULL OR host IN ('codex', 'claude', 'agy')),
+    session_id              TEXT,
+    agent_id                TEXT,
+    raw_agent_type          TEXT,
+    pid                     INTEGER,
+    ppid                    INTEGER,
+    proc_ancestor_node_id   TEXT,
+    env_claimed_parent_id   TEXT,
+    env_claimed_role        TEXT,
+    actor_host              TEXT CHECK (actor_host IS NULL OR actor_host IN ('codex', 'claude', 'agy')),
+    actor_session_id        TEXT,
+    launch_origin           TEXT,
+    label                   TEXT,
+    conformance             TEXT NOT NULL CHECK (conformance IN ('allowed', 'violation')),
+    residual_kind           TEXT CHECK (residual_kind IS NULL OR residual_kind IN ('structure', 'cost', 'calibration')),
+    anomaly_code            TEXT,
+    step_wall_seconds       REAL CHECK (step_wall_seconds IS NULL OR step_wall_seconds >= 0.0),
+    detail_json             TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_events_fiber
+    ON ledger_events (fiber_id, seq);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_events_node
+    ON ledger_events (node_id, seq);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_events_baton
+    ON ledger_events (baton, seq);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_events_conform
+    ON ledger_events (conformance, anomaly_code, seq);
+
+CREATE TABLE IF NOT EXISTS ledger_claims (
+    claim_id                 TEXT PRIMARY KEY,
+    fiber_id                 TEXT NOT NULL,
+    node_id                  TEXT,
+    project                  TEXT,
+    role                     TEXT,
+    host                     TEXT,
+    expected_outcome         TEXT NOT NULL CHECK (expected_outcome IN ('done', 'failed', 'released')),
+    p_success                REAL NOT NULL CHECK (p_success >= 0.0 AND p_success <= 1.0),
+    predicted_active_seconds REAL,
+    predicted_total_seconds  REAL,
+    source                   TEXT NOT NULL,
+    detail_json              TEXT,
+    created_at               TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_claims_fiber
+    ON ledger_claims (fiber_id);
+
+CREATE TABLE IF NOT EXISTS ledger_outcomes (
+    claim_id              TEXT PRIMARY KEY REFERENCES ledger_claims(claim_id),
+    fiber_id              TEXT NOT NULL,
+    node_id               TEXT,
+    actual_status         TEXT NOT NULL,
+    actual_success        INTEGER NOT NULL CHECK (actual_success IN (0, 1)),
+    calibration_error     REAL NOT NULL,
+    residual              REAL NOT NULL,
+    flip                  INTEGER NOT NULL CHECK (flip IN (0, 1)),
+    actual_active_seconds REAL,
+    actual_total_seconds  REAL,
+    retired_at            TEXT NOT NULL,
+    seq                   INTEGER REFERENCES ledger_events(seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_outcomes_fiber
+    ON ledger_outcomes (fiber_id);
 """
+
+_SCHEMA_TRIGGERS: tuple[str, ...] = (
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_ledger_events_no_update
+    BEFORE UPDATE ON ledger_events
+    BEGIN
+        SELECT RAISE(ABORT, 'ledger_events is append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_ledger_events_no_delete
+    BEFORE DELETE ON ledger_events
+    BEGIN
+        SELECT RAISE(ABORT, 'ledger_events is append-only');
+    END
+    """,
+)
 
 
 class DamagedBatonError(PortulaError):
@@ -234,15 +396,25 @@ def _create_schema(conn: sqlite3.Connection) -> None:
     for statement in _SCHEMA_SQL.strip().split(";"):
         if statement.strip():
             conn.execute(statement)
+    for trigger_sql in _SCHEMA_TRIGGERS:
+        conn.execute(trigger_sql)
 
 
 def _prepare_schema(conn: sqlite3.Connection) -> None:
     """Upgrade tables in this write transaction, keeping every existing row."""
     org_columns = _columns(conn, "org_nodes")
-    if "baton" in org_columns and "project" not in org_columns:
-        # Add the column before _create_schema attempts to index it. Older
-        # workstream-named tables receive it when they are rebuilt below.
-        conn.execute("ALTER TABLE org_nodes ADD COLUMN project TEXT")
+    if "baton" in org_columns:
+        # Add missing columns before _create_schema attempts to index them. Older
+        # workstream-named tables receive them when they are rebuilt below.
+        if "project" not in org_columns:
+            conn.execute("ALTER TABLE org_nodes ADD COLUMN project TEXT")
+        if "fiber_id" not in org_columns:
+            conn.execute("ALTER TABLE org_nodes ADD COLUMN fiber_id TEXT")
+        if "fiber_kind" not in org_columns:
+            conn.execute(
+                "ALTER TABLE org_nodes ADD COLUMN fiber_kind TEXT NOT NULL DEFAULT 'delegated' "
+                "CHECK (fiber_kind IN ('baton', 'delegated', 'probe'))"
+            )
     legacy: list[str] = []
     for table, added in (
         ("sessions", "baton_holder"),
@@ -263,7 +435,7 @@ def _prepare_schema(conn: sqlite3.Connection) -> None:
     # An index keeps its name when its table is renamed, which would hide the new one.
     for index in (
         "idx_coordinator_handoffs_workstream", "idx_org_nodes_workstream", "idx_org_nodes_parent",
-        "idx_org_nodes_project",
+        "idx_org_nodes_project", "idx_org_nodes_fiber_id",
     ):
         conn.execute(f"DROP INDEX IF EXISTS {index}")
     for table in legacy:
@@ -389,13 +561,492 @@ def _check_org_parent_cycle_in_tx(
         )
 
 
+def _next_fiber_counter_in_tx(conn: sqlite3.Connection) -> int:
+    conn.execute("INSERT OR IGNORE INTO fiber_counter (id, next_seq) VALUES (1, 1)")
+    row = conn.execute("SELECT next_seq FROM fiber_counter WHERE id = 1").fetchone()
+    assert row is not None
+    counter = int(row["next_seq"])
+    conn.execute("UPDATE fiber_counter SET next_seq = ? WHERE id = 1", (counter + 1,))
+    return counter
+
+
+def _allocate_fiber_id_in_tx(conn: sqlite3.Connection, *, deterministic_key: str | None = None) -> str:
+    counter = _next_fiber_counter_in_tx(conn)
+    entropy = (
+        hashlib.sha256(f"{deterministic_key}:{counter}".encode("utf-8")).hexdigest()[:8]
+        if deterministic_key is not None
+        else None
+    )
+    return format_fiber_id(counter, entropy)
+
+
+def _current_epoch_id_in_tx(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT epoch_id FROM policy_epochs ORDER BY epoch_id DESC LIMIT 1").fetchone()
+    assert row is not None
+    return int(row["epoch_id"])
+
+
+def _ensure_policy_epoch_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    host_priority: tuple[str, ...],
+    low_headroom_pct: float,
+    min_target_headroom_pct: float,
+    cooldown_seconds: float,
+    created_at: str,
+) -> int:
+    host_priority_json = json.dumps(list(host_priority), separators=(",", ":"))
+    config_sha256 = compute_policy_config_sha256(
+        portula_version=__version__,
+        host_priority=host_priority,
+        low_headroom_pct=low_headroom_pct,
+        min_target_headroom_pct=min_target_headroom_pct,
+        cooldown_seconds=cooldown_seconds,
+    )
+    latest = conn.execute(
+        "SELECT * FROM policy_epochs ORDER BY epoch_id DESC LIMIT 1"
+    ).fetchone()
+    if latest is not None and (
+        latest["config_sha256"] == config_sha256
+        and latest["portula_version"] == __version__
+        and latest["host_priority_json"] == host_priority_json
+        and float(latest["low_headroom_pct"]) == float(low_headroom_pct)
+        and float(latest["min_target_headroom_pct"]) == float(min_target_headroom_pct)
+        and float(latest["cooldown_seconds"]) == float(cooldown_seconds)
+    ):
+        return int(latest["epoch_id"])
+
+    cur = conn.execute(
+        """
+        INSERT INTO policy_epochs (
+            config_sha256, portula_version, host_priority_json,
+            low_headroom_pct, min_target_headroom_pct, cooldown_seconds, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            config_sha256,
+            __version__,
+            host_priority_json,
+            float(low_headroom_pct),
+            float(min_target_headroom_pct),
+            float(cooldown_seconds),
+            created_at,
+        ),
+    )
+    assert cur.lastrowid is not None
+    return int(cur.lastrowid)
+
+
+def _lookup_org_parent_info_in_tx(
+    conn: sqlite3.Connection, parent_node_id: str | None
+) -> tuple[bool, str | None, str | None, str | None, str | None]:
+    """Return ``(exists, status, role, fiber_kind, fiber_id)`` for *parent_node_id*."""
+    if parent_node_id is None:
+        return True, None, None, None, None
+    row = conn.execute(
+        "SELECT status, role, fiber_kind, fiber_id FROM org_nodes WHERE node_id = ?",
+        (parent_node_id,),
+    ).fetchone()
+    if row is None:
+        return False, None, None, None, None
+    return (
+        True,
+        str(row["status"]),
+        str(row["role"]),
+        str(row["fiber_kind"]) if row["fiber_kind"] is not None else "delegated",
+        str(row["fiber_id"]) if row["fiber_id"] is not None else None,
+    )
+
+
+def _append_ledger_event_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    recorded_at: str,
+    baton: str | None,
+    baton_generation: int | None,
+    fiber_id: str,
+    node_id: str | None,
+    fiber_kind: str,
+    event_type: str,
+    trigger: str,
+    source: str,
+    conformance: str,
+    residual_kind: str | None = None,
+    anomaly_code: str | None = None,
+    cause_seq: int | None = None,
+    from_status: str | None = None,
+    to_status: str | None = None,
+    from_role: str | None = None,
+    to_role: str | None = None,
+    from_parent_node_id: str | None = None,
+    to_parent_node_id: str | None = None,
+    parent_fiber_id: str | None = None,
+    host: str | None = None,
+    session_id: str | None = None,
+    agent_id: str | None = None,
+    raw_agent_type: str | None = None,
+    pid: int | None = None,
+    ppid: int | None = None,
+    proc_ancestor_node_id: str | None = None,
+    env_claimed_parent_id: str | None = None,
+    env_claimed_role: str | None = None,
+    actor_host: str | None = None,
+    actor_session_id: str | None = None,
+    launch_origin: str | None = None,
+    label: str | None = None,
+    detail: Mapping[str, object] | None = None,
+    compute_wall: bool = True,
+) -> int:
+    epoch_id = _current_epoch_id_in_tx(conn)
+    tier = role_tier(to_role or from_role, fiber_kind=fiber_kind)
+    step_wall_seconds: float | None = None
+    if compute_wall:
+        prev = conn.execute(
+            "SELECT recorded_at FROM ledger_events WHERE fiber_id = ? ORDER BY seq DESC LIMIT 1",
+            (fiber_id,),
+        ).fetchone()
+        if prev is not None:
+            step_wall_seconds = compute_step_wall_seconds(str(prev["recorded_at"]), recorded_at)
+
+    if parent_fiber_id is None and to_parent_node_id is not None:
+        prow = conn.execute(
+            "SELECT fiber_id FROM org_nodes WHERE node_id = ?",
+            (to_parent_node_id,),
+        ).fetchone()
+        if prow is not None and prow["fiber_id"] is not None:
+            parent_fiber_id = str(prow["fiber_id"])
+
+    detail_json = json.dumps(dict(detail), sort_keys=True) if detail is not None else None
+    cur = conn.execute(
+        """
+        INSERT INTO ledger_events (
+            recorded_at, policy_epoch_id, baton, baton_generation, tier,
+            fiber_id, node_id, fiber_kind, event_type, trigger, cause_seq,
+            from_status, to_status, from_role, to_role,
+            from_parent_node_id, to_parent_node_id, parent_fiber_id,
+            source, host, session_id, agent_id, raw_agent_type, pid, ppid,
+            proc_ancestor_node_id, env_claimed_parent_id, env_claimed_role,
+            actor_host, actor_session_id, launch_origin, label,
+            conformance, residual_kind, anomaly_code, step_wall_seconds, detail_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            recorded_at,
+            epoch_id,
+            baton,
+            baton_generation,
+            tier,
+            fiber_id,
+            node_id,
+            fiber_kind,
+            event_type,
+            trigger,
+            cause_seq,
+            from_status,
+            to_status,
+            from_role,
+            to_role,
+            from_parent_node_id,
+            to_parent_node_id,
+            parent_fiber_id,
+            source,
+            host,
+            session_id,
+            agent_id,
+            raw_agent_type,
+            pid,
+            ppid,
+            proc_ancestor_node_id,
+            env_claimed_parent_id,
+            env_claimed_role,
+            actor_host,
+            actor_session_id,
+            launch_origin,
+            label,
+            conformance,
+            residual_kind,
+            anomaly_code,
+            step_wall_seconds,
+            detail_json,
+        ),
+    )
+    assert cur.lastrowid is not None
+    return int(cur.lastrowid)
+
+
+def _grade_and_append_org_event_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    recorded_at: str,
+    baton: str | None,
+    fiber_id: str,
+    node_id: str,
+    fiber_kind: str,
+    event_type: str,
+    trigger: str,
+    source: str,
+    from_status: str | None,
+    to_status: str,
+    from_role: str | None,
+    to_role: str,
+    from_parent_node_id: str | None,
+    to_parent_node_id: str | None,
+    parent_exists: bool,
+    parent_status: str | None,
+    parent_role: str | None,
+    parent_fiber_kind: str | None,
+    parent_fiber_id: str | None,
+    host: str | None,
+    session_id: str | None,
+    agent_id: str | None,
+    raw_agent_type: str | None = None,
+    pid: int | None = None,
+    ppid: int | None = None,
+    proc_ancestor_node_id: str | None = None,
+    env_claimed_parent_id: str | None = None,
+    env_claimed_role: str | None = None,
+    actor_host: str | None = None,
+    actor_session_id: str | None = None,
+    launch_origin: str | None = None,
+    label: str | None = None,
+    cause_seq: int | None = None,
+    inherited_env_leak: bool = False,
+    pending_native_role: bool = False,
+    detail: Mapping[str, object] | None = None,
+) -> int:
+    """Grade an org transition against ``(S x S) \\ T`` and append it to ``ledger_events``."""
+    grade = grade_transition(
+        event_type=event_type,
+        fiber_kind=fiber_kind,
+        source=source,
+        from_status=from_status,
+        to_status=to_status,
+        from_role=from_role,
+        to_role=to_role,
+        from_parent_node_id=from_parent_node_id,
+        to_parent_node_id=to_parent_node_id,
+        parent_exists=parent_exists,
+        parent_status=parent_status,
+        parent_role=parent_role,
+        parent_fiber_kind=parent_fiber_kind,
+        trigger=trigger,
+        inherited_env_leak=inherited_env_leak,
+        pending_native_role=pending_native_role,
+    )
+    return _append_ledger_event_in_tx(
+        conn,
+        recorded_at=recorded_at,
+        baton=baton,
+        baton_generation=None,
+        fiber_id=fiber_id,
+        node_id=node_id,
+        fiber_kind=fiber_kind,
+        event_type=event_type,
+        trigger=trigger,
+        cause_seq=cause_seq,
+        source=source,
+        conformance=grade.conformance,
+        residual_kind=grade.residual_kind,
+        anomaly_code=grade.anomaly_code,
+        from_status=from_status,
+        to_status=to_status,
+        from_role=from_role,
+        to_role=to_role,
+        from_parent_node_id=from_parent_node_id,
+        to_parent_node_id=to_parent_node_id,
+        parent_fiber_id=parent_fiber_id,
+        host=host,
+        session_id=session_id,
+        agent_id=agent_id,
+        raw_agent_type=raw_agent_type,
+        pid=pid,
+        ppid=ppid,
+        proc_ancestor_node_id=proc_ancestor_node_id,
+        env_claimed_parent_id=env_claimed_parent_id,
+        env_claimed_role=env_claimed_role,
+        actor_host=actor_host,
+        actor_session_id=actor_session_id,
+        launch_origin=launch_origin,
+        label=label,
+        detail=detail,
+    )
+
+
+def _record_org_mutation_events_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    existing: sqlite3.Row,
+    updated_row: sqlite3.Row,
+    fiber_id: str,
+    fiber_kind: str,
+    source: str,
+    trigger: str,
+    timestamp: str,
+    raw_agent_type: str | None = None,
+    ppid: int | None = None,
+    proc_ancestor_node_id: str | None = None,
+    env_claimed_parent_id: str | None = None,
+    env_claimed_role: str | None = None,
+    inherited_env_leak: bool = False,
+    pending_native_role: bool = False,
+    actor_host: str | None = None,
+    actor_session_id: str | None = None,
+    launch_origin: str | None = None,
+) -> None:
+    """Append ``fiber.reparent`` / ``fiber.status`` / ``fiber.retire`` / ``fiber.reconcile`` for an update."""
+    norm_id = str(updated_row["node_id"])
+    from_status = str(existing["status"])
+    to_status = str(updated_row["status"])
+    from_role = str(existing["role"])
+    to_role = str(updated_row["role"])
+    from_parent = str(existing["parent_node_id"]) if existing["parent_node_id"] is not None else None
+    to_parent = str(updated_row["parent_node_id"]) if updated_row["parent_node_id"] is not None else None
+    parent_changed = from_parent != to_parent
+    status_changed = from_status != to_status
+    entering_terminal = to_status in TERMINAL_ORG_STATUSES and from_status not in TERMINAL_ORG_STATUSES
+
+    p_exists, p_status, p_role, p_kind, p_fiber_id = _lookup_org_parent_info_in_tx(conn, to_parent)
+    common = dict(
+        recorded_at=timestamp,
+        baton=str(updated_row["baton"]) if updated_row["baton"] is not None else None,
+        fiber_id=fiber_id,
+        node_id=norm_id,
+        fiber_kind=fiber_kind,
+        trigger=trigger,
+        source=source,
+        from_role=from_role,
+        to_role=to_role,
+        from_parent_node_id=from_parent,
+        to_parent_node_id=to_parent,
+        parent_exists=p_exists,
+        parent_status=p_status,
+        parent_role=p_role,
+        parent_fiber_kind=p_kind,
+        parent_fiber_id=p_fiber_id,
+        host=str(updated_row["host"]) if updated_row["host"] is not None else None,
+        session_id=str(updated_row["session_id"]) if updated_row["session_id"] is not None else None,
+        agent_id=str(updated_row["agent_id"]) if updated_row["agent_id"] is not None else None,
+        raw_agent_type=raw_agent_type,
+        pid=int(updated_row["pid"]) if type(updated_row["pid"]) is int and updated_row["pid"] >= 1 else None,
+        ppid=ppid,
+        proc_ancestor_node_id=proc_ancestor_node_id,
+        env_claimed_parent_id=env_claimed_parent_id,
+        env_claimed_role=env_claimed_role,
+        actor_host=actor_host,
+        actor_session_id=actor_session_id,
+        launch_origin=launch_origin,
+        label=str(updated_row["label"]) if updated_row["label"] is not None else None,
+        inherited_env_leak=inherited_env_leak,
+    )
+
+    cause_seq: int | None = None
+    if parent_changed:
+        cause_seq = _grade_and_append_org_event_in_tx(
+            conn,
+            event_type="fiber.reparent",
+            from_status=from_status,
+            to_status=from_status if status_changed else to_status,
+            **common,
+        )
+
+    if status_changed:
+        ev_type = "fiber.retire" if entering_terminal else "fiber.status"
+        status_seq = _grade_and_append_org_event_in_tx(
+            conn,
+            event_type=ev_type,
+            cause_seq=cause_seq,
+            from_status=from_status,
+            to_status=to_status,
+            **common,
+        )
+        if entering_terminal:
+            _score_claims_on_retire_in_tx(
+                conn,
+                fiber_id=fiber_id,
+                node_id=norm_id,
+                actual_status=to_status,
+                retired_at=timestamp,
+                retire_seq=status_seq,
+            )
+
+    if not parent_changed and not status_changed:
+        _grade_and_append_org_event_in_tx(
+            conn,
+            event_type="fiber.reconcile",
+            from_status=from_status,
+            to_status=to_status,
+            pending_native_role=pending_native_role,
+            **common,
+        )
+
+
+def _score_claims_on_retire_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    fiber_id: str,
+    node_id: str | None,
+    actual_status: str,
+    retired_at: str,
+    retire_seq: int,
+) -> None:
+    """Score any unscored ``ledger_claims`` rows for *fiber_id* into ``ledger_outcomes``."""
+    open_claims = conn.execute(
+        """
+        SELECT c.* FROM ledger_claims AS c
+        LEFT JOIN ledger_outcomes AS o ON o.claim_id = c.claim_id
+        WHERE c.fiber_id = ? AND o.claim_id IS NULL
+        ORDER BY c.created_at ASC, c.claim_id ASC
+        """,
+        (fiber_id,),
+    ).fetchall()
+    if not open_claims:
+        return
+    fiber_events = conn.execute(
+        "SELECT recorded_at, from_status, to_status, step_wall_seconds FROM ledger_events WHERE fiber_id = ? ORDER BY seq ASC",
+        (fiber_id,),
+    ).fetchall()
+    active_secs, total_secs = compute_fiber_durations(fiber_events)
+    for claim_row in open_claims:
+        scored = score_claim_outcome(
+            p_success=float(claim_row["p_success"]),
+            actual_status=actual_status,
+            actual_active_seconds=active_secs,
+            actual_total_seconds=total_secs,
+        )
+        conn.execute(
+            """
+            INSERT INTO ledger_outcomes (
+                claim_id, fiber_id, node_id, actual_status, actual_success,
+                calibration_error, residual, flip, actual_active_seconds,
+                actual_total_seconds, retired_at, seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                claim_row["claim_id"],
+                fiber_id,
+                claim_row["node_id"] if claim_row["node_id"] is not None else node_id,
+                scored["actual_status"],
+                scored["actual_success"],
+                scored["calibration_error"],
+                scored["residual"],
+                scored["flip"],
+                scored["actual_active_seconds"],
+                scored["actual_total_seconds"],
+                retired_at,
+                retire_seq,
+            ),
+        )
+
+
 def _sync_baton_org_node_in_tx(
     conn: sqlite3.Connection,
     baton: Mapping[str, object],
     *,
     timestamp: str,
     overwrite_parent: bool = False,
-) -> None:
+    fiber_id: str | None = None,
+    allocate_fiber: bool = True,
+) -> sqlite3.Row:
     """Synchronize the ``baton:<name>`` row in ``org_nodes`` with *baton*."""
     name = str(baton["name"])
     node_id = f"baton:{name}"
@@ -405,18 +1056,24 @@ def _sync_baton_org_node_in_tx(
     node_status = "released" if is_released else "active"
 
     existing = conn.execute(
-        "SELECT parent_node_id, label, finished_at FROM org_nodes WHERE node_id = ?",
+        "SELECT parent_node_id, label, finished_at, fiber_id FROM org_nodes WHERE node_id = ?",
         (node_id,),
     ).fetchone()
     if existing is None:
         parent_node_id = default_parent
         _check_org_parent_cycle_in_tx(conn, node_id=node_id, parent_node_id=parent_node_id)
+        eff_fiber_id = (
+            fiber_id
+            if fiber_id is not None
+            else (_allocate_fiber_id_in_tx(conn) if allocate_fiber else None)
+        )
         conn.execute(
             """
             INSERT INTO org_nodes (
                 node_id, parent_node_id, baton, role, host, session_id,
-                agent_id, pid, label, status, source, created_at, updated_at, finished_at
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, 'baton', ?, ?, ?)
+                agent_id, pid, label, status, source, created_at, updated_at, finished_at,
+                fiber_id, fiber_kind
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, 'baton', ?, ?, ?, ?, 'baton')
             """,
             (
                 node_id,
@@ -429,14 +1086,26 @@ def _sync_baton_org_node_in_tx(
                 str(baton["created_at"]),
                 timestamp,
                 timestamp if is_released else None,
+                eff_fiber_id,
             ),
         )
-        return
+        row = conn.execute("SELECT * FROM org_nodes WHERE node_id = ?", (node_id,)).fetchone()
+        assert row is not None
+        return row
 
     parent_node_id = default_parent if overwrite_parent else existing["parent_node_id"]
     _check_org_parent_cycle_in_tx(conn, node_id=node_id, parent_node_id=parent_node_id)
     next_label = None if overwrite_parent else existing["label"]
     next_finished = timestamp if is_released else None
+    eff_fiber_id = (
+        fiber_id
+        if fiber_id is not None
+        else (
+            str(existing["fiber_id"])
+            if existing["fiber_id"] is not None
+            else (_allocate_fiber_id_in_tx(conn) if allocate_fiber else None)
+        )
+    )
     conn.execute(
         """
         UPDATE org_nodes
@@ -449,7 +1118,9 @@ def _sync_baton_org_node_in_tx(
             status = ?,
             source = 'baton',
             updated_at = later_timestamp(updated_at, ?),
-            finished_at = ?
+            finished_at = ?,
+            fiber_id = ?,
+            fiber_kind = 'baton'
         WHERE node_id = ?
         """,
         (
@@ -462,9 +1133,13 @@ def _sync_baton_org_node_in_tx(
             node_status,
             timestamp,
             next_finished,
+            eff_fiber_id,
             node_id,
         ),
     )
+    row = conn.execute("SELECT * FROM org_nodes WHERE node_id = ?", (node_id,)).fetchone()
+    assert row is not None
+    return row
 
 
 def _backfill_baton_org_nodes(conn: sqlite3.Connection) -> None:
@@ -485,7 +1160,105 @@ def _backfill_baton_org_nodes(conn: sqlite3.Connection) -> None:
                 baton,
                 timestamp=str(baton["updated_at"]),
                 overwrite_parent=False,
+                allocate_fiber=False,
             )
+
+
+def _backfill_ledger_events_in_tx(conn: sqlite3.Connection) -> None:
+    """Assign fresh fibers and emit ``genesis.backfill`` events for pre-upgrade ``org_nodes`` rows."""
+    pending_rows = conn.execute(
+        "SELECT * FROM org_nodes WHERE fiber_id IS NULL ORDER BY rtrim(created_at, 'Z'), node_id ASC"
+    ).fetchall()
+    if not pending_rows:
+        return
+
+    assigned_fibers: dict[str, str] = {
+        str(r["node_id"]): str(r["fiber_id"])
+        for r in conn.execute("SELECT node_id, fiber_id FROM org_nodes WHERE fiber_id IS NOT NULL").fetchall()
+    }
+    baton_gens: dict[str, int] = {}
+    for brow in conn.execute("SELECT name, generation FROM coordinator_baton").fetchall():
+        if type(brow["generation"]) is int and brow["generation"] >= 1:
+            baton_gens[str(brow["name"])] = int(brow["generation"])
+
+    pending_by_id = {str(r["node_id"]): r for r in pending_rows}
+
+    def order_group(candidates: list[sqlite3.Row]) -> list[sqlite3.Row]:
+        ordered: list[sqlite3.Row] = []
+        remaining = {str(r["node_id"]): r for r in candidates}
+        while remaining:
+            ready = [
+                r
+                for nid, r in remaining.items()
+                if r["parent_node_id"] is None or str(r["parent_node_id"]) not in remaining
+            ]
+            if not ready:
+                # Break any unexpected cycle deterministically.
+                ready = [min(remaining.values(), key=lambda r: (str(r["created_at"]).rstrip("Z"), str(r["node_id"])))]
+            else:
+                ready.sort(key=lambda r: (str(r["created_at"]).rstrip("Z"), str(r["node_id"])))
+            for row in ready:
+                ordered.append(row)
+                del remaining[str(row["node_id"])]
+        return ordered
+
+    baton_pending = [r for r in pending_rows if r["source"] == "baton"]
+    other_pending = [r for r in pending_rows if r["source"] != "baton"]
+    ordered_rows = [*order_group(baton_pending), *order_group(other_pending)]
+
+    for row in ordered_rows:
+        nid = str(row["node_id"])
+        raw_kind = row["fiber_kind"] if "fiber_kind" in row.keys() else None
+        fiber_kind = "baton" if row["source"] == "baton" else (str(raw_kind) if raw_kind in FIBER_KINDS else "delegated")
+        fiber_id = _allocate_fiber_id_in_tx(conn, deterministic_key=f"genesis.backfill:{nid}")
+        conn.execute(
+            "UPDATE org_nodes SET fiber_id = ?, fiber_kind = ? WHERE node_id = ?",
+            (fiber_id, fiber_kind, nid),
+        )
+        assigned_fibers[nid] = fiber_id
+
+        parent_id = str(row["parent_node_id"]) if row["parent_node_id"] is not None else None
+        parent_fiber_id = assigned_fibers.get(parent_id) if parent_id is not None else None
+        if parent_fiber_id is None and parent_id in pending_by_id:
+            parent_fiber_id = assigned_fibers.get(parent_id)
+        raw_host = row["host"] if row["host"] in HOSTS else None
+        baton_name = str(row["baton"]) if row["baton"] is not None else None
+        raw_pid = row["pid"]
+        pid = int(raw_pid) if type(raw_pid) is int and raw_pid >= 1 else None
+        recorded_at = str(row["updated_at"] or row["created_at"] or utc_now())
+        _append_ledger_event_in_tx(
+            conn,
+            recorded_at=recorded_at,
+            baton=baton_name,
+            baton_generation=baton_gens.get(baton_name) if (row["source"] == "baton" and baton_name) else None,
+            fiber_id=fiber_id,
+            node_id=nid,
+            fiber_kind=fiber_kind,
+            event_type="genesis.backfill",
+            trigger="migration.genesis_backfill",
+            source="migration",
+            conformance="allowed",
+            from_status=None,
+            to_status=str(row["status"]),
+            from_role=None,
+            to_role=str(row["role"]),
+            from_parent_node_id=None,
+            to_parent_node_id=parent_id,
+            parent_fiber_id=parent_fiber_id,
+            host=str(raw_host) if raw_host is not None else None,
+            session_id=str(row["session_id"]) if row["session_id"] is not None else None,
+            agent_id=str(row["agent_id"]) if row["agent_id"] is not None else None,
+            pid=pid,
+            label=str(row["label"]) if row["label"] is not None else None,
+            detail={
+                "original_source": row["source"],
+                "project": row["project"] if "project" in row.keys() else None,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "finished_at": row["finished_at"],
+            },
+            compute_wall=False,
+        )
 
 
 def _baton_left_session_in_tx(conn: sqlite3.Connection, *, host: str, session_id: str) -> bool:
@@ -674,13 +1447,17 @@ def _handoff_dict(row: sqlite3.Row) -> dict[str, object]:
 
 
 def _org_node_dict(row: Mapping[str, object]) -> dict[str, object]:
+    keys = row.keys()
     raw_pid = row["pid"]
     pid = int(raw_pid) if type(raw_pid) is int and raw_pid >= 1 else None
+    raw_kind = row["fiber_kind"] if "fiber_kind" in keys else None
+    default_kind = "baton" if row["source"] == "baton" else "delegated"
+    fiber_kind = raw_kind if raw_kind in FIBER_KINDS else default_kind
     return {
         "node_id": row["node_id"],
         "parent_node_id": row["parent_node_id"],
         "baton": row["baton"],
-        "project": row["project"] if "project" in row.keys() else None,
+        "project": row["project"] if "project" in keys else None,
         "role": row["role"],
         "host": row["host"],
         "session_id": row["session_id"],
@@ -692,6 +1469,8 @@ def _org_node_dict(row: Mapping[str, object]) -> dict[str, object]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "finished_at": row["finished_at"],
+        "fiber_id": row["fiber_id"] if "fiber_id" in keys else None,
+        "fiber_kind": fiber_kind,
     }
 
 
@@ -715,6 +1494,99 @@ def _virtual_baton_org_node(baton: Mapping[str, object]) -> dict[str, object]:
         "created_at": baton["created_at"],
         "updated_at": baton["updated_at"],
         "finished_at": baton["updated_at"] if is_released else None,
+        "fiber_id": None,
+        "fiber_kind": "baton",
+    }
+
+
+def _policy_epoch_dict(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "epoch_id": int(row["epoch_id"]),
+        "config_sha256": row["config_sha256"],
+        "portula_version": row["portula_version"],
+        "host_priority": json.loads(row["host_priority_json"]),
+        "low_headroom_pct": float(row["low_headroom_pct"]),
+        "min_target_headroom_pct": float(row["min_target_headroom_pct"]),
+        "cooldown_seconds": float(row["cooldown_seconds"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _ledger_event_dict(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "seq": int(row["seq"]),
+        "recorded_at": row["recorded_at"],
+        "policy_epoch_id": int(row["policy_epoch_id"]),
+        "baton": row["baton"],
+        "baton_generation": row["baton_generation"],
+        "tier": row["tier"],
+        "fiber_id": row["fiber_id"],
+        "node_id": row["node_id"],
+        "fiber_kind": row["fiber_kind"],
+        "event_type": row["event_type"],
+        "trigger": row["trigger"],
+        "cause_seq": row["cause_seq"],
+        "from_status": row["from_status"],
+        "to_status": row["to_status"],
+        "from_role": row["from_role"],
+        "to_role": row["to_role"],
+        "from_parent_node_id": row["from_parent_node_id"],
+        "to_parent_node_id": row["to_parent_node_id"],
+        "parent_fiber_id": row["parent_fiber_id"],
+        "source": row["source"],
+        "host": row["host"],
+        "session_id": row["session_id"],
+        "agent_id": row["agent_id"],
+        "raw_agent_type": row["raw_agent_type"],
+        "pid": row["pid"],
+        "ppid": row["ppid"],
+        "proc_ancestor_node_id": row["proc_ancestor_node_id"],
+        "env_claimed_parent_id": row["env_claimed_parent_id"],
+        "env_claimed_role": row["env_claimed_role"],
+        "actor_host": row["actor_host"],
+        "actor_session_id": row["actor_session_id"],
+        "launch_origin": row["launch_origin"],
+        "label": row["label"],
+        "conformance": row["conformance"],
+        "residual_kind": row["residual_kind"],
+        "anomaly_code": row["anomaly_code"],
+        "step_wall_seconds": row["step_wall_seconds"],
+        "detail_json": row["detail_json"],
+    }
+
+
+def _ledger_claim_dict(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "claim_id": row["claim_id"],
+        "fiber_id": row["fiber_id"],
+        "node_id": row["node_id"],
+        "project": row["project"],
+        "role": row["role"],
+        "host": row["host"],
+        "expected_outcome": row["expected_outcome"],
+        "p_success": float(row["p_success"]),
+        "predicted_active_seconds": row["predicted_active_seconds"],
+        "predicted_total_seconds": row["predicted_total_seconds"],
+        "source": row["source"],
+        "detail_json": row["detail_json"],
+        "created_at": row["created_at"],
+    }
+
+
+def _ledger_outcome_dict(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "claim_id": row["claim_id"],
+        "fiber_id": row["fiber_id"],
+        "node_id": row["node_id"],
+        "actual_status": row["actual_status"],
+        "actual_success": int(row["actual_success"]),
+        "calibration_error": float(row["calibration_error"]),
+        "residual": float(row["residual"]),
+        "flip": int(row["flip"]),
+        "actual_active_seconds": row["actual_active_seconds"],
+        "actual_total_seconds": row["actual_total_seconds"],
+        "retired_at": row["retired_at"],
+        "seq": row["seq"],
     }
 
 
@@ -807,9 +1679,16 @@ class BatonStore:
     With *untouched*, reads leave the store's folder exactly as it is.
     """
 
-    def __init__(self, roots: StateRoots, *, untouched: bool = False) -> None:
+    def __init__(
+        self,
+        roots: StateRoots,
+        *,
+        untouched: bool = False,
+        coord: CoordConfig | None = None,
+    ) -> None:
         self.roots = roots
         self._untouched = untouched
+        self._coord = coord
 
     @property
     def db_path(self) -> Path:
@@ -888,7 +1767,26 @@ class BatonStore:
                 conn.execute("PRAGMA foreign_keys = ON")
                 conn.execute("BEGIN IMMEDIATE")
                 _prepare_schema(conn)
+                if self._coord is not None:
+                    host_priority = self._coord.host_priority
+                    low_headroom_pct = float(self._coord.low_headroom_pct)
+                    min_target_headroom_pct = float(self._coord.min_target_headroom_pct)
+                    cooldown_seconds = float(self._coord.cooldown_seconds)
+                else:
+                    host_priority = _DEFAULT_HOST_PRIORITY
+                    low_headroom_pct = _DEFAULT_LOW_HEADROOM_PCT
+                    min_target_headroom_pct = _DEFAULT_MIN_TARGET_HEADROOM_PCT
+                    cooldown_seconds = _DEFAULT_COOLDOWN_SECONDS
+                _ensure_policy_epoch_in_tx(
+                    conn,
+                    host_priority=host_priority,
+                    low_headroom_pct=low_headroom_pct,
+                    min_target_headroom_pct=min_target_headroom_pct,
+                    cooldown_seconds=cooldown_seconds,
+                    created_at=utc_now(),
+                )
                 _backfill_baton_org_nodes(conn)
+                _backfill_ledger_events_in_tx(conn)
                 yield conn
                 conn.commit()
             except sqlite3.Error as exc:
@@ -1024,9 +1922,20 @@ class BatonStore:
         inherit_parent_project: bool = True,
         replace_project_from_parent: bool = False,
         pid: int | None = None,
+        ppid: int | None = None,
         label: str | None = None,
         clear_label: bool = False,
         status: str = "active",
+        fiber_kind: str = "delegated",
+        raw_agent_type: str | None = None,
+        proc_ancestor_node_id: str | None = None,
+        env_claimed_parent_id: str | None = None,
+        env_claimed_role: str | None = None,
+        inherited_env_leak: bool = False,
+        pending_native_role: bool = False,
+        actor_host: str | None = None,
+        actor_session_id: str | None = None,
+        launch_origin: str | None = None,
         now: str | None = None,
     ) -> tuple[dict[str, object], dict[str, object]]:
         """Atomically record a delegated session and its ``org_nodes`` row in one transaction."""
@@ -1048,8 +1957,11 @@ class BatonStore:
         norm_baton = normalize_baton_name(baton) if baton is not None else None
         norm_project = normalize_project(project) if project is not None else None
         norm_pid = normalize_pid(pid) if pid is not None else None
+        norm_ppid = normalize_pid(ppid, field="ppid") if ppid is not None else None
         norm_label = normalize_label(label) if label is not None else None
         norm_status = normalize_org_status(status)
+        norm_fiber_kind = normalize_fiber_kind(fiber_kind, allowed=("delegated", "probe"))
+        norm_actor_host = normalize_host(actor_host, field="actor_host") if actor_host is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
@@ -1085,6 +1997,18 @@ class BatonStore:
                 keep_existing_role=False,
                 keep_existing_assignment=False,
                 timestamp=timestamp,
+                norm_fiber_kind=norm_fiber_kind,
+                raw_agent_type=raw_agent_type,
+                ppid=norm_ppid,
+                proc_ancestor_node_id=proc_ancestor_node_id,
+                env_claimed_parent_id=env_claimed_parent_id,
+                env_claimed_role=env_claimed_role,
+                inherited_env_leak=inherited_env_leak,
+                pending_native_role=pending_native_role,
+                actor_host=norm_actor_host,
+                actor_session_id=actor_session_id,
+                launch_origin=launch_origin,
+                trigger="hook.session_start",
             )
             return session, org_node
 
@@ -1437,6 +2361,13 @@ class BatonStore:
                         timestamp=timestamp,
                     )
 
+            prev_org_row = conn.execute(
+                "SELECT parent_node_id, role, status, fiber_id FROM org_nodes WHERE node_id = ?",
+                (f"baton:{norm_name}",),
+            ).fetchone()
+            allocate_fresh_fiber = existing is None or existing["status"] == "released"
+            fresh_fiber_id = _allocate_fiber_id_in_tx(conn) if allocate_fresh_fiber else None
+
             audit_cur = conn.execute(
                 """
                 INSERT INTO coordinator_handoffs (
@@ -1462,7 +2393,77 @@ class BatonStore:
                 (audit_cur.lastrowid,),
             ).fetchone()
             assert updated is not None and audit_row is not None
-            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=True)
+            org_row = _sync_baton_org_node_in_tx(
+                conn,
+                updated,
+                timestamp=timestamp,
+                overwrite_parent=True,
+                fiber_id=fresh_fiber_id,
+            )
+            to_parent_node_id = (
+                str(org_row["parent_node_id"]) if org_row["parent_node_id"] is not None else None
+            )
+            p_exists, p_status, p_role, p_kind, p_fiber_id = _lookup_org_parent_info_in_tx(
+                conn, to_parent_node_id
+            )
+            event_type = "baton.override" if trigger == "attach-override" else "baton.start"
+            grade = grade_transition(
+                event_type=event_type,
+                fiber_kind="baton",
+                source="baton",
+                from_status=str(existing["status"]) if existing is not None else None,
+                to_status=str(updated["status"]),
+                from_role=str(existing["role"]) if existing is not None else None,
+                to_role=str(updated["role"]),
+                from_parent_node_id=(
+                    str(prev_org_row["parent_node_id"])
+                    if prev_org_row is not None and prev_org_row["parent_node_id"] is not None
+                    else None
+                ),
+                to_parent_node_id=to_parent_node_id,
+                parent_exists=p_exists,
+                parent_status=p_status,
+                parent_role=p_role,
+                parent_fiber_kind=p_kind,
+                trigger=trigger,
+            )
+            _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_name,
+                baton_generation=new_gen,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                fiber_kind="baton",
+                event_type=event_type,
+                trigger=trigger,
+                source="baton",
+                conformance=grade.conformance,
+                residual_kind=grade.residual_kind,
+                anomaly_code=grade.anomaly_code,
+                from_status=str(existing["status"]) if existing is not None else None,
+                to_status=str(updated["status"]),
+                from_role=str(existing["role"]) if existing is not None else None,
+                to_role=str(updated["role"]),
+                from_parent_node_id=(
+                    str(prev_org_row["parent_node_id"])
+                    if prev_org_row is not None and prev_org_row["parent_node_id"] is not None
+                    else None
+                ),
+                to_parent_node_id=to_parent_node_id,
+                parent_fiber_id=p_fiber_id,
+                host=norm_host,
+                session_id=norm_sid,
+                detail=(
+                    {
+                        "previous_host": prev_host,
+                        "previous_session_id": prev_sid,
+                        "reason": norm_reason,
+                    }
+                    if trigger == "attach-override"
+                    else ({"reason": norm_reason} if norm_reason is not None else None)
+                ),
+            )
             return updated, _handoff_dict(audit_row)
 
     def activate_baton(
@@ -1518,7 +2519,31 @@ class BatonStore:
                 )
             updated = _fetch_baton(conn, norm_name)
             assert updated is not None
-            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=False)
+            org_row = _sync_baton_org_node_in_tx(
+                conn, updated, timestamp=timestamp, overwrite_parent=False
+            )
+            _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_name,
+                baton_generation=norm_gen,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                fiber_kind="baton",
+                event_type="baton.activate",
+                trigger="activate",
+                source="baton",
+                conformance="allowed",
+                from_status=str(existing["status"]),
+                to_status="active",
+                from_role=str(existing["role"]),
+                to_role=str(updated["role"]),
+                to_parent_node_id=(
+                    str(org_row["parent_node_id"]) if org_row["parent_node_id"] is not None else None
+                ),
+                host=str(updated["host"]),
+                session_id=str(updated["session_id"]) if updated["session_id"] is not None else None,
+            )
             return updated
 
     def adopt_coordinator_session(
@@ -1528,6 +2553,8 @@ class BatonStore:
         generation: int,
         host: str,
         session_id: str,
+        ppid: int | None = None,
+        launch_origin: str | None = None,
         now: str | None = None,
     ) -> dict[str, object] | None:
         """Record session_id as the baton's conversation, if the same generation and host still hold it.
@@ -1542,6 +2569,7 @@ class BatonStore:
         norm_host = normalize_host(host)
         norm_sid = normalize_identifier(session_id, field="session_id")
         norm_gen = normalize_generation(generation)
+        norm_ppid = normalize_pid(ppid, field="ppid") if ppid is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
@@ -1593,8 +2621,36 @@ class BatonStore:
             ).fetchone()
             updated_baton = _fetch_baton(conn, norm_name)
             assert row is not None and updated_baton is not None
-            _sync_baton_org_node_in_tx(
+            org_row = _sync_baton_org_node_in_tx(
                 conn, updated_baton, timestamp=timestamp, overwrite_parent=False
+            )
+            _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_name,
+                baton_generation=norm_gen,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                fiber_kind="baton",
+                event_type="baton.adopt_session",
+                trigger="hook.adopt_session",
+                source="hook",
+                conformance="allowed",
+                from_status=str(existing["status"]),
+                to_status=str(updated_baton["status"]),
+                to_role=str(updated_baton["role"]),
+                to_parent_node_id=(
+                    str(org_row["parent_node_id"]) if org_row["parent_node_id"] is not None else None
+                ),
+                host=norm_host,
+                session_id=norm_sid,
+                ppid=norm_ppid,
+                launch_origin=launch_origin,
+                detail=(
+                    {"previous_session_id": existing["session_id"]}
+                    if existing["session_id"] != norm_sid
+                    else None
+                ),
             )
             return _session_dict(row)
 
@@ -1642,8 +2698,40 @@ class BatonStore:
             )
             updated_baton = _fetch_baton(conn, norm_name)
             assert updated_baton is not None
-            _sync_baton_org_node_in_tx(
+            org_row = _sync_baton_org_node_in_tx(
                 conn, updated_baton, timestamp=timestamp, overwrite_parent=False
+            )
+            grade = grade_transition(
+                event_type="baton.override",
+                fiber_kind="baton",
+                source="baton",
+                from_status=str(existing["status"]),
+                to_status=str(updated_baton["status"]),
+                trigger="replace_session",
+            )
+            _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_name,
+                baton_generation=norm_gen,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                fiber_kind="baton",
+                event_type="baton.override",
+                trigger="replace_session",
+                source="baton",
+                conformance=grade.conformance,
+                residual_kind=grade.residual_kind,
+                anomaly_code=grade.anomaly_code,
+                from_status=str(existing["status"]),
+                to_status=str(updated_baton["status"]),
+                to_role=str(updated_baton["role"]),
+                to_parent_node_id=(
+                    str(org_row["parent_node_id"]) if org_row["parent_node_id"] is not None else None
+                ),
+                host=str(updated_baton["host"]),
+                session_id=norm_sid,
+                detail={"replaced_session_id": norm_expected, "new_session_id": norm_sid},
             )
             return updated_baton
 
@@ -1812,7 +2900,43 @@ class BatonStore:
                 (audit_cur.lastrowid,),
             ).fetchone()
             assert updated is not None and audit_row is not None
-            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=False)
+            org_row = _sync_baton_org_node_in_tx(
+                conn, updated, timestamp=timestamp, overwrite_parent=False
+            )
+            _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_name,
+                baton_generation=new_gen,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                fiber_kind="baton",
+                event_type="baton.handoff",
+                trigger=norm_trigger,
+                source="baton",
+                conformance="allowed",
+                from_status=str(existing["status"]),
+                to_status="pending_launch",
+                from_role=str(existing["role"]),
+                to_role=str(updated["role"]),
+                to_parent_node_id=(
+                    str(org_row["parent_node_id"]) if org_row["parent_node_id"] is not None else None
+                ),
+                host=norm_to_host,
+                session_id=norm_to_sid,
+                actor_host=norm_caller_host,
+                actor_session_id=norm_caller_sid,
+                launch_origin="launched" if caller_launched else None,
+                detail={
+                    "from_host": from_host,
+                    "from_session_id": from_sid,
+                    "to_host": norm_to_host,
+                    "to_session_id": norm_to_sid,
+                    "from_generation": old_gen,
+                    "to_generation": new_gen,
+                    "reason": norm_reason,
+                },
+            )
             return updated, _handoff_dict(audit_row), released_sessions
 
     def release_baton(
@@ -1891,7 +3015,65 @@ class BatonStore:
 
             updated = _fetch_baton(conn, norm_name)
             assert updated is not None
-            _sync_baton_org_node_in_tx(conn, updated, timestamp=timestamp, overwrite_parent=False)
+            org_row = _sync_baton_org_node_in_tx(
+                conn, updated, timestamp=timestamp, overwrite_parent=False
+            )
+            parent_id = (
+                str(org_row["parent_node_id"]) if org_row["parent_node_id"] is not None else None
+            )
+            rel_seq = _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_name,
+                baton_generation=old_gen,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                fiber_kind="baton",
+                event_type="baton.release",
+                trigger="release",
+                source="baton",
+                conformance="allowed",
+                from_status=str(existing["status"]),
+                to_status="released",
+                from_role=str(existing["role"]),
+                to_role=str(updated["role"]),
+                to_parent_node_id=parent_id,
+                host=str(updated["host"]),
+                session_id=str(updated["session_id"]) if updated["session_id"] is not None else None,
+                actor_host=norm_caller_host,
+                actor_session_id=norm_caller_sid,
+                launch_origin="launched" if caller_launched else None,
+                detail={"reason": norm_reason} if norm_reason is not None else None,
+            )
+            retire_seq = _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_name,
+                baton_generation=old_gen,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                fiber_kind="baton",
+                event_type="fiber.retire",
+                trigger="baton.release",
+                cause_seq=rel_seq,
+                source="baton",
+                conformance="allowed",
+                from_status="active",
+                to_status="released",
+                from_role=str(updated["role"]),
+                to_role=str(updated["role"]),
+                to_parent_node_id=parent_id,
+                host=str(updated["host"]),
+                session_id=str(updated["session_id"]) if updated["session_id"] is not None else None,
+            )
+            _score_claims_on_retire_in_tx(
+                conn,
+                fiber_id=str(org_row["fiber_id"]),
+                node_id=str(org_row["node_id"]),
+                actual_status="released",
+                retired_at=timestamp,
+                retire_seq=retire_seq,
+            )
             return updated, released_sessions
 
     def get_org_node(self, node_id: str) -> dict[str, object] | None:
@@ -1929,6 +3111,18 @@ class BatonStore:
         keep_existing_role: bool,
         keep_existing_assignment: bool,
         timestamp: str,
+        norm_fiber_kind: str | None = None,
+        raw_agent_type: str | None = None,
+        ppid: int | None = None,
+        proc_ancestor_node_id: str | None = None,
+        env_claimed_parent_id: str | None = None,
+        env_claimed_role: str | None = None,
+        inherited_env_leak: bool = False,
+        pending_native_role: bool = False,
+        actor_host: str | None = None,
+        actor_session_id: str | None = None,
+        launch_origin: str | None = None,
+        trigger: str | None = None,
     ) -> dict[str, object]:
         existing = conn.execute(
             "SELECT * FROM org_nodes WHERE node_id = ?",
@@ -1949,6 +3143,8 @@ class BatonStore:
             keep_existing_role = True
             norm_label = None
             clear_label = False
+            norm_fiber_kind = str(existing["fiber_kind"])
+            pending_native_role = False
 
         eff_parent = (
             norm_parent
@@ -1997,7 +3193,26 @@ class BatonStore:
         if keep_existing_role and existing is not None:
             norm_role = str(existing["role"])
 
-        is_terminal = norm_status in ("done", "failed", "released")
+        if existing is None:
+            eff_fiber_kind = norm_fiber_kind or ("baton" if norm_source == "baton" else "delegated")
+            fiber_id = _allocate_fiber_id_in_tx(conn)
+        else:
+            eff_fiber_kind = (
+                norm_fiber_kind
+                if norm_fiber_kind is not None
+                else (
+                    str(existing["fiber_kind"])
+                    if existing["fiber_kind"] in FIBER_KINDS
+                    else ("baton" if existing["source"] == "baton" else "delegated")
+                )
+            )
+            fiber_id = (
+                str(existing["fiber_id"])
+                if existing["fiber_id"] is not None
+                else _allocate_fiber_id_in_tx(conn)
+            )
+
+        is_terminal = norm_status in TERMINAL_ORG_STATUSES
         finished_at = timestamp if is_terminal else None
 
         if existing is None:
@@ -2005,8 +3220,9 @@ class BatonStore:
                 """
                 INSERT INTO org_nodes (
                     node_id, parent_node_id, baton, project, role, host, session_id,
-                    agent_id, pid, label, status, source, created_at, updated_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    agent_id, pid, label, status, source, created_at, updated_at, finished_at,
+                    fiber_id, fiber_kind
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     norm_id,
@@ -2024,6 +3240,8 @@ class BatonStore:
                     timestamp,
                     timestamp,
                     finished_at,
+                    fiber_id,
+                    eff_fiber_kind,
                 ),
             )
         else:
@@ -2042,7 +3260,9 @@ class BatonStore:
                     status = ?,
                     source = ?,
                     updated_at = later_timestamp(updated_at, ?),
-                    finished_at = ?
+                    finished_at = ?,
+                    fiber_id = ?,
+                    fiber_kind = ?
                 WHERE node_id = ?
                 """,
                 (
@@ -2060,6 +3280,8 @@ class BatonStore:
                     norm_source,
                     timestamp,
                     finished_at,
+                    fiber_id,
+                    eff_fiber_kind,
                     norm_id,
                 ),
             )
@@ -2068,6 +3290,116 @@ class BatonStore:
             (norm_id,),
         ).fetchone()
         assert row is not None
+
+        eff_trigger = trigger or (
+            "hook.session_start"
+            if norm_source == "hook"
+            else ("cli.org_register" if norm_source == "cli" else "baton.sync")
+        )
+        if existing is None:
+            p_exists, p_status, p_role, p_kind, p_fiber_id = _lookup_org_parent_info_in_tx(
+                conn, eff_parent
+            )
+            node_host = str(row["host"]) if row["host"] is not None else None
+            node_sid = str(row["session_id"]) if row["session_id"] is not None else None
+            node_agent = str(row["agent_id"]) if row["agent_id"] is not None else None
+            node_pid = int(row["pid"]) if type(row["pid"]) is int and row["pid"] >= 1 else None
+            node_label = str(row["label"]) if row["label"] is not None else None
+            fork_seq = _grade_and_append_org_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=eff_baton,
+                fiber_id=fiber_id,
+                node_id=norm_id,
+                fiber_kind=eff_fiber_kind,
+                event_type="fiber.fork",
+                trigger=eff_trigger,
+                source=norm_source,
+                from_status=None,
+                to_status=norm_status,
+                from_role=None,
+                to_role=norm_role,
+                from_parent_node_id=None,
+                to_parent_node_id=eff_parent,
+                parent_exists=p_exists,
+                parent_status=p_status,
+                parent_role=p_role,
+                parent_fiber_kind=p_kind,
+                parent_fiber_id=p_fiber_id,
+                host=node_host,
+                session_id=node_sid,
+                agent_id=node_agent,
+                raw_agent_type=raw_agent_type,
+                pid=node_pid,
+                ppid=ppid,
+                proc_ancestor_node_id=proc_ancestor_node_id,
+                env_claimed_parent_id=env_claimed_parent_id,
+                env_claimed_role=env_claimed_role,
+                actor_host=actor_host,
+                actor_session_id=actor_session_id,
+                launch_origin=launch_origin,
+                label=node_label,
+                inherited_env_leak=inherited_env_leak,
+                pending_native_role=pending_native_role,
+                detail={"project": eff_project} if eff_project is not None else None,
+            )
+            if is_terminal:
+                retire_seq = _append_ledger_event_in_tx(
+                    conn,
+                    recorded_at=timestamp,
+                    baton=eff_baton,
+                    baton_generation=None,
+                    fiber_id=fiber_id,
+                    node_id=norm_id,
+                    fiber_kind=eff_fiber_kind,
+                    event_type="fiber.retire",
+                    trigger=eff_trigger,
+                    cause_seq=fork_seq,
+                    source=norm_source,
+                    conformance="allowed",
+                    from_status=norm_status,
+                    to_status=norm_status,
+                    from_role=norm_role,
+                    to_role=norm_role,
+                    to_parent_node_id=eff_parent,
+                    parent_fiber_id=p_fiber_id,
+                    host=node_host,
+                    session_id=node_sid,
+                    agent_id=node_agent,
+                    pid=node_pid,
+                    ppid=ppid,
+                    label=node_label,
+                )
+                _score_claims_on_retire_in_tx(
+                    conn,
+                    fiber_id=fiber_id,
+                    node_id=norm_id,
+                    actual_status=norm_status,
+                    retired_at=timestamp,
+                    retire_seq=retire_seq,
+                )
+        else:
+            _record_org_mutation_events_in_tx(
+                conn,
+                existing=existing,
+                updated_row=row,
+                fiber_id=fiber_id,
+                fiber_kind=eff_fiber_kind,
+                source=norm_source,
+                trigger=eff_trigger,
+                timestamp=timestamp,
+                raw_agent_type=raw_agent_type,
+                ppid=ppid,
+                proc_ancestor_node_id=proc_ancestor_node_id,
+                env_claimed_parent_id=env_claimed_parent_id,
+                env_claimed_role=env_claimed_role,
+                inherited_env_leak=inherited_env_leak,
+                pending_native_role=pending_native_role,
+                actor_host=actor_host,
+                actor_session_id=actor_session_id,
+                launch_origin=launch_origin,
+            )
+
         return _org_node_dict(row)
 
     def upsert_org_node(
@@ -2086,11 +3418,22 @@ class BatonStore:
         session_id: str | None = None,
         agent_id: str | None = None,
         pid: int | None = None,
+        ppid: int | None = None,
         label: str | None = None,
         clear_label: bool = False,
         status: str = "active",
         keep_existing_role: bool = False,
         keep_existing_assignment: bool = False,
+        fiber_kind: str | None = None,
+        raw_agent_type: str | None = None,
+        proc_ancestor_node_id: str | None = None,
+        env_claimed_parent_id: str | None = None,
+        env_claimed_role: str | None = None,
+        inherited_env_leak: bool = False,
+        pending_native_role: bool = False,
+        actor_host: str | None = None,
+        actor_session_id: str | None = None,
+        launch_origin: str | None = None,
         now: str | None = None,
     ) -> dict[str, object]:
         """Create or update an ``org_nodes`` row with cycle checking.
@@ -2133,8 +3476,16 @@ class BatonStore:
             else None
         )
         norm_pid = normalize_pid(pid) if pid is not None else None
+        norm_ppid = normalize_pid(ppid, field="ppid") if ppid is not None else None
         norm_label = normalize_label(label) if label is not None else None
         norm_status = normalize_org_status(status)
+        allowed_kinds = FIBER_KINDS if norm_source == "baton" else ("delegated", "probe")
+        norm_fiber_kind = (
+            normalize_fiber_kind(fiber_kind, allowed=allowed_kinds)
+            if fiber_kind is not None
+            else None
+        )
+        norm_actor_host = normalize_host(actor_host, field="actor_host") if actor_host is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
@@ -2159,6 +3510,17 @@ class BatonStore:
                 keep_existing_role=keep_existing_role,
                 keep_existing_assignment=keep_existing_assignment,
                 timestamp=timestamp,
+                norm_fiber_kind=norm_fiber_kind,
+                raw_agent_type=raw_agent_type,
+                ppid=norm_ppid,
+                proc_ancestor_node_id=proc_ancestor_node_id,
+                env_claimed_parent_id=env_claimed_parent_id,
+                env_claimed_role=env_claimed_role,
+                inherited_env_leak=inherited_env_leak,
+                pending_native_role=pending_native_role,
+                actor_host=norm_actor_host,
+                actor_session_id=actor_session_id,
+                launch_origin=launch_origin,
             )
 
     def update_org_node(
@@ -2271,7 +3633,7 @@ class BatonStore:
             next_status = norm_status if norm_status is not None else str(existing["status"])
             if norm_status is None:
                 next_finished = existing["finished_at"]
-            elif norm_status in ("done", "failed", "released"):
+            elif norm_status in TERMINAL_ORG_STATUSES:
                 next_finished = timestamp
             else:
                 next_finished = None
@@ -2289,6 +3651,17 @@ class BatonStore:
                 if parent is not None:
                     next_project = parent["project"]
 
+            fiber_id = (
+                str(existing["fiber_id"])
+                if existing["fiber_id"] is not None
+                else _allocate_fiber_id_in_tx(conn)
+            )
+            eff_fiber_kind = (
+                str(existing["fiber_kind"])
+                if existing["fiber_kind"] in FIBER_KINDS
+                else ("baton" if existing["source"] == "baton" else "delegated")
+            )
+
             conn.execute(
                 """
                 UPDATE org_nodes
@@ -2300,7 +3673,8 @@ class BatonStore:
                     label = ?,
                     status = ?,
                     updated_at = later_timestamp(updated_at, ?),
-                    finished_at = ?
+                    finished_at = ?,
+                    fiber_id = ?
                 WHERE node_id = ?
                 """,
                 (
@@ -2313,6 +3687,7 @@ class BatonStore:
                     next_status,
                     timestamp,
                     next_finished,
+                    fiber_id,
                     norm_id,
                 ),
             )
@@ -2321,6 +3696,16 @@ class BatonStore:
                 (norm_id,),
             ).fetchone()
             assert row is not None
+            _record_org_mutation_events_in_tx(
+                conn,
+                existing=existing,
+                updated_row=row,
+                fiber_id=fiber_id,
+                fiber_kind=eff_fiber_kind,
+                source="cli",
+                trigger="cli.org_update",
+                timestamp=timestamp,
+            )
             return _org_node_dict(row)
 
     def finish_org_node(
@@ -2350,31 +3735,81 @@ class BatonStore:
                     f"org done: coordinator baton node {norm_id!r} is managed by its baton; "
                     "release it with `portula handoff --release`"
                 )
+            root_fiber_id = (
+                str(existing["fiber_id"])
+                if existing["fiber_id"] is not None
+                else _allocate_fiber_id_in_tx(conn)
+            )
+            root_fiber_kind = (
+                str(existing["fiber_kind"])
+                if existing["fiber_kind"] in FIBER_KINDS
+                else "delegated"
+            )
             conn.execute(
                 """
                 UPDATE org_nodes
                 SET status = ?,
                     label = COALESCE(?, label),
                     updated_at = later_timestamp(updated_at, ?),
-                    finished_at = ?
+                    finished_at = ?,
+                    fiber_id = ?
                 WHERE node_id = ?
                 """,
-                (target_status, norm_label, timestamp, timestamp, norm_id),
+                (target_status, norm_label, timestamp, timestamp, root_fiber_id, norm_id),
             )
             updated_ids: list[str] = [norm_id]
+
+            root_row = conn.execute(
+                "SELECT * FROM org_nodes WHERE node_id = ?",
+                (norm_id,),
+            ).fetchone()
+            assert root_row is not None
+            root_trigger = "cli.org_done_failed" if failed else "cli.org_done"
+            root_retire_seq = _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=str(root_row["baton"]) if root_row["baton"] is not None else None,
+                baton_generation=None,
+                fiber_id=root_fiber_id,
+                node_id=norm_id,
+                fiber_kind=root_fiber_kind,
+                event_type="fiber.retire",
+                trigger=root_trigger,
+                source="cli",
+                conformance="allowed",
+                from_status=str(existing["status"]),
+                to_status=target_status,
+                from_role=str(existing["role"]),
+                to_role=str(root_row["role"]),
+                to_parent_node_id=(
+                    str(root_row["parent_node_id"]) if root_row["parent_node_id"] is not None else None
+                ),
+                host=str(root_row["host"]) if root_row["host"] is not None else None,
+                session_id=str(root_row["session_id"]) if root_row["session_id"] is not None else None,
+                agent_id=str(root_row["agent_id"]) if root_row["agent_id"] is not None else None,
+                pid=int(root_row["pid"]) if type(root_row["pid"]) is int and root_row["pid"] >= 1 else None,
+                label=str(root_row["label"]) if root_row["label"] is not None else None,
+            )
+            _score_claims_on_retire_in_tx(
+                conn,
+                fiber_id=root_fiber_id,
+                node_id=norm_id,
+                actual_status=target_status,
+                retired_at=timestamp,
+                retire_seq=root_retire_seq,
+            )
 
             if recursive:
                 children_by_parent: dict[str, list[sqlite3.Row]] = {}
                 for child_row in conn.execute(
-                    "SELECT node_id, parent_node_id, status, source FROM org_nodes "
-                    "ORDER BY rtrim(created_at, 'Z'), node_id ASC"
+                    "SELECT * FROM org_nodes ORDER BY rtrim(created_at, 'Z'), node_id ASC"
                 ).fetchall():
                     raw_parent = child_row["parent_node_id"]
                     if raw_parent is not None:
                         children_by_parent.setdefault(str(raw_parent), []).append(child_row)
 
                 visited: set[str] = {norm_id}
-                descendants_to_finish: list[str] = []
+                descendants_to_finish: list[sqlite3.Row] = []
                 stack = list(reversed(children_by_parent.get(norm_id, ())))
                 while stack:
                     child = stack.pop()
@@ -2385,28 +3820,398 @@ class BatonStore:
                     if child["source"] == "baton":
                         continue
                     if child["status"] in ("active", "waiting"):
-                        descendants_to_finish.append(cid)
+                        descendants_to_finish.append(child)
                     stack.extend(reversed(children_by_parent.get(cid, ())))
 
-                if descendants_to_finish:
-                    conn.executemany(
+                for desc in descendants_to_finish:
+                    cid = str(desc["node_id"])
+                    desc_fiber_id = (
+                        str(desc["fiber_id"])
+                        if desc["fiber_id"] is not None
+                        else _allocate_fiber_id_in_tx(conn)
+                    )
+                    desc_fiber_kind = (
+                        str(desc["fiber_kind"])
+                        if desc["fiber_kind"] in FIBER_KINDS
+                        else "delegated"
+                    )
+                    conn.execute(
                         """
                         UPDATE org_nodes
                         SET status = ?,
                             updated_at = later_timestamp(updated_at, ?),
-                            finished_at = ?
+                            finished_at = ?,
+                            fiber_id = ?
                         WHERE node_id = ?
                         """,
-                        [(target_status, timestamp, timestamp, cid) for cid in descendants_to_finish],
+                        (target_status, timestamp, timestamp, desc_fiber_id, cid),
                     )
-                    updated_ids.extend(descendants_to_finish)
+                    desc_retire_seq = _append_ledger_event_in_tx(
+                        conn,
+                        recorded_at=timestamp,
+                        baton=str(desc["baton"]) if desc["baton"] is not None else None,
+                        baton_generation=None,
+                        fiber_id=desc_fiber_id,
+                        node_id=cid,
+                        fiber_kind=desc_fiber_kind,
+                        event_type="fiber.retire",
+                        trigger="cascade_done",
+                        cause_seq=root_retire_seq,
+                        source="cli",
+                        conformance="allowed",
+                        from_status=str(desc["status"]),
+                        to_status=target_status,
+                        from_role=str(desc["role"]),
+                        to_role=str(desc["role"]),
+                        to_parent_node_id=(
+                            str(desc["parent_node_id"]) if desc["parent_node_id"] is not None else None
+                        ),
+                        host=str(desc["host"]) if desc["host"] is not None else None,
+                        session_id=str(desc["session_id"]) if desc["session_id"] is not None else None,
+                        agent_id=str(desc["agent_id"]) if desc["agent_id"] is not None else None,
+                        pid=int(desc["pid"]) if type(desc["pid"]) is int and desc["pid"] >= 1 else None,
+                        label=str(desc["label"]) if desc["label"] is not None else None,
+                    )
+                    _score_claims_on_retire_in_tx(
+                        conn,
+                        fiber_id=desc_fiber_id,
+                        node_id=cid,
+                        actual_status=target_status,
+                        retired_at=timestamp,
+                        retire_seq=desc_retire_seq,
+                    )
+                    updated_ids.append(cid)
 
+            return _org_node_dict(root_row), updated_ids
+
+    def list_ledger_events(
+        self,
+        *,
+        fiber_id: str | None = None,
+        node_id: str | None = None,
+        baton: str | None = None,
+        conformance: str | None = None,
+        anomaly_code: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, object]]:
+        """Read ``ledger_events`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return []
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_events'"
+            ).fetchone()
+            if has_table is None:
+                return []
+            clauses: list[str] = []
+            params: list[object] = []
+            if fiber_id is not None:
+                clauses.append("fiber_id = ?")
+                params.append(fiber_id)
+            if node_id is not None:
+                clauses.append("node_id = ?")
+                params.append(node_id)
+            if baton is not None:
+                clauses.append("baton = ?")
+                params.append(normalize_baton_name(baton))
+            if conformance is not None:
+                clauses.append("conformance = ?")
+                params.append(conformance)
+            if anomaly_code is not None:
+                clauses.append("anomaly_code = ?")
+                params.append(anomaly_code)
+            where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+            limit_sql = ""
+            if limit is not None:
+                if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                    raise PortulaError("ledger: limit must be an integer >= 1")
+                limit_sql = f" LIMIT {limit}"
+            rows = conn.execute(
+                f"SELECT * FROM ledger_events {where}ORDER BY seq ASC{limit_sql}",
+                tuple(params),
+            ).fetchall()
+            return [_ledger_event_dict(row) for row in rows]
+
+    def list_policy_epochs(self) -> list[dict[str, object]]:
+        """Read ``policy_epochs`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return []
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policy_epochs'"
+            ).fetchone()
+            if has_table is None:
+                return []
+            rows = conn.execute("SELECT * FROM policy_epochs ORDER BY epoch_id ASC").fetchall()
+            return [_policy_epoch_dict(row) for row in rows]
+
+    def list_ledger_claims(
+        self,
+        *,
+        fiber_id: str | None = None,
+        node_id: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Read ``ledger_claims`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return []
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_claims'"
+            ).fetchone()
+            if has_table is None:
+                return []
+            clauses: list[str] = []
+            params: list[object] = []
+            if fiber_id is not None:
+                clauses.append("fiber_id = ?")
+                params.append(fiber_id)
+            if node_id is not None:
+                clauses.append("node_id = ?")
+                params.append(node_id)
+            where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM ledger_claims {where}ORDER BY created_at ASC, claim_id ASC",
+                tuple(params),
+            ).fetchall()
+            return [_ledger_claim_dict(row) for row in rows]
+
+    def list_ledger_outcomes(
+        self,
+        *,
+        fiber_id: str | None = None,
+        node_id: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Read ``ledger_outcomes`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return []
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_outcomes'"
+            ).fetchone()
+            if has_table is None:
+                return []
+            clauses: list[str] = []
+            params: list[object] = []
+            if fiber_id is not None:
+                clauses.append("fiber_id = ?")
+                params.append(fiber_id)
+            if node_id is not None:
+                clauses.append("node_id = ?")
+                params.append(node_id)
+            where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM ledger_outcomes {where}ORDER BY retired_at ASC, claim_id ASC",
+                tuple(params),
+            ).fetchall()
+            return [_ledger_outcome_dict(row) for row in rows]
+
+    def register_claim(
+        self,
+        *,
+        fiber_id: str | None = None,
+        node_id: str | None = None,
+        claim_id: str | None = None,
+        expected_outcome: str = "done",
+        p_success: float = 0.5,
+        predicted_active_seconds: float | None = None,
+        predicted_total_seconds: float | None = None,
+        source: str = "cli",
+        project: str | None = None,
+        role: str | None = None,
+        host: str | None = None,
+        detail: Mapping[str, object] | None = None,
+        now: str | None = None,
+    ) -> dict[str, object]:
+        """Register a calibration claim in ``ledger_claims`` for a fiber or org node."""
+        if fiber_id is None and node_id is None:
+            raise PortulaError("claim: specify at least one of fiber_id or node_id")
+        norm_expected = normalize_expected_outcome(expected_outcome)
+        norm_p = normalize_p_success(p_success)
+        norm_pred_active = (
+            normalize_predicted_seconds(predicted_active_seconds, field="predicted_active_seconds")
+            if predicted_active_seconds is not None
+            else None
+        )
+        norm_pred_total = (
+            normalize_predicted_seconds(predicted_total_seconds, field="predicted_total_seconds")
+            if predicted_total_seconds is not None
+            else None
+        )
+        norm_source = normalize_identifier(source, field="source", max_len=64)
+        norm_node_id = normalize_node_id(node_id) if node_id is not None else None
+        norm_project = normalize_project(project) if project is not None else None
+        norm_role = normalize_role(role) if role is not None else None
+        norm_host = normalize_host(host) if host is not None else None
+        eff_claim_id = (
+            normalize_identifier(claim_id, field="claim_id", max_len=128)
+            if claim_id is not None
+            else f"clm-{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}"
+        )
+        timestamp = utc_now(now)
+        detail_json = json.dumps(dict(detail), sort_keys=True) if detail is not None else None
+
+        with self.write_transaction() as conn:
+            eff_fiber_id = fiber_id
+            row = None
+            if norm_node_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM org_nodes WHERE node_id = ?",
+                    (norm_node_id,),
+                ).fetchone()
+                if row is None:
+                    raise PortulaError(f"claim: unknown org node {norm_node_id!r}")
+                if eff_fiber_id is None:
+                    if row["fiber_id"] is None:
+                        raise PortulaError(f"claim: org node {norm_node_id!r} has no fiber_id")
+                    eff_fiber_id = str(row["fiber_id"])
+            elif eff_fiber_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM org_nodes WHERE fiber_id = ? LIMIT 1",
+                    (eff_fiber_id,),
+                ).fetchone()
+                if row is not None and norm_node_id is None:
+                    norm_node_id = str(row["node_id"])
+
+            assert eff_fiber_id is not None
+            if row is not None:
+                if norm_project is None and row["project"] is not None:
+                    norm_project = str(row["project"])
+                if norm_role is None and row["role"] is not None:
+                    norm_role = str(row["role"])
+                if norm_host is None and row["host"] is not None:
+                    norm_host = str(row["host"])
+
+            conn.execute(
+                """
+                INSERT INTO ledger_claims (
+                    claim_id, fiber_id, node_id, project, role, host,
+                    expected_outcome, p_success, predicted_active_seconds,
+                    predicted_total_seconds, source, detail_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eff_claim_id,
+                    eff_fiber_id,
+                    norm_node_id,
+                    norm_project,
+                    norm_role,
+                    norm_host,
+                    norm_expected,
+                    norm_p,
+                    norm_pred_active,
+                    norm_pred_total,
+                    norm_source,
+                    detail_json,
+                    timestamp,
+                ),
+            )
+            inserted = conn.execute(
+                "SELECT * FROM ledger_claims WHERE claim_id = ?",
+                (eff_claim_id,),
+            ).fetchone()
+            assert inserted is not None
+            return _ledger_claim_dict(inserted)
+
+    def record_hook_lock_timeout(
+        self,
+        *,
+        host: str | None = None,
+        session_id: str | None = None,
+        agent_id: str | None = None,
+        raw_agent_type: str | None = None,
+        node_id: str | None = None,
+        baton: str | None = None,
+        pid: int | None = None,
+        ppid: int | None = None,
+        launch_origin: str | None = None,
+        trigger: str = "hook.lock_timeout",
+        detail: Mapping[str, object] | None = None,
+        now: str | None = None,
+    ) -> dict[str, object]:
+        """Record a ``missed_hook_lock_timeout`` ledger anomaly without losing caller provenance."""
+        norm_host = normalize_host(host) if host is not None else None
+        norm_sid = (
+            normalize_identifier(session_id, field="session_id", max_len=256)
+            if session_id is not None
+            else None
+        )
+        norm_agent_id = (
+            normalize_identifier(agent_id, field="agent_id", max_len=256)
+            if agent_id is not None
+            else None
+        )
+        norm_node_id = normalize_node_id(node_id) if node_id is not None else None
+        norm_baton = normalize_baton_name(baton) if baton is not None else None
+        norm_pid = normalize_pid(pid, field="pid") if pid is not None else None
+        norm_ppid = normalize_pid(ppid, field="ppid") if ppid is not None else None
+        norm_trigger = normalize_identifier(trigger, field="trigger", max_len=128)
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            fiber_id: str | None = None
+            fiber_kind = "delegated"
+            existing_role: str | None = None
+            existing_status: str | None = None
+            existing_parent: str | None = None
+            if norm_node_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM org_nodes WHERE node_id = ?",
+                    (norm_node_id,),
+                ).fetchone()
+                if existing is not None:
+                    fiber_id = str(existing["fiber_id"]) if existing["fiber_id"] is not None else None
+                    if existing["fiber_kind"] in FIBER_KINDS:
+                        fiber_kind = str(existing["fiber_kind"])
+                    existing_role = str(existing["role"])
+                    existing_status = str(existing["status"])
+                    existing_parent = (
+                        str(existing["parent_node_id"])
+                        if existing["parent_node_id"] is not None
+                        else None
+                    )
+            if fiber_id is None:
+                fiber_id = _allocate_fiber_id_in_tx(conn)
+            grade = grade_transition(
+                event_type="fiber.reconcile",
+                fiber_kind=fiber_kind,
+                source="hook",
+                hook_lock_timeout=True,
+            )
+            seq = _append_ledger_event_in_tx(
+                conn,
+                recorded_at=timestamp,
+                baton=norm_baton,
+                baton_generation=None,
+                fiber_id=fiber_id,
+                node_id=norm_node_id,
+                fiber_kind=fiber_kind,
+                event_type="fiber.reconcile",
+                trigger=norm_trigger,
+                source="hook",
+                conformance=grade.conformance,
+                residual_kind=grade.residual_kind,
+                anomaly_code=grade.anomaly_code,
+                from_status=existing_status,
+                to_status=existing_status,
+                from_role=existing_role,
+                to_role=existing_role,
+                from_parent_node_id=existing_parent,
+                to_parent_node_id=existing_parent,
+                host=norm_host,
+                session_id=norm_sid,
+                agent_id=norm_agent_id,
+                raw_agent_type=raw_agent_type,
+                pid=norm_pid,
+                ppid=norm_ppid,
+                launch_origin=launch_origin,
+                detail=detail,
+            )
             row = conn.execute(
-                "SELECT * FROM org_nodes WHERE node_id = ?",
-                (norm_id,),
+                "SELECT * FROM ledger_events WHERE seq = ?",
+                (seq,),
             ).fetchone()
             assert row is not None
-            return _org_node_dict(row), updated_ids
+            return _ledger_event_dict(row)
 
     def status(self) -> dict[str, object]:
         """Return the ``portula-status-v1`` summary of sessions, batons, handoffs, and org nodes."""

@@ -39,6 +39,9 @@ HANDOFF_TRIGGERS: tuple[str, ...] = ("start", "manual", "low-credit", "attach-ov
 ORG_NODE_STATUSES: tuple[str, ...] = ("active", "waiting", "done", "failed", "released")
 ORG_NODE_SOURCES: tuple[str, ...] = ("baton", "hook", "cli")
 ORG_FORMATS: tuple[str, ...] = ("tree", "mobile", "markdown", "mermaid", "json")
+FIBER_KINDS: tuple[str, ...] = ("baton", "delegated", "probe")
+ORG_REGISTER_FIBER_KINDS: tuple[str, ...] = ("delegated", "probe")
+PROBE_AGENT_TYPES: frozenset[str] = frozenset({"research", "explore", "plan"})
 
 
 class PortulaError(Exception):
@@ -206,6 +209,22 @@ def normalize_org_source(value: object, *, field: str = "source") -> str:
     if normalized not in ORG_NODE_SOURCES:
         choices = ", ".join(ORG_NODE_SOURCES)
         raise PortulaError(f"{field}: invalid source {value!r} (expected one of: {choices})")
+    return normalized
+
+
+def normalize_fiber_kind(
+    value: object,
+    *,
+    allowed: tuple[str, ...] = FIBER_KINDS,
+    field: str = "fiber_kind",
+) -> str:
+    """Validate and normalize an ``org_nodes.fiber_kind`` value."""
+    if not isinstance(value, str):
+        raise PortulaError(f"{field}: expected a string fiber kind")
+    normalized = value.strip().lower()
+    if normalized not in allowed:
+        choices = ", ".join(allowed)
+        raise PortulaError(f"{field}: invalid fiber kind {value!r} (expected one of: {choices})")
     return normalized
 
 

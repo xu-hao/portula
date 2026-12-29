@@ -4,6 +4,21 @@
 
 ### Added
 
+- Add the stdlib-only append-only causal event log (`src/portula/ledger.py`,
+  `policy_epochs`, `fiber_counter`, `ledger_events` with `BEFORE UPDATE` /
+  `BEFORE DELETE` abort triggers, `ledger_claims`, and `ledger_outcomes`) across
+  `store.py` and `hooks.py`, adding `fiber_id` (`fib-<counter>-<hex8>`) and
+  `fiber_kind` (`baton`, `delegated`, `probe`) to `org_nodes` and `portula-org-v1` /
+  `portula-org-node-v1`, deterministic `genesis.backfill` migration on first write to
+  pre-upgrade stores while keeping read-only commands strictly non-mutating, atomic
+  transactional event recording across all `baton.*` and `fiber.*` transitions
+  (including `cascade_done` retirements linked via `cause_seq`), write-time
+  `(S x S) \ T` conformance grading across all 9 `anomaly_code`s, mechanical claim
+  scoring on fiber retirement, `probe` classification (`research`, `explore`, `plan`)
+  in helper hooks, `portula org register --kind {delegated,probe}`, and default hiding
+  of `probe` fibers from `portula org [tree]` unless `--probes` or `--all` is passed
+  (#44).
+
 - Add a nullable `project` field to org nodes, with an in-place, row-preserving store
   migration. `portula org register --project` and `PORTULA_PROJECT` assign membership;
   otherwise registration preserves an existing assignment or inherits from the parent.

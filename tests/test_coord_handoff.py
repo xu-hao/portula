@@ -2429,7 +2429,15 @@ def test_a_state_database_from_before_the_migration_keeps_released_coordinators_
     _make_state_pre_migration(repo)
 
     # Reading never migrates the database.
-    assert status_json(repo) == before
+    after_downgrade = status_json(repo)
+    assert all(n["fiber_id"] is None for n in after_downgrade["org_nodes"])
+    assert {
+        **after_downgrade,
+        "org_nodes": [{**n, "fiber_id": None} for n in after_downgrade["org_nodes"]],
+    } == {
+        **before,
+        "org_nodes": [{**n, "fiber_id": None} for n in before["org_nodes"]],
+    }
     assert "baton_released_at" not in _session_columns(repo)
 
     # The first write migrates it in place and keeps the earlier coordinators released.

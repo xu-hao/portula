@@ -49,6 +49,7 @@ from .validation import (
     HOSTS,
     ORG_FORMATS,
     ORG_NODE_STATUSES,
+    ORG_REGISTER_FIBER_KINDS,
     ROLES,
     PortulaError,
     normalize_baton_name,
@@ -110,6 +111,13 @@ def _make_org_tree_parent() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="Include finished and released nodes alongside active and waiting ones.",
+    )
+    parent.add_argument(
+        "--probes",
+        dest="include_probes",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Include stateless probe fibers alongside delegated nodes.",
     )
     parent.add_argument(
         "--format",
@@ -322,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         baton=None,
         project=None,
         include_all=False,
+        include_probes=False,
         org_format=None,
         width=None,
     )
@@ -372,6 +381,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=ORG_NODE_STATUSES,
         default="active",
         help="Initial node status (default: active).",
+    )
+    org_register_parser.add_argument(
+        "--kind",
+        dest="fiber_kind",
+        choices=ORG_REGISTER_FIBER_KINDS,
+        default=None,
+        help="Fiber kind (delegated or probe; default: delegated).",
     )
 
     org_update_parser = org_sub.add_parser(
@@ -727,7 +743,7 @@ def main(
             state_dir=args.state_dir,
             env=env_map,
         )
-        store = BatonStore(config.roots)
+        store = BatonStore(config.roots, coord=config.coord)
         notices: list[str] = []
         if args.command in ("status", "coord", "attach", "handoff"):
             notices.extend(old_store_notices(config, env=env_map))
@@ -766,6 +782,7 @@ def main(
                     baton=args.baton,
                     project=args.project,
                     include_all=bool(args.include_all),
+                    include_probes=bool(args.include_probes),
                     now=args.now,
                 )
                 if fmt == "json":
@@ -794,6 +811,7 @@ def main(
                     pid=args.pid,
                     label=args.label,
                     status=args.status,
+                    fiber_kind=args.fiber_kind,
                     env=env_map,
                     now=args.now,
                 )

@@ -12,10 +12,12 @@ from .coord import _HOST_SESSION_ENV_VARS
 from .store import BatonSnapshot, BatonStore
 from .validation import (
     ORG_NODE_STATUSES,
+    ORG_REGISTER_FIBER_KINDS,
     SHORT_ROLES,
     PortulaError,
     has_control_chars,
     normalize_baton_name,
+    normalize_fiber_kind,
     normalize_host,
     normalize_identifier,
     normalize_label,
@@ -101,6 +103,7 @@ def build_org_view(
     baton: str | None = None,
     project: str | None = None,
     include_all: bool = False,
+    include_probes: bool = False,
     now: str | None = None,
     snapshot: BatonSnapshot | None = None,
 ) -> dict[str, object]:
@@ -253,8 +256,8 @@ def build_org_view(
     else:
         scoped = set(enriched)
 
-    # Stage 2: project and lifecycle filtering. Ancestors provide context only
-    # for matching live nodes (or matching historical nodes with --all).
+    # Stage 2: project, probe, and lifecycle filtering. Ancestors provide context
+    # only for matching live nodes (or matching historical nodes with --all).
     if include_all and norm_project is None:
         kept = set(scoped)
     else:
@@ -262,6 +265,8 @@ def build_org_view(
         for nid in scoped:
             node = enriched[nid]
             if norm_project is not None and node.get("project") != norm_project:
+                continue
+            if not include_all and not include_probes and node.get("fiber_kind") == "probe":
                 continue
             is_live = node["status"] in ("active", "waiting") or node.get("baton_status") in (
                 "pending_launch",
@@ -313,6 +318,7 @@ def build_org_view(
         "capture_root": str(store.roots.capture_root),
         "state_root": str(store.roots.state_root),
         "include_all": include_all,
+        "include_probes": include_probes,
         "baton": norm_baton,
         "project": norm_project,
         "counts": counts,
@@ -643,12 +649,18 @@ def org_register(
     pid: int | None = None,
     label: str | None = None,
     status: str = "active",
+    fiber_kind: str | None = None,
     env: Mapping[str, str],
     now: str | None = None,
 ) -> dict[str, object]:
     """Register or update an explicit ``source='cli'`` org node with environment inference."""
     norm_role = normalize_role(role, field="--role")
     norm_status = normalize_org_status(status, field="--status")
+    norm_kind = (
+        normalize_fiber_kind(fiber_kind, allowed=ORG_REGISTER_FIBER_KINDS, field="--kind")
+        if fiber_kind is not None
+        else None
+    )
     norm_agent_id = (
         normalize_node_id(agent_id, field="--agent-id", max_len=256)
         if agent_id is not None
@@ -716,6 +728,7 @@ def org_register(
         pid=norm_pid,
         label=norm_label,
         status=norm_status,
+        fiber_kind=norm_kind,
         now=now,
     )
     return {
