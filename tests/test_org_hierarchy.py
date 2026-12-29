@@ -1929,3 +1929,224 @@ def test_org_done_recursive_guards_against_preexisting_db_cycles(repo: Path) -> 
         node = store_for(repo).get_org_node(nid)
         assert node is not None and node["status"] == "done"
         assert node["label"] == f"Label {nid}"
+
+
+# ---------------------------------------------------------------------------
+# 8. Stable project ordering across host switches and continuations (#42)
+# ---------------------------------------------------------------------------
+
+
+def test_stable_project_ordering_across_host_switch_and_continuation(repo: Path) -> None:
+    run_json(
+        ["coord", "--name", "portfolio", "--host", "claude", "--no-attach", "--now", "2026-12-28T09:59:00Z"],
+        cwd=repo,
+    )
+    # Initial project order: project-alpha (10:00), project-gamma (10:02), project-beta (10:05).
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "proj:alpha-claude",
+            "--parent", "baton:portfolio", "--project", "project-alpha", "--host", "claude",
+            "--label", "Alpha wave 1", "--now", "2026-12-28T10:00:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "worker:alpha-1",
+            "--parent", "proj:alpha-claude", "--host", "codex",
+            "--label", "Alpha ticket", "--now", "2026-12-28T10:01:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "proj:gamma-old",
+            "--parent", "baton:portfolio", "--project", "project-gamma", "--host", "codex",
+            "--status", "released", "--label", "Gamma initial", "--now", "2026-12-28T10:02:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "proj:beta-codex",
+            "--parent", "baton:portfolio", "--project", "project-beta", "--host", "codex",
+            "--label", "Beta wave 1", "--now", "2026-12-28T10:05:00Z",
+        ],
+        cwd=repo,
+    )
+
+    # Host switch for project-alpha (predecessor marked done) and continuation for project-gamma
+    # (predecessor released), both with newer created_at than project-beta.
+    run_json(["org", "done", "proj:alpha-claude", "--now", "2026-12-28T10:14:00Z"], cwd=repo)
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "proj:alpha-agy",
+            "--parent", "baton:portfolio", "--project", "project-alpha", "--host", "agy",
+            "--label", "Alpha wave 2", "--now", "2026-12-28T10:15:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        ["org", "update", "worker:alpha-1", "--parent", "proj:alpha-agy", "--now", "2026-12-28T10:15:30Z"],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "proj:gamma-new",
+            "--parent", "baton:portfolio", "--project", "project-gamma", "--host", "claude",
+            "--label", "Gamma resumed", "--now", "2026-12-28T10:20:00Z",
+        ],
+        cwd=repo,
+    )
+
+    # Active view (`include_all=False`) pins alpha -> gamma -> beta by earliest project birth.
+    live = run_json(["org", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in live["nodes"]] == [  # type: ignore[index]
+        "baton:portfolio",
+        "proj:alpha-agy",
+        "worker:alpha-1",
+        "proj:gamma-new",
+        "proj:beta-codex",
+    ]
+
+    # Full history (`include_all=True`) keeps predecessors and replacements grouped in birth order.
+    full = run_json(["org", "--all", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in full["nodes"]] == [  # type: ignore[index]
+        "baton:portfolio",
+        "proj:alpha-claude",
+        "proj:alpha-agy",
+        "worker:alpha-1",
+        "proj:gamma-old",
+        "proj:gamma-new",
+        "proj:beta-codex",
+    ]
+
+    code, tree_text, err = run_cli(["org", "--format", "tree", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert (code, err) == (0, "")
+    assert tree_text.index("proj:alpha-agy") < tree_text.index("proj:gamma-new") < tree_text.index("proj:beta-codex")
+
+
+def test_stable_ordering_for_unlabelled_continuation_with_reparented_older_children(repo: Path) -> None:
+    run_json(
+        ["coord", "--name", "portfolio", "--host", "claude", "--no-attach", "--now", "2026-12-28T09:59:00Z"],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "legacy:alpha-old",
+            "--parent", "baton:portfolio", "--host", "claude",
+            "--now", "2026-12-28T10:00:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "worker:legacy-1",
+            "--parent", "legacy:alpha-old", "--host", "codex",
+            "--now", "2026-12-28T10:01:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "proj:beta",
+            "--parent", "baton:portfolio", "--project", "project-beta", "--host", "codex",
+            "--now", "2026-12-28T10:05:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "legacy:other",
+            "--parent", "baton:portfolio", "--host", "agy",
+            "--now", "2026-12-28T10:06:00Z",
+        ],
+        cwd=repo,
+    )
+
+    # Mark old unlabelled coordinator done, register a newer unlabelled continuation, and reparent its older worker.
+    run_json(["org", "done", "legacy:alpha-old", "--now", "2026-12-28T10:10:00Z"], cwd=repo)
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "legacy:alpha-new",
+            "--parent", "baton:portfolio", "--host", "agy",
+            "--now", "2026-12-28T10:15:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        ["org", "update", "worker:legacy-1", "--parent", "legacy:alpha-new", "--now", "2026-12-28T10:15:30Z"],
+        cwd=repo,
+    )
+
+    live = run_json(["org", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in live["nodes"]] == [  # type: ignore[index]
+        "baton:portfolio",
+        "legacy:alpha-new",
+        "worker:legacy-1",
+        "proj:beta",
+        "legacy:other",
+    ]
+
+    full = run_json(["org", "--all", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in full["nodes"]] == [  # type: ignore[index]
+        "baton:portfolio",
+        "legacy:alpha-old",
+        "legacy:alpha-new",
+        "worker:legacy-1",
+        "proj:beta",
+        "legacy:other",
+    ]
+
+
+def test_stable_project_ordering_normalizes_iso8601_and_same_project_siblings(repo: Path) -> None:
+    # Top-level roots with explicit project + mixed ISO-8601 timezone offsets and fractional seconds.
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "root:alpha-old",
+            "--project", "project-alpha", "--status", "done",
+            "--now", "2026-12-28T12:00:00+02:00",  # 10:00:00Z
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "root:beta",
+            "--project", "project-beta",
+            "--now", "2026-12-28T10:00:30.500000Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "root:alpha-new",
+            "--project", "project-alpha",
+            "--now", "2026-12-28T10:10:00Z",
+        ],
+        cwd=repo,
+    )
+    # Within the same project, siblings still order by their own created_at (UTC-normalized).
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "w:later",
+            "--parent", "root:alpha-new", "--project", "project-alpha",
+            "--now", "2026-12-28T10:12:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "w:earlier",
+            "--parent", "root:alpha-new", "--project", "project-alpha",
+            "--now", "2026-12-28T12:11:00+02:00",  # 10:11:00Z
+        ],
+        cwd=repo,
+    )
+
+    live = run_json(["org", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in live["nodes"]] == [  # type: ignore[index]
+        "root:alpha-new",
+        "w:earlier",
+        "w:later",
+        "root:beta",
+    ]

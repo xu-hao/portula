@@ -200,9 +200,10 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         await loaded(pilot)
         table = app.query_one("#org", DataTable)
         assert [str(c.label) for c in table.ordered_columns] == [
-            "STATE", "ROLE", "HOST", "BATON", "GEN", "NODE", "LABEL", "AGE",
+            "STATE", "PROJECT", "ROLE", "HOST", "BATON", "GEN", "NODE", "LABEL", "AGE",
         ]
         assert keys(app, "org") == [node_id for node_id, _role, _tree in TREE]
+        assert column(app, "org", "PROJECT") == ["—"] * 7
         assert column(app, "org", "NODE") == [f"{tree}{node_id}" for node_id, _role, tree in TREE]
         assert column(app, "org", "STATE") == ["active"] * 6 + ["waiting"]
         assert column(app, "org", "HOST") == ["claude", "claude", "codex", "codex", "agy", "codex", "claude"]
@@ -212,7 +213,7 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         assert column(app, "org", "LABEL")[5] == "Issue #21 TUI"
         # Every column fits beside the others: nothing scrolls sideways from 80 columns up.
         assert table.virtual_size.width <= table.size.width
-        assert "PORTULA │ ORG │ 6 active · 1 waiting · all batons · all roles · all hosts" in text(app, "#subject")
+        assert "PORTULA │ ORG │ 6 active · 1 waiting · all batons · all projects · all roles · all hosts" in text(app, "#subject")
         assert text(app, "#subject").endswith("history hidden · h show · v batons")
 
         # The detail pane follows the cursor.
@@ -223,7 +224,8 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         assert "── portfolio-coordinator · baton:ops" == text(app, "#rule")
         assert "id baton:ops · source baton" in detail
         assert "role portfolio-coordinator · status active · finished —" in detail
-        assert "parent pj:portula · baton ops · gen 2" in detail
+        assert "project — · parent pj:portula · baton ops · gen 2" in detail
+        assert "lineage pf:all → pj:portula · children 2" in detail
         assert "attach portula attach --name ops" in detail
         await pilot.press("down", "down", "down")
         await pilot.pause()
@@ -236,7 +238,7 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
 
         # Another process changes the store: a node joins above the cursor, one finishes below
         # it, and the selected one is relabelled. The rows change in place around the cursor.
-        kept = {key: table.get_row(key)[5] for key in ("pf:all", "baton:ops")}
+        kept = {key: table.get_row(key)[6] for key in ("pf:all", "baton:ops")}
         store.upsert_org_node(
             node_id="epic:18", role="epic-coordinator", parent_node_id="baton:ops", host="agy",
             now="2026-12-20T12:03:30Z",
@@ -254,7 +256,7 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
             "         └─ leaf:21",
         ]
         assert selected(app, "org") == "leaf:21"
-        assert all(table.get_row(key)[5] is cell for key, cell in kept.items())
+        assert all(table.get_row(key)[6] is cell for key, cell in kept.items())
         assert "label Issue #21 TUI and tests" in text(app, "#detail")
         assert "role leaf-worker · status waiting · finished —" in text(app, "#detail")
         assert "6 active · 1 waiting" in text(app, "#subject")  # epic:18 joined, rev:21 left
@@ -288,11 +290,11 @@ async def test_a_refresh_keeps_the_scrolled_viewport_and_fits_a_scrollbar(store:
         assert (table.scroll_x, table.scroll_y) == viewport
 
         # A wider terminal gives LABEL the room, and a narrower one takes it back.
-        narrow = table.ordered_columns[6].width
+        narrow = table.ordered_columns[7].width
         await pilot.resize_terminal(120, 30)
         await pilot.pause()
         await pilot.pause()
-        assert table.ordered_columns[6].width > narrow and table.max_scroll_x == 0
+        assert table.ordered_columns[7].width > narrow and table.max_scroll_x == 0
         assert selected(app, "org") == key
 
 
@@ -400,7 +402,7 @@ async def test_history_and_the_baton_role_and_host_filters(
         assert column(app, "org", "NODE") == [
             "pf:all", "└─ pj:portula", "   └─ baton:ops", "      └─ epic:19", "         └─ rev:21",
         ]
-        assert "all batons · reviewer · all hosts" in text(app, "#subject")
+        assert "all batons · all projects · reviewer · all hosts" in text(app, "#subject")
         assert "4 active · 1 waiting" in text(app, "#subject")
         await pick(pilot, "f", "all")
         assert len(keys(app, "org")) == 7
@@ -431,7 +433,7 @@ async def test_history_and_the_baton_role_and_host_filters(
         await pilot.press("escape")
         await pick(pilot, "b", "ops-a")
         assert keys(app, "org") == ["baton:ops-api"]
-        assert "0 waiting · ops-api · all roles" in text(app, "#subject")
+        assert "0 waiting · ops-api · all projects · all roles" in text(app, "#subject")
 
         # All three filters reach the batons.
         await pilot.press("v")
@@ -648,11 +650,12 @@ async def test_m_previews_the_chat_renderings_and_question_mark_lists_the_keys(
         await pilot.pause()
         assert text(app, "#show-title") == "Keys"
         listed = text(app, "#show-body")
-        assert listed.splitlines()[:10] == [
+        assert listed.splitlines()[:11] == [
             "v, tab switch between the org chart and the batons",
             "enter  everything about the selected row",
             "h      hide finished and released history",
             "b      baton filter",
+            "p      project filter",
             "f      role filter",
             "o      host filter",
             "m      the org chart for a chat: mobile and Mermaid",
@@ -726,3 +729,234 @@ def test_without_textual_tui_names_the_scriptable_view_and_exits_2(
     assert err == tui._MISSING + "\n"
     assert err == "the org TUI needs Textual — install portula\n(the scriptable view is: portula org)\n"
     assert not store_for(repo).roots.state_root.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_org_table_project_and_label_budget_and_compact_uuid_nodes(
+    repo: Path, size: tuple[int, int]
+) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio", host="claude", start_dir=repo, session_id="coord-1", status="active",
+        now="2026-12-20T12:00:00Z",
+    )
+    proj_id = "claude:a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+    worker_id = f"{proj_id}:998877665544332211"
+    other_id = "agy:e474ebfc-8b68-4180-8321-60de23d4e666"
+    store.upsert_org_node(
+        node_id=proj_id, role="project-coordinator", parent_node_id="baton:portfolio",
+        project="portula-core", host="claude", session_id="a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        pid=5150, label="Overhaul TUI layout for PROJECT and LABEL", now="2026-12-20T12:01:00Z",
+    )
+    store.upsert_org_node(
+        node_id=worker_id, role="leaf-worker", parent_node_id=proj_id,
+        project="portula-core", host="claude", session_id="a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        agent_id="998877665544332211", pid=5151, label="Ticket #42 TUI table widths",
+        now="2026-12-20T12:02:00Z",
+    )
+    store.upsert_org_node(
+        node_id=other_id, role="project-coordinator", parent_node_id="baton:portfolio",
+        project="docs-site", host="agy", session_id="e474ebfc-8b68-4180-8321-60de23d4e666",
+        pid=6262, label="Sphinx CLI reference updates", now="2026-12-20T12:03:00Z",
+    )
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        table = app.query_one("#org", DataTable)
+        widths = {str(col.label): col.width for col in table.ordered_columns}
+        assert table.virtual_size.width <= table.size.width and table.max_scroll_x == 0
+        # PROJECT and LABEL receive primary horizontal width budget from 80 columns upward.
+        assert widths["PROJECT"] >= 11 and widths["LABEL"] >= 11
+        if size[0] >= 100:
+            assert widths["PROJECT"] >= 16 and widths["LABEL"] >= 20
+        assert widths["PROJECT"] + widths["LABEL"] > widths["NODE"] + widths["BATON"] + widths["GEN"]
+
+        assert column(app, "org", "PROJECT") == ["—", "portula-core", "portula-core", "docs-site"]
+        assert column(app, "org", "NODE") == [
+            "baton:portfolio",
+            "├─ claude:a1b2c3d4…",
+            "│  └─ claude:a1b2c3d4…:99887766…",
+            "└─ agy:e474ebfc…",
+        ]
+        assert column(app, "org", "LABEL")[1] == "Overhaul TUI layout for PROJECT and LABEL"
+
+        # Selecting the compacted UUID node shows full metadata in detail pane and Enter modal.
+        await pilot.press("down")
+        await pilot.pause()
+        detail = text(app, "#detail")
+        assert f"── project-coordinator · {proj_id}" == text(app, "#rule")
+        assert f"id {proj_id} · source cli" in detail
+        assert "project portula-core · parent baton:portfolio · baton portfolio · gen —" in detail
+        assert "lineage baton:portfolio · children 1" in detail
+        assert "pid 5150" in detail
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert text(app, "#show-title") == f"project-coordinator · {proj_id}"
+        body = text(app, "#show-body")
+        assert f"id {proj_id} · source cli" in body
+        assert "project portula-core · parent baton:portfolio · baton portfolio · gen —" in body
+        assert "pid 5150" in body
+        assert "baton:portfolio · portfolio-coordinator · active" in body
+        assert f"{worker_id} · leaf-worker · project=portula-core · active · Ticket #42 TUI table widths" in body
+        await pilot.press("escape")
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_p_project_filter_picker_subject_and_chat_preview(
+    repo: Path, size: tuple[int, int]
+) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio", host="claude", start_dir=repo, session_id="coord-1", status="active",
+        now="2026-12-20T12:00:00Z",
+    )
+    store.upsert_org_node(
+        node_id="pj:alpha", role="project-coordinator", parent_node_id="baton:portfolio",
+        project="project-alpha", host="claude", label="Alpha work", now="2026-12-20T12:01:00Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:alpha-1", role="leaf-worker", parent_node_id="pj:alpha",
+        project="project-alpha", host="codex", label="Alpha ticket", now="2026-12-20T12:02:00Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:alpha-done", role="leaf-worker", parent_node_id="pj:alpha",
+        project="project-alpha", host="codex", status="done", label="Alpha done",
+        now="2026-12-20T12:02:30Z",
+    )
+    store.upsert_org_node(
+        node_id="pj:beta", role="project-coordinator", parent_node_id="baton:portfolio",
+        project="project-beta", host="agy", label="Beta work", now="2026-12-20T12:03:00Z",
+    )
+
+    def org(*options: str) -> str:
+        out = io.StringIO()
+        assert cli_main(["org", *options, "--now", NOW], stdout=out, stderr=io.StringIO(), cwd=repo) == 0
+        return out.getvalue()
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "leaf:alpha-1", "pj:beta"]
+
+        # Opening `p` lists known projects and Esc preserves current filter.
+        await pilot.press("p")
+        await pilot.pause()
+        assert text(app, "#filter-title") == "Project filter"
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)] == [
+            "All projects", "project-alpha", "project-beta",
+        ]
+        await pilot.press("escape")
+        await pilot.pause()
+        assert len(keys(app, "org")) == 4
+
+        # Filtering by project-alpha preserves connecting ancestor baton:portfolio.
+        await pick(pilot, "p", "alpha")
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "leaf:alpha-1"]
+        assert "all batons · project-alpha · all roles · all hosts" in text(app, "#subject")
+
+        # Chat preview forwards `--project project-alpha` and matches `portula org --project`.
+        await pilot.press("m")
+        await pilot.pause()
+        assert text(app, "#show-body") == (
+            f"portula org --format mobile --project project-alpha\n\n"
+            f"{org('--format', 'mobile', '--project', 'project-alpha')}\n"
+            f"portula org --format mermaid --project project-alpha\n\n"
+            f"{org('--format', 'mermaid', '--project', 'project-alpha')}"
+        )
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Combining project filter with role on an unassigned ancestor does not falsely match that ancestor.
+        await pick(pilot, "f", "portfolio")
+        assert keys(app, "org") == []
+        await pick(pilot, "f", "all")
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "leaf:alpha-1"]
+
+        # Showing history includes finished project-alpha rows and adds `--all` in chat preview.
+        await pilot.press("h")
+        await pilot.pause()
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "leaf:alpha-1", "leaf:alpha-done"]
+        await pilot.press("m")
+        await pilot.pause()
+        assert "portula org --format mobile --project project-alpha --all" in text(app, "#show-body")
+        assert "portula org --format mermaid --project project-alpha --all" in text(app, "#show-body")
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Typing "all" in `p` lifts the project filter.
+        await pilot.press("h")
+        await pick(pilot, "p", "all")
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "leaf:alpha-1", "pj:beta"]
+        assert "all batons · all projects · all roles · all hosts" in text(app, "#subject")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_tui_preserves_stable_project_ordering_across_host_switch_and_continuation(
+    repo: Path, size: tuple[int, int]
+) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio", host="claude", start_dir=repo, session_id="coord-1", status="active",
+        now="2026-12-20T12:00:00Z",
+    )
+    alpha_old = "claude:11111111-1111-1111-1111-111111111111"
+    alpha_new = "agy:33333333-3333-3333-3333-333333333333"
+    beta_id = "codex:22222222-2222-2222-2222-222222222222"
+    store.upsert_org_node(
+        node_id=alpha_old, role="project-coordinator", parent_node_id="baton:portfolio",
+        project="project-alpha", host="claude", label="Alpha on claude", now="2026-12-20T12:01:00Z",
+    )
+    store.upsert_org_node(
+        node_id="legacy:old", role="project-coordinator", parent_node_id="baton:portfolio",
+        host="claude", label="Legacy unlabelled", now="2026-12-20T12:02:00Z",
+    )
+    store.upsert_org_node(
+        node_id="worker:legacy-1", role="leaf-worker", parent_node_id="legacy:old",
+        host="codex", label="Legacy worker", now="2026-12-20T12:02:30Z",
+    )
+    store.upsert_org_node(
+        node_id=beta_id, role="project-coordinator", parent_node_id="baton:portfolio",
+        project="project-beta", host="codex", label="Beta on codex", now="2026-12-20T12:05:00Z",
+    )
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["baton:portfolio", alpha_old, "legacy:old", "worker:legacy-1", beta_id]
+
+        # project-alpha switches hosts; legacy:old is replaced and its older live worker is reparented.
+        store.finish_org_node(alpha_old, now="2026-12-20T12:19:00Z")
+        store.upsert_org_node(
+            node_id=alpha_new, role="project-coordinator", parent_node_id="baton:portfolio",
+            project="project-alpha", host="agy", label="Alpha on agy", now="2026-12-20T12:20:00Z",
+        )
+        store.finish_org_node("legacy:old", now="2026-12-20T12:24:00Z")
+        store.upsert_org_node(
+            node_id="legacy:new", role="project-coordinator", parent_node_id="baton:portfolio",
+            host="agy", label="Legacy continuation", now="2026-12-20T12:25:00Z",
+        )
+        store.update_org_node("worker:legacy-1", parent_node_id="legacy:new", now="2026-12-20T12:25:30Z")
+
+        await refresh(pilot)
+        # Active view: project-alpha stays before legacy:new (anchored to 12:02:30Z), both before project-beta.
+        assert keys(app, "org") == ["baton:portfolio", alpha_new, "legacy:new", "worker:legacy-1", beta_id]
+
+        # History view: predecessors stay grouped with their replacements before project-beta.
+        await pilot.press("h")
+        await pilot.pause()
+        assert keys(app, "org") == [
+            "baton:portfolio",
+            alpha_old,
+            alpha_new,
+            "legacy:old",
+            "legacy:new",
+            "worker:legacy-1",
+            beta_id,
+        ]

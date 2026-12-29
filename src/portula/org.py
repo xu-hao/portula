@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import suppress
+from datetime import datetime
 from html import escape as escape_html
 import uuid
 
@@ -76,10 +77,6 @@ def validate_mobile_width(width: int | None) -> int:
     return resolved
 
 
-def _sort_key(node: Mapping[str, object]) -> tuple[str, str]:
-    return (str(node["created_at"]).rstrip("Z"), str(node["node_id"]))
-
-
 def build_org_view(
     store: BatonStore,
     *,
@@ -100,6 +97,7 @@ def build_org_view(
     batons_by_name = {str(b["name"]): b for b in snap.coordinator_batons}
 
     enriched: dict[str, dict[str, object]] = {}
+    created_dt_by_id: dict[str, datetime] = {}
     for raw in snap.org_nodes:
         nid = str(raw["node_id"])
         baton_name = str(raw["baton"]) if raw.get("baton") is not None else None
@@ -109,6 +107,7 @@ def build_org_view(
             else None
         )
         created_dt = parse_iso_datetime(raw["created_at"], field="created_at")
+        created_dt_by_id[nid] = created_dt
         age_secs = max(0, int((ref_dt - created_dt).total_seconds()))
         enriched[nid] = {
             **raw,
@@ -140,10 +139,57 @@ def build_org_view(
         else:
             parent_of[nid] = None
 
-    for nid in sorted(enriched, key=lambda k: _sort_key(enriched[k])):
+    for nid in enriched:
         p = parent_of[nid]
         if p is not None:
             children_of[p].append(nid)
+
+    # Anchor each project to its earliest recorded node across the full store snapshot
+    # (including done/released predecessors) and each unlabelled subtree to its oldest descendant.
+    project_origin: dict[str, datetime] = {}
+    for nid, node in enriched.items():
+        proj = node.get("project")
+        if proj is not None:
+            proj_str = str(proj)
+            ts = created_dt_by_id[nid]
+            prev = project_origin.get(proj_str)
+            if prev is None or ts < prev:
+                project_origin[proj_str] = ts
+
+    subtree_origin: dict[str, datetime] = {}
+    visiting: set[str] = set()
+
+    def compute_subtree_origin(nid: str) -> datetime:
+        cached = subtree_origin.get(nid)
+        if cached is not None:
+            return cached
+        if nid in visiting:
+            return created_dt_by_id[nid]
+        visiting.add(nid)
+        oldest = created_dt_by_id[nid]
+        for cid in children_of[nid]:
+            child_oldest = compute_subtree_origin(cid)
+            if child_oldest < oldest:
+                oldest = child_oldest
+        visiting.remove(nid)
+        subtree_origin[nid] = oldest
+        return oldest
+
+    for nid in enriched:
+        compute_subtree_origin(nid)
+
+    def sibling_sort_key(nid: str, parent_id: str | None) -> tuple[object, ...]:
+        node = enriched[nid]
+        proj = node.get("project")
+        parent_proj = enriched[parent_id].get("project") if parent_id is not None else None
+        if proj is not None and proj != parent_proj:
+            proj_str = str(proj)
+            return (project_origin[proj_str], proj_str, created_dt_by_id[nid], nid)
+        origin = subtree_origin[nid] if proj is None else created_dt_by_id[nid]
+        return (origin, nid)
+
+    for p, child_ids in children_of.items():
+        child_ids.sort(key=lambda cid, parent_id=p: sibling_sort_key(cid, parent_id))
 
     # Stage 1: optional --baton scoping.
     if norm_baton is not None:
@@ -203,18 +249,21 @@ def build_org_view(
                 kept.add(cur_id)
                 cur_id = parent_of.get(cur_id)
 
-    # Build filtered forest in deterministic chronological pre-order.
+    # Build filtered forest in deterministic stable project / chronological pre-order.
     kept_parent: dict[str, str | None] = {
         nid: (parent_of[nid] if parent_of[nid] in kept else None) for nid in kept
     }
     kept_children: dict[str, list[str]] = {nid: [] for nid in kept}
     root_ids: list[str] = []
-    for nid in sorted(kept, key=lambda k: _sort_key(enriched[k])):
+    for nid in kept:
         p = kept_parent[nid]
         if p is None:
             root_ids.append(nid)
         else:
             kept_children[p].append(nid)
+    root_ids.sort(key=lambda rid: sibling_sort_key(rid, None))
+    for p, child_ids in kept_children.items():
+        child_ids.sort(key=lambda cid, parent_id=p: sibling_sort_key(cid, parent_id))
 
     flat_nodes: list[dict[str, object]] = []
 

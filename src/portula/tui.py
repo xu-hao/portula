@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import math
+import re
 import shlex
 import sys
 import threading
@@ -43,21 +44,28 @@ _MISSING = (
 _NONE = "—"
 _COMPACT_TABLE_WIDTH = 80
 # The column of each table that takes the width the others leave over: LABEL, and FOLDER.
-_ORG_FLEXIBLE = 6
+_ORG_ROLE_COL = 2
+_ORG_FLEXIBLE = 7
 _BATON_FLEXIBLE = 7
-_DETAIL_LINES = 7
+_DETAIL_LINES = 8
+
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_LONG_HEX_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{16,}(?![0-9a-fA-F])")
 
 # Label, width in an 80-column terminal, and whether the column holds right-aligned amounts.
 # With one cell of padding on each side of every column, each table is 80 cells wide.
 _ORG_COLUMNS = (
-    ("STATE", 8, False),
-    ("ROLE", 11, False),
-    ("HOST", 6, False),
-    ("BATON", 7, False),
+    ("STATE", 7, False),
+    ("PROJECT", 11, False),
+    ("ROLE", 8, False),
+    ("HOST", 5, False),
+    ("BATON", 5, False),
     ("GEN", 3, True),
-    ("NODE", 18, False),
-    ("LABEL", 7, False),
-    ("AGE", 4, False),
+    ("NODE", 9, False),
+    ("LABEL", 11, False),
+    ("AGE", 3, False),
 )
 _BATON_COLUMNS = (
     ("STATE", 8, False),
@@ -73,7 +81,24 @@ _BATON_COLUMNS = (
 )
 # Spare width goes to these columns in turn, each up to the given width; LABEL or FOLDER
 # takes whatever is left.
-_ORG_GROWTH = ((1, 15), (5, 24), (6, 16), (3, 12), (6, 24), (5, 36), (1, 22), (3, 16), (5, 44))
+_ORG_GROWTH = (
+    (3, 6),
+    (0, 8),
+    (1, 16),
+    (7, 20),
+    (2, 11),
+    (6, 16),
+    (7, 28),
+    (1, 20),
+    (2, 15),
+    (8, 4),
+    (4, 10),
+    (6, 24),
+    (7, 40),
+    (2, 22),
+    (4, 14),
+    (6, 30),
+)
 _BATON_GROWTH = (
     (4, 6), (9, 4), (6, 6), (2, 15), (0, 14), (1, 16), (3, 12), (7, 30), (2, 22), (1, 24), (3, 16),
 )
@@ -191,16 +216,27 @@ def _age(created_at: object, captured_at: str) -> str:
     return format_age(int(seconds))
 
 
+def _compact_node_id(node_id: object) -> str:
+    """Shorten embedded UUIDs and long hex IDs for compact table display; keep short human IDs."""
+    text = str(node_id)
+    text = _UUID_RE.sub(lambda match: f"{match.group(0)[:8]}…", text)
+    return _LONG_HEX_RE.sub(lambda match: f"{match.group(0)[:8]}…", text)
+
+
 def _attach_command(name: object) -> str:
     return f"portula attach --name {shlex.quote(str(name))}"
 
 
 def org_rows(
-    view: Mapping[str, object], *, role: str | None = None, host: str | None = None
+    view: Mapping[str, object],
+    *,
+    project: str | None = None,
+    role: str | None = None,
+    host: str | None = None,
 ) -> list[dict[str, object]]:
     """The view's nodes in tree order, each with the ``tree`` lines that lead to it.
 
-    A role or host filter keeps the matching nodes and the ancestors that connect them.
+    A project, role, or host filter keeps the matching nodes and the ancestors that connect them.
     """
     nodes = view["nodes"]
     assert isinstance(nodes, list)
@@ -214,7 +250,11 @@ def org_rows(
 
     kept: set[int] = set()
     for index, node in enumerate(nodes):
-        if (role is None or node["role"] == role) and (host is None or node["host"] == host):
+        if (
+            (project is None or node.get("project") == project)
+            and (role is None or node["role"] == role)
+            and (host is None or node["host"] == host)
+        ):
             current: int | None = index
             while current is not None and current not in kept:
                 kept.add(current)
@@ -344,6 +384,23 @@ def _backing_baton(
     )
 
 
+def _node_lineage(
+    node: Mapping[str, object], snap: BatonSnapshot
+) -> tuple[list[Mapping[str, object]], list[Mapping[str, object]]]:
+    """Return ``(ancestors_nearest_first, direct_children)`` for *node* from *snap*."""
+    node_id = str(node["node_id"])
+    nodes = {str(other["node_id"]): other for other in snap.org_nodes}
+    ancestors: list[Mapping[str, object]] = []
+    seen = {node_id}
+    parent = node.get("parent_node_id")
+    while parent is not None and str(parent) in nodes and str(parent) not in seen:
+        seen.add(str(parent))
+        ancestors.append(nodes[str(parent)])
+        parent = nodes[str(parent)].get("parent_node_id")
+    children = [other for other in snap.org_nodes if other.get("parent_node_id") == node_id]
+    return ancestors, children
+
+
 def node_detail(node: Mapping[str, object] | None, snapshot: Mapping[str, object]) -> str:
     """The detail pane's lines for one org node."""
     if node is None:
@@ -352,11 +409,18 @@ def node_detail(node: Mapping[str, object] | None, snapshot: Mapping[str, object
     assert isinstance(snap, BatonSnapshot)
     baton = _backing_baton(node, snap)
     generation = baton["generation"] if baton is not None else node.get("generation")
+    ancestors, children = _node_lineage(node, snap)
+    lineage = (
+        " → ".join(str(other["node_id"]) for other in reversed(ancestors))
+        if ancestors
+        else _NONE
+    )
     lines = [
         f"id {node['node_id']} · source {node['source']}",
         f"role {node['role']} · status {node['status']} · finished {_when(node.get('finished_at'))}",
-        f"parent {_shown(node.get('parent_node_id'))} · baton {_shown(node.get('baton'))}"
-        f" · gen {_shown(generation)}",
+        f"project {_shown(node.get('project'))} · parent {_shown(node.get('parent_node_id'))}"
+        f" · baton {_shown(node.get('baton'))} · gen {_shown(generation)}",
+        f"lineage {lineage} · children {len(children)}",
         f"host {_shown(node.get('host'))} · session {_shown(node.get('session_id'))}"
         f" · agent {_shown(node.get('agent_id'))} · pid {_shown(node.get('pid'))}",
     ]
@@ -446,17 +510,15 @@ def node_modal(node_id: str, snapshot: Mapping[str, object]) -> str:
         return f"org node {node_id} is no longer recorded"
 
     def brief(other: Mapping[str, object]) -> str:
-        line = f"  {other['node_id']} · {other['role']} · {other['status']}"
-        return f"{line} · {_single_line(other['label'])}" if other.get("label") else line
+        bits = [f"  {other['node_id']}", str(other["role"])]
+        if other.get("project") is not None:
+            bits.append(f"project={other['project']}")
+        bits.append(str(other["status"]))
+        if other.get("label"):
+            bits.append(_single_line(other["label"]))
+        return " · ".join(bits)
 
-    ancestors: list[Mapping[str, object]] = []
-    seen = {node_id}
-    parent = node.get("parent_node_id")
-    while parent is not None and str(parent) in nodes and str(parent) not in seen:
-        seen.add(str(parent))
-        ancestors.append(nodes[str(parent)])
-        parent = nodes[str(parent)].get("parent_node_id")
-    children = [other for other in snap.org_nodes if other.get("parent_node_id") == node_id]
+    ancestors, children = _node_lineage(node, snap)
 
     lines = [node_detail(node, snapshot), "", "Ancestors, top first"]
     lines += [brief(other) for other in reversed(ancestors)] or ["  (none: this is a top-level node)"]
@@ -473,6 +535,8 @@ def chat_preview(view: Mapping[str, object]) -> str:
     options = ""
     if view.get("baton"):
         options += f" --baton {shlex.quote(str(view['baton']))}"
+    if view.get("project"):
+        options += f" --project {shlex.quote(str(view['project']))}"
     if view.get("include_all"):
         options += " --all"
     return (
@@ -675,6 +739,7 @@ def build_app(
             Binding("v", "view", "view"),
             Binding("h", "history", "history"),
             Binding("b", "baton", "baton"),
+            Binding("p", "project", "project"),
             Binding("f", "role", "role"),
             Binding("o", "host", "host"),
             Binding("m", "chat", "chat"),
@@ -689,9 +754,11 @@ def build_app(
             self._view = "org"
             self._show_history = False
             self._baton_filter = baton
+            self._project_filter: str | None = None
             self._role_filter: str | None = None
             self._host_filter: str | None = None
             self._known_batons: set[str] = {baton} if baton else set()
+            self._known_projects: set[str] = set()
             self._snapshot: dict[str, object] | None = None
             self._org_view: dict[str, object] | None = None
             self._org_rows: dict[str, dict[str, object]] = {}
@@ -866,11 +933,15 @@ def build_app(
             self._known_batons.update(
                 str(n["baton"]) for n in snap.org_nodes if n.get("baton") is not None
             )
+            self._known_projects.update(
+                str(n["project"]) for n in snap.org_nodes if n.get("project") is not None
+            )
             problem = ""
             try:
                 view = build_org_view(
                     store,
                     baton=self._baton_filter,
+                    project=self._project_filter,
                     include_all=self._show_history,
                     now=captured_at,
                     snapshot=snap,
@@ -879,7 +950,12 @@ def build_app(
                 view, problem = None, f"org chart unavailable · {exc} · "
             self._org_view = view
             nodes = (
-                org_rows(view, role=self._role_filter, host=self._host_filter)
+                org_rows(
+                    view,
+                    project=self._project_filter,
+                    role=self._role_filter,
+                    host=self._host_filter,
+                )
                 if view is not None
                 else []
             )
@@ -888,18 +964,19 @@ def build_app(
             org_widths = _fitted_widths(
                 org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes), _ORG_FLEXIBLE
             )
-            full_roles = org_widths[1] >= _FULL_ROLE_WIDTH
+            full_roles = org_widths[_ORG_ROLE_COL] >= _FULL_ROLE_WIDTH
             self._reconcile(
                 org_table,
                 org_widths,
                 {
                     str(node["node_id"]): (
                         _cell(node["status"], _STATE_STYLES.get(str(node["status"]))),
+                        _cell(_shown(node.get("project"))),
                         _role_cell(node["role"], full=full_roles),
                         _cell(_shown(node.get("host"))),
                         _cell(_shown(node.get("baton"))),
                         _number_cell(_shown(node.get("generation"))),
-                        _cell(f"{node['tree']}{node['node_id']}"),
+                        _cell(f"{node['tree']}{_compact_node_id(node['node_id'])}"),
                         _cell(_shown(node.get("label"))),
                         _cell(node["age"]),
                     )
@@ -943,11 +1020,12 @@ def build_app(
             )
 
             baton_text = self._baton_filter or "all batons"
+            project_text = self._project_filter or "all projects"
             host_text = self._host_filter or "all hosts"
             self._subjects["org"] = (
                 f"PORTULA │ ORG │ {sum(1 for n in nodes if n['status'] == 'active')} active · "
                 f"{sum(1 for n in nodes if n['status'] == 'waiting')} waiting · "
-                f"{baton_text} · {self._role_filter or 'all roles'} · {host_text} · "
+                f"{baton_text} · {project_text} · {self._role_filter or 'all roles'} · {host_text} · "
                 f"history {'shown · h hide' if self._show_history else 'hidden · h show'} · v batons"
             )
             total = len(snap.coordinator_batons)
@@ -1080,6 +1158,14 @@ def build_app(
                 "_baton_filter",
             )
 
+        def action_project(self) -> None:
+            self._pick(
+                "Project filter",
+                "All projects",
+                sorted(self._known_projects, key=str.casefold),
+                "_project_filter",
+            )
+
         def action_role(self) -> None:
             self._pick("Role filter", "All roles", list(ROLES), "_role_filter")
 
@@ -1104,6 +1190,7 @@ def build_app(
                             ("enter", "everything about the selected row"),
                             ("h", f"{history} finished and released history"),
                             ("b", "baton filter"),
+                            ("p", "project filter"),
                             ("f", "role filter"),
                             ("o", "host filter"),
                             ("m", "the org chart for a chat: mobile and Mermaid"),

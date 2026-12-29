@@ -368,6 +368,16 @@ context rows for a readable hierarchy; counts include that context. The project 
 is maintained for stored lookups; rendering still reads the full snapshot to recover
 ancestry, so the index does not make a large org chart constant-time.
 
+**Stable project ordering:** both `portula org` and `portula tui` keep each project pinned
+to the earliest `created_at` recorded for that project across the full store snapshot
+(including `done` and `released` predecessors). When a `project-coordinator` switches hosts
+or continues in a replacement row, its project stays in its original position ahead of
+younger projects instead of jumping to the end. Siblings within the same project still
+order chronologically by their own `created_at` (normalized as UTC ISO-8601 timestamps).
+For unlabelled (`project: null`) continuations, each node is anchored to the earliest
+`created_at` across itself and its descendants, so reparented older workers keep an
+unlabelled coordinator anchored in place as well.
+
 The assumptions above have limits. A missing parent leaves the child unassigned;
 creating that parent later does not backfill the child until a later eligible write.
 `portula coord` creates baton nodes unassigned, even below a baton that has a project;
@@ -402,13 +412,16 @@ columns up.
 - **Org chart** (shown first): one row per org node in tree order, with `├─ `, `└─ `,
   and `│  ` leading to each node under its parent, from a portfolio coordinator down
   to leaf workers and reviewers, parent and child batons included. Columns:
-  `STATE`, `ROLE`, `HOST`, `BATON`, `GEN` (the baton's generation), `NODE`,
-  `LABEL`, and `AGE`. As in `portula org`, only `active` and `waiting` nodes and the
-  ancestors that connect them are shown until history is turned on. The detail pane
-  has the node's ID, role, status, source (`baton`, `hook`, or `cli`), parent,
-  baton and generation, host, session, agent and PID, label, and timestamps, and
-  the `portula attach --name NAME` command for a node that stands for an open
-  baton.
+  `STATE`, `PROJECT`, `ROLE`, `HOST`, `BATON`, `GEN` (the baton's generation), `NODE`,
+  `LABEL`, and `AGE`. Embedded UUIDs and long hex segments in `NODE` are compacted in
+  table rows (keeping short human IDs intact) while `BATON` and `GEN` stay compact so
+  `PROJECT` and `LABEL` receive the primary horizontal width budget from 80 columns up.
+  As in `portula org`, only `active` and `waiting` nodes and the ancestors that connect
+  them are shown until history is turned on, and projects stay pinned to their original
+  birth order across host switches and continuations. The detail pane shows the full
+  uncompacted node ID, role, status, source (`baton`, `hook`, or `cli`), project, parent,
+  baton and generation, ancestor lineage and child count, host, session, agent and PID,
+  label, and timestamps, plus the `portula attach --name NAME` command for an open baton.
 - **Batons**: one row per baton. Columns: `STATE` (`active`, `pending_launch`,
   `released`, or `damaged`), `BATON`, `ROLE`, `PARENT`, `HOST`, `GEN`, `TMUX` (`alive`,
   `dead`, `absent`, or `—` when tmux cannot tell or the session belongs to something
@@ -419,12 +432,13 @@ columns up.
 | Key | Action |
 | --- | --- |
 | `v`, `Tab` | Switch between the org chart and the batons. |
-| `Enter` | Everything about the selected row, kept current while open: a node with its ancestors, direct children, and baton; a baton with its whole handoff log, oldest first. |
+| `Enter` | Everything about the selected row, kept current while open: a node with its full ID, project, PID, ancestors, direct children, and baton; a baton with its whole handoff log, oldest first. |
 | `h` | Show or hide history: `done`, `failed`, and `released` nodes, and released batons. |
 | `b` | Filter by baton (its subtree, as `portula org --baton`). |
+| `p` | Filter the org chart by project (matching nodes and their connecting ancestors, as `portula org --project`). |
 | `f` | Filter by role; matching nodes of the org chart keep the ancestors that connect them. |
 | `o` | Filter by host. |
-| `m` | Preview the org chart as `portula org --format mobile` and `--format mermaid` print it for the current baton and history filters, to read or copy into a chat. |
+| `m` | Preview the org chart as `portula org --format mobile` and `--format mermaid` print it for the current baton, project, and history filters, to read or copy into a chat. |
 | `r` | Read the store now. |
 | `?` | List the keys. |
 | `q` | Quit. |
