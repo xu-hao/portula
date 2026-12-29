@@ -377,8 +377,15 @@ def test_projectless_store_reads_without_writes_and_migrates_without_row_loss(tm
     )["node"]
     assert node["project"] == "portula"
     after, _ = database_rows(store)
-    old = [row for row in after if row["node_id"] != "new"]
-    assert old == [{**row, "project": None} for row in before]
+    old_rows = [row for row in after if row["node_id"] != "new"]
+    assert all(
+        row["fiber_id"] and str(row["fiber_id"]).startswith("fib-") and row["fiber_kind"] == "delegated"
+        for row in old_rows
+    )
+    assert [
+        {k: v for k, v in row.items() if k not in ("fiber_id", "fiber_kind")}
+        for row in old_rows
+    ] == [{**row, "project": None} for row in before]
     conn = sqlite3.connect(store.db_path)
     try:
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(org_nodes)")}

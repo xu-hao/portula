@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import contextlib
+import dataclasses
 from dataclasses import dataclass
 import hashlib
 import json
@@ -19,6 +20,7 @@ from .state import _check_non_symlink_path
 from .store import BatonSnapshot, BatonStore, ConversationOfOtherBaton
 from .validation import (
     DELEGATED_ROLES,
+    PROBE_AGENT_TYPES,
     ROLES,
     PortulaError,
     normalize_baton_name,
@@ -849,25 +851,51 @@ def _record_helper_org_node(
 
     parent_id, parent_baton = resolved_parent
 
-    # An explicit delegated PORTULA_ROLE wins, then a delegated agent_type. With neither, a new
-    # node is a leaf-worker and a node already recorded keeps its role.
-    raw_agent_type = payload.get("agent_type")
-    if explicit_role is None and isinstance(raw_agent_type, str) and raw_agent_type.strip():
-        with contextlib.suppress(PortulaError):
-            explicit_role = normalize_role(
-                raw_agent_type, allowed=DELEGATED_ROLES, field="agent_type"
-            )
+    # An explicit delegated PORTULA_ROLE wins, then a probe or delegated agent_type.
+    # With neither, a new node is a provisional leaf-worker (pending_native_role)
+    # and a node already recorded keeps its role.
+    raw_agent_type: str | None = None
+    for key in ("agent_type", "typeName", "subagent_type"):
+        cand = payload.get(key)
+        if isinstance(cand, str) and cand.strip():
+            with contextlib.suppress(PortulaError):
+                raw_agent_type = normalize_label(cand, field=key)
+            break
+
+    fiber_kind = "delegated"
+    pending_native_role = False
+    if explicit_role is None:
+        if raw_agent_type is not None and raw_agent_type.lower() in PROBE_AGENT_TYPES:
+            fiber_kind = "probe"
+        elif raw_agent_type is not None:
+            with contextlib.suppress(PortulaError):
+                explicit_role = normalize_role(
+                    raw_agent_type, allowed=DELEGATED_ROLES, field="agent_type"
+                )
+            if explicit_role is None:
+                pending_native_role = True
+        else:
+            pending_native_role = True
 
     label: str | None = None
     if raw_label:
         with contextlib.suppress(PortulaError):
             label = normalize_label(raw_label, field="PORTULA_LABEL")
-    if label is None and isinstance(raw_agent_type, str) and raw_agent_type.strip():
-        with contextlib.suppress(PortulaError):
-            label = normalize_label(raw_agent_type, field="agent_type")
+    if label is None and raw_agent_type is not None:
+        label = raw_agent_type
 
-    ppid = os.getppid()
-    pid = ppid if ppid > 1 else None
+    raw_ppid = os.getppid()
+    ppid = raw_ppid if raw_ppid > 1 else None
+    actor_host: str | None = None
+    with contextlib.suppress(PortulaError):
+        if (env.get("PORTULA_HOST") or "").strip():
+            actor_host = normalize_host(env.get("PORTULA_HOST"), field="PORTULA_HOST")
+    actor_sid: str | None = None
+    with contextlib.suppress(PortulaError):
+        if (env.get("PORTULA_SESSION_ID") or "").strip():
+            actor_sid = normalize_identifier(
+                env.get("PORTULA_SESSION_ID"), field="PORTULA_SESSION_ID", max_len=256
+            )
 
     with contextlib.suppress(PortulaError):
         store.upsert_org_node(
@@ -884,9 +912,15 @@ def _record_helper_org_node(
             host=host,
             session_id=child_sid,
             agent_id=agent_id,
-            pid=pid,
+            pid=ppid,
+            ppid=ppid,
             label=label,
             status="active",
+            fiber_kind=fiber_kind,
+            raw_agent_type=raw_agent_type,
+            pending_native_role=pending_native_role,
+            actor_host=actor_host,
+            actor_session_id=actor_sid,
             now=now,
         )
 
@@ -931,6 +965,25 @@ def _handle_session_start(
         )
         node_id = f"{host}:{sid}"
         pid = _hook_caller_pid(host)
+        raw_ppid = os.getppid()
+        ppid = raw_ppid if raw_ppid > 1 else None
+        raw_agent_type: str | None = None
+        for key in ("agent_type", "typeName", "subagent_type"):
+            cand = payload.get(key)
+            if isinstance(cand, str) and cand.strip():
+                with contextlib.suppress(PortulaError):
+                    raw_agent_type = normalize_label(cand, field=key)
+                break
+        actor_host: str | None = None
+        with contextlib.suppress(PortulaError):
+            if (env.get("PORTULA_HOST") or "").strip():
+                actor_host = normalize_host(env.get("PORTULA_HOST"), field="PORTULA_HOST")
+        actor_sid: str | None = None
+        with contextlib.suppress(PortulaError):
+            if (env.get("PORTULA_SESSION_ID") or "").strip():
+                actor_sid = normalize_identifier(
+                    env.get("PORTULA_SESSION_ID"), field="PORTULA_SESSION_ID", max_len=256
+                )
         session, delegated_org_node = store.register_delegated_session(
             host=host,
             session_id=sid,
@@ -943,9 +996,17 @@ def _handle_session_start(
             inherit_parent_project=True,
             replace_project_from_parent=resolution.inherited_env_leak,
             pid=pid,
+            ppid=ppid,
             label=resolution.label,
             clear_label=resolution.inherited_env_leak,
             status="active",
+            raw_agent_type=raw_agent_type,
+            proc_ancestor_node_id=resolution.proc_ancestor_node_id,
+            env_claimed_parent_id=resolution.env_claimed_parent_id,
+            env_claimed_role=resolution.env_claimed_role,
+            inherited_env_leak=resolution.inherited_env_leak,
+            actor_host=actor_host,
+            actor_session_id=actor_sid,
             now=now,
         )
     else:
@@ -954,11 +1015,14 @@ def _handle_session_start(
             if managed is not None and _may_record_session(host, payload):
                 # The launched coordinator's own conversation, now or after /new, /clear or a resume.
                 # None when the baton moved on.
+                raw_ppid = os.getppid()
                 session = store.adopt_coordinator_session(
                     name=str(managed["name"]),
                     generation=int(str(managed["generation"])),
                     host=host,
                     session_id=sid,
+                    ppid=raw_ppid if raw_ppid > 1 else None,
+                    launch_origin=launch_origin(str(managed["name"])),
                     now=now,
                 )
             elif holder is not None:
@@ -1128,13 +1192,15 @@ def run_hook(
         return {}
     env_map = os.environ if env is None else env
     caller_cwd = cwd if cwd is not None else Path.cwd()
+    payload: dict[str, object] = {}
+    store: BatonStore | None = None
+    eff_host: str | None = None
     try:
         if raw_stdin and raw_stdin.strip():
-            payload = json.loads(raw_stdin)
-            if not isinstance(payload, dict):
+            parsed = json.loads(raw_stdin)
+            if not isinstance(parsed, dict):
                 return {}
-        else:
-            payload = {}
+            payload = parsed
 
         start_dir = choose_hook_start_dir(
             payload, cwd=caller_cwd, config_path=config_path, state_dir=state_dir
@@ -1146,7 +1212,7 @@ def run_hook(
             env=env_map,
             lock_timeout=HOOK_LOCK_TIMEOUT,
         )
-        store = BatonStore(config.roots)
+        store = BatonStore(config.roots, coord=config.coord)
         eff_host = infer_host(host, payload, env=env_map, store=store)
 
         if event == "session-start":
@@ -1159,6 +1225,28 @@ def run_hook(
                 now=now,
             )
         return _handle_pre_invocation(store, eff_host, payload, base_dir=start_dir, env=env_map)
+    except PortulaError as exc:
+        msg = str(exc).lower()
+        if (
+            event == "session-start"
+            and store is not None
+            and store.db_path.is_file()
+            and ("timed out" in msg or "locked" in msg or "busy" in msg)
+        ):
+            with contextlib.suppress(Exception):
+                sid = extract_session_id(payload)
+                raw_ppid = os.getppid()
+                quick_roots = dataclasses.replace(store.roots, lock_timeout=0.05)
+                quick_store = BatonStore(quick_roots, coord=store._coord)
+                quick_store.record_hook_lock_timeout(
+                    host=eff_host,
+                    session_id=sid,
+                    node_id=(f"{eff_host}:{sid}" if eff_host and sid else None),
+                    ppid=raw_ppid if raw_ppid > 1 else None,
+                    detail={"error": str(exc)},
+                    now=now,
+                )
+        return {}
     except Exception:
         return {}
 

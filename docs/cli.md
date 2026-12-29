@@ -39,7 +39,7 @@ now on. That replaces the damaged record, ends the baton's tmux session if there
 one, and continues after the last generation in the handoff log, so an earlier
 coordinator cannot act on the new baton. No other baton changes.
 
-The store holds four tables:
+The store holds these tables:
 
 - `coordinator_baton`: one row per baton (`name`, `role`, `generation`, `host`, `session_id`,
   `launch_mode`, `status`, `pending_prompt`, `reason`, `previous_host`,
@@ -62,7 +62,15 @@ The store holds four tables:
   sessions (`source = 'hook'`), and nodes registered explicitly through `portula org`
   (`source = 'cli'`), recording `node_id`, `parent_node_id`, `baton`, nullable `project`, `role`,
   `host`, `session_id`, `agent_id`, `pid`, `label`, `status` (`active`, `waiting`,
-  `done`, `failed`, `released`), `created_at`, `updated_at`, and `finished_at`.
+  `done`, `failed`, `released`), `created_at`, `updated_at`, `finished_at`, `fiber_id`, and
+  `fiber_kind` (`baton`, `delegated`, or `probe`).
+- `policy_epochs`, `fiber_counter`, `ledger_events`, `ledger_claims`, and `ledger_outcomes`:
+  the append-only causal event log (`BEFORE UPDATE` / `BEFORE DELETE` SQLite triggers abort
+  mutation), monotonic `fib-<counter>-<hex8>` fiber allocator, policy-epoch snapshots, write-time
+  `(S x S) \ T` conformance grading (`allowed` vs `violation`), and calibration claim/outcome
+  scoring. Existing pre-upgrade stores are migrated atomically on the first write transaction
+  via `genesis.backfill` (`source = 'migration'`) with zero row loss; read-only commands never
+  create or mutate the database.
 
 ### The four layers
 
@@ -232,27 +240,33 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   terminal. Of several concurrent calls for one baton, one starts it and the others
   re-attach. `--no-attach` starts the session detached and prints the tmux attach
   command.
-- `portula org [tree] [--baton NAME] [--project PROJECT] [--all] [--format {tree,mobile,markdown,mermaid,json}] [--width COLS] [--json]` —
+- `portula org [tree] [--baton NAME] [--project PROJECT] [--probes] [--all] [--format {tree,mobile,markdown,mermaid,json}] [--width COLS] [--json]` —
   render the coordinator and worker hierarchy without creating a missing store. By
-  default shows `active` and `waiting` nodes (plus any ancestor needed to connect a
-  live descendant to its root); `--all` includes `done`, `failed`, and `released`
-  nodes, and `--baton NAME` scopes to that baton's subtree. `--format tree`
+  default shows `active` and `waiting` non-`probe` nodes (plus any ancestor needed to connect a
+  live descendant to its root); `--probes` includes stateless `probe` fibers (`fiber_kind = 'probe'`),
+  `--all` includes `done`, `failed`, `released`, and `probe` nodes, and `--baton NAME` scopes
+  to that baton's subtree. `--format tree`
   (default) renders a terminal tree (`├─ ` / `└─ `); `mobile` renders a narrow
   multi-line card tree (`--width COLS`, default `40`, minimum `28`) so fenced code
   blocks on mobile chat screens such as Claude Mobile never wrap horizontally;
   `markdown` renders a nested Markdown list for proportional-font chat UIs; `mermaid`
   emits a `flowchart TD` diagram with escaped node labels and status `classDef`
-  styles; `json` (also selected by `--json`) emits `portula-org-v1`. `--project PROJECT`
+  styles; `json` (also selected by `--json`) emits `portula-org-v1` (with `fiber_id` and
+  `fiber_kind` on each node and `include_probes` in the header). `--project PROJECT`
   selects matching nodes and their connecting ancestors, within `--baton` when supplied.
   Every text renderer shows `project=<name>` when assigned; mobile cards truncate it
   to fit `--width`. See [project assignment and filtering](#project-assignment-and-filtering).
-- `portula org register --role ROLE [--id NODE_ID] [--parent NODE_ID] [--baton NAME] [--project PROJECT] [--host {agy,claude,codex}] [--session-id ID] [--agent-id ID] [--pid PID] [--label TEXT] [--status {active,waiting,done,failed,released}] [--json]` —
+- `portula org register --role ROLE [--id NODE_ID] [--parent NODE_ID] [--baton NAME] [--project PROJECT] [--host {agy,claude,codex}] [--session-id ID] [--agent-id ID] [--pid PID] [--label TEXT] [--status {active,waiting,done,failed,released}] [--kind {delegated,probe}] [--json]` —
   register or update an explicit node (`source = 'cli'`), inferring omitted `--host`,
   `--session-id`, `--parent` (`PORTULA_PARENT_NODE`, else `baton:<name>` when
-  managed), and `--baton` from the environment. `--project` defaults to `PORTULA_PROJECT`;
+  managed), and `--baton` from the environment. `--kind` sets `fiber_kind` (`delegated`
+  by default, or `probe` for stateless read-only probes). `--project` defaults to `PORTULA_PROJECT`;
   with neither, an existing project is preserved, otherwise the parent's project is inherited.
   Reconciling an existing node without `--pid` preserves any hook-discovered `pid`.
   Invalid project flags or environment values fail the command without changing the node.
+  When a native helper subagent hook arrives with `agent_type` / `typeName` / `subagent_type`
+  matching `research`, `explore`, or `plan` (case-insensitive) and no explicit delegated
+  `PORTULA_ROLE`, it is classified as `fiber_kind = 'probe'`.
 - `portula org update NODE_ID [--status STATUS] [--label TEXT] [--parent NODE_ID | --clear-parent] [--role ROLE] [--baton NAME] [--project PROJECT | --clear-project] [--json]` and
   `portula org done NODE_ID [--failed] [--label TEXT] [--recursive] [--json]` — update attributes on
   an existing org node (cycle-checking `--parent`, and setting `finished_at` on
