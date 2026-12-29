@@ -21,13 +21,14 @@ when the active host runs low.
   `pre-invocation`) that tells a session its role and baton state while recording
   tracked subagents and delegated sessions in the org chart, and two skills:
   `portfolio-coordinator` (conversational single-chat front door that clarifies
-  Project Charters, runs one background `project-coordinator` per project, relays
+  Project Charters, runs one background `project-coordinator` per semantic project, relays
   questions/approvals, and pauses or stops project subtrees) and
   `coordinator-handoff` (low-credit handoff at clean turn boundaries).
 - Requires Linux and `tmux`. Every `portula coord` invocation checks for agroute
   (`agr`) and howhard (`howhard`) on `PATH`, including reattachment and explicit
   `--host`. Enable both companion skills in the host. Portfolio routing runs
-  in the target project's Git checkout. The agrein workflow skills are optional.
+  in a participating project Git checkout, and each worker is routed in the repository
+  it edits. The agrein workflow skills are optional.
 
 ## Quick start
 
@@ -43,8 +44,23 @@ a compact Project Charter, launches a background `project-coordinator`, and free
 prompt right away) or *"fix the 429 retry header drop in `sdk` and land it"* (it states
 the charter and launches immediately). Background project coordinators wake the chat only
 for unsettled decisions, live approvals, cross-project dependencies, blockers, or
-completion, and you can say *"pause `billing-api`"* or *"stop working on `billing-api`"*
+completion, and you can say *"pause `usage-billing`"* or *"stop working on `usage-billing`"*
 at any time.
+
+A project is one cohesive feature, improvement, or fix, not a repository: it can span
+repositories, and one repository can host several disjoint projects at once. See
+[Project Charter and relay patterns](skills/portfolio-coordinator/references/project-charter-and-relay.md).
+
+**Coordinators Coordinate (No Long Work Inline):** `portfolio-coordinator`,
+`project-coordinator`, and `epic-coordinator` keep coordination and communication
+fast and unblocked. They may do short, 1-turn coordination work inline:
+charter/scope intake, quick read-only checks, tracker/DAG upkeep, routing, Q&A
+relay, and org-chart hygiene. They must never do long or multi-turn work inline.
+All such work, including multi-file research, architecture/design specifications,
+technical reports, implementation, bug fixes, and reviews, must be delegated to
+background child coordinators (`project-coordinator` / `epic-coordinator`) or
+dedicated `leaf-worker` / `reviewer` sessions. Child coordinators follow the same
+rule and delegate execution so communication stays available.
 
 Pass `--host` or `--prompt` when you want to pin the starting host or seed an opening
 instruction, and switch hosts cleanly inside the coordinator with `portula handoff`:

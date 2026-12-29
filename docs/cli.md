@@ -71,9 +71,28 @@ Work is coordinated in up to four layers, and each layer above the last can hold
 | Layer | Role | Scope |
 | --- | --- | --- |
 | 1 | `portfolio-coordinator` | All of an owner's projects: the front door. |
-| 2 | `project-coordinator` | One project: a repository or a group of them. |
+| 2 | `project-coordinator` | One semantic project: a cohesive feature, improvement, or fix, in one repository or across several. |
 | 3 | `epic-coordinator` | One epic of a project. |
 | 4 | `leaf-worker`, `reviewer` | One ticket, or its review. These never hold a baton. |
+
+A project is defined by its intent, not by a repository. Each project gets at most
+one active `project-coordinator`, so no ticket or behavior should have two. Disjoint
+projects can run side by side in one repository, and one project can span several,
+with each worker routed and gated in the repository it edits.
+The `portfolio-coordinator` skill applies these rules; the store records no scope or
+repository for a project and does not enforce them. See
+[Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
+
+**Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):** skip
+`epic-coordinator` when a semantic project consists of a single flat epic or <= 5
+standalone/leaf tickets (no nested sub-epics); spawning a 1:1 middleman adds a routing and
+communication hop with zero decomposition benefit, so `project-coordinator` runs that flat
+DAG and dispatches `leaf-worker` and `reviewer` directly. Spawn `epic-coordinator`s when
+a semantic project spans >= 2 concurrent epics / sub-epics (or a large multi-wave epic with
+> 5 tickets / nested sub-epics), with each owning one epic's internal parent/child links,
+dependency DAG, and worker/review loop while `project-coordinator` coordinates across
+epics, cross-repo dependencies, and milestone readiness. As above, the skill applies this
+policy; the store does not enforce it.
 
 Most owners need one baton, the global `portfolio`, and let that coordinator delegate
 project and epic coordinators as ordinary agent sessions. Start another baton only for a
@@ -198,7 +217,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   (`agr`) and howhard (`howhard`) on `PATH`. Run `gardenia host setup` or see the
   [quickstart](quickstart.md). The companion check precedes host selection,
   baton changes and tmux access even for `--host`, `--force-new` and reattachment.
-  Portfolio dispatch uses both installed skills from the project Git checkout.
+  Portfolio dispatch uses both installed skills from a participating project Git
+  checkout, and each worker is routed from the repository it edits.
   The agrein workflow skills remain optional. Portula stores its state separately.
   `--parent BATON` links a new or `--force-new` baton under a parent
   baton, refusing self-parenting and cycles across `parent_name` links, and `--role`
