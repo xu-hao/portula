@@ -283,6 +283,43 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   hook-discovered `pid` values survive updates and reparenting. Both JSON formats include
   each node's nullable `project`;
   `portula-org-v1` also includes the requested project filter (or `null`).
+- `portula org events [--baton NAME] [--project PROJECT] [--node NODE_ID] [--fiber FIBER_ID] [--since-seq N] [--limit K] [--violations] [--json]` —
+  read the append-only `ledger_events` stream strictly read-only without creating a
+  missing store or mutating a legacy database (missing or pre-ledger stores return
+  `events: []` and `head_seq: 0`). `--since-seq N` (integer `>= 0`) returns events
+  with `seq > N` ordered by `seq ASC`, while `head_seq` always reports the global
+  maximum sequence number in `ledger_events` (or `0` when empty). `--project PROJECT`
+  matches events belonging to nodes/fibers assigned to that project or carrying
+  `detail_json.project == PROJECT`; `--violations` keeps only `conformance = 'violation'`
+  events; `--limit K` (integer `>= 1`) applies after all filters. `--json` emits
+  `portula-ledger-v1` (`capture_root`, `state_root`, `head_seq`, `filters`, and `events`).
+  Text mode prints a readable stream showing sequence numbers, timestamps, event types,
+  triggers, transitions, conformance/anomaly codes, provenance (`/proc`, `env`,
+  `raw_agent_type`, `launch_origin`), and `step_wall_seconds`.
+- `portula org audit [--baton NAME] [--project PROJECT] [--generation N] [--json]` —
+  run a strictly read-only supervisory sensory audit without creating a missing store
+  or mutating any row (even when detecting dead PIDs). Scope filters `--baton`,
+  `--project`, and `--generation` (integer `>= 1`) consistently restrict nodes, events,
+  handoffs, and claims (`--project` matches nodes/events assigned to that project and
+  baton handoffs only for `source = 'baton'` nodes assigned to that project;
+  `--generation` matches rows with `baton_generation = N`, baton records/handoffs at
+  generation `N`, and claims/outcomes belonging to generation `N`, while preserving each
+  fiber's preceding host, role, tier, and status context when attributing scoped step
+  intervals). `--json` emits `portula-audit-v1` with three sections:
+  - `structure_residuals`: `total_events`, `allowed_events`, `violation_events`,
+    `violation_rate`, `by_anomaly_code`, and `stale_dead_pid` (`count` and `nodes`
+    listing scoped `active`/`waiting` nodes with non-null `pid` whose OS process is no
+    longer alive according to `process.is_pid_alive`, without modifying `org_nodes` or
+    appending events).
+  - `cost_residuals`: `active_seconds` and `waiting_seconds` aggregated from
+    `step_wall_seconds` across total, `by_tier`, `by_role`, and `by_host` (attributing
+    each interval to its prior/from state, role, tier, and host), `terminal_outcomes`
+    (`done`, `failed`, `released`, `total`), and `handoffs` (`total`, `low_credit`,
+    `low_credit_rate` = `low_credit / total` or `0.0` when zero, and `by_trigger`).
+  - `calibration_residuals`: `total_claims`, `scored_claims`, `pending_claims`, `cal`
+    (`mean |residual|`, `null` when zero scored claims), `bias` (`mean residual`,
+    `null` when zero scored claims), `flips`, and `flip_rate` (`0.0` when zero scored
+    claims).
 - `portula tui [--baton NAME] [--refresh-interval SECONDS]` — browse the org
   chart and the batons in an [interactive view](#interactive-view-portula-tui)
   that reads the store every `--refresh-interval` seconds (default `1`, any number
@@ -434,8 +471,11 @@ columns up.
   hex segments in `NODE` are compacted in table rows (keeping short human IDs intact)
   while `BATON` and `GEN` stay compact so `PROJECT` and `LABEL` receive the primary
   horizontal width budget from 80 columns up. As in `portula org`, only `active` and
-  `waiting` nodes and the ancestors that connect them are shown until history is turned
-  on, and projects stay pinned to their original birth order across host switches and
+  `waiting` non-`probe` nodes and the ancestors that connect them are shown until
+  probes (`P`) or history (`h`) are turned on, and a compact `!` prefix marks `STATE`
+  for any node whose current fiber has a `conformance = 'violation'` event or whose
+  `active`/`waiting` `pid` is no longer alive (preserving `PROJECT` and `LABEL` widths
+  from 80 columns up). Projects stay pinned to their original birth order across host switches and
   continuations (with depth-safe iterative traversal across arbitrarily deep history).
   The scrollable detail pane (`[` / `]` or mouse wheel) shows the full uncompacted node
   ID, role, status, source (`baton`, `hook`, or `cli`), project, baton, generation, PID,
@@ -451,8 +491,10 @@ columns up.
 | Key | Action |
 | --- | --- |
 | `v`, `Tab` | Switch between the org chart and the batons. |
-| `Enter` | Everything about the selected row, kept current while open: a node with its full ID, project, PID, ancestors, direct children, and baton; a baton with its whole handoff log, oldest first. |
-| `h` | Show or hide history: `done`, `failed`, and `released` nodes, and released batons. |
+| `Enter` | Everything about the selected row, kept current while open: a node with its full ID, project, PID (and dead-PID warning when stale), ancestors, direct children, baton, and chronological fiber timeline (`seq`, timestamp, transition, `/proc` vs `env` provenance, conformance/anomaly, `step_wall_seconds`); a baton with its whole handoff log, oldest first. |
+| `[`, `]` | Scroll the detail pane up or down. |
+| `h` | Show or hide history: `done`, `failed`, and `released` nodes (plus `probe` fibers), and released batons. |
+| `P` | Show or hide stateless `probe` fibers (`[probes]` appears in the header while enabled). |
 | `b` | Filter by baton (its subtree, as `portula org --baton`). |
 | `p` | Filter the org chart by project (choices rebuilt from the current store snapshot; keeps matching nodes and their connecting ancestors, as `portula org --project`). |
 | `f` | Filter by role; matching nodes of the org chart keep the ancestors that connect them. |

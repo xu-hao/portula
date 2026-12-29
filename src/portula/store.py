@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import hashlib
@@ -1590,6 +1590,106 @@ def _ledger_outcome_dict(row: sqlite3.Row) -> dict[str, object]:
     }
 
 
+def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _detail_project(detail_json: object) -> str | None:
+    if not isinstance(detail_json, str) or not detail_json:
+        return None
+    try:
+        parsed = json.loads(detail_json)
+    except ValueError:
+        return None
+    if isinstance(parsed, Mapping):
+        proj = parsed.get("project")
+        if isinstance(proj, str) and proj:
+            return proj
+    return None
+
+
+def _project_scope_from_org_nodes(
+    org_nodes: Sequence[Mapping[str, object]], norm_project: str
+) -> tuple[set[str], set[str]]:
+    """Return ``(node_ids, fiber_ids)`` directly assigned to *norm_project*."""
+    node_ids: set[str] = set()
+    fiber_ids: set[str] = set()
+    for node in org_nodes:
+        if node.get("project") == norm_project:
+            node_ids.add(str(node["node_id"]))
+            if node.get("fiber_id") is not None:
+                fiber_ids.add(str(node["fiber_id"]))
+    return node_ids, fiber_ids
+
+
+def _query_ledger_events_from_conn(
+    conn: sqlite3.Connection,
+    *,
+    fiber_id: str | None = None,
+    node_id: str | None = None,
+    baton: str | None = None,
+    project: str | None = None,
+    conformance: str | None = None,
+    anomaly_code: str | None = None,
+    since_seq: int | None = None,
+    limit: int | None = None,
+) -> tuple[int, list[dict[str, object]]]:
+    """Read ``(head_seq, events)`` from *conn* without mutating the database."""
+    if not _has_table(conn, "ledger_events"):
+        return 0, []
+    head_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS head_seq FROM ledger_events").fetchone()
+    head_seq = int(head_row["head_seq"]) if head_row is not None else 0
+
+    clauses: list[str] = []
+    params: list[object] = []
+    if fiber_id is not None:
+        clauses.append("fiber_id = ?")
+        params.append(fiber_id)
+    if node_id is not None:
+        clauses.append("node_id = ?")
+        params.append(node_id)
+    if baton is not None:
+        clauses.append("baton = ?")
+        params.append(baton)
+    if conformance is not None:
+        clauses.append("conformance = ?")
+        params.append(conformance)
+    if anomaly_code is not None:
+        clauses.append("anomaly_code = ?")
+        params.append(anomaly_code)
+    if since_seq is not None:
+        clauses.append("seq > ?")
+        params.append(since_seq)
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    limit_sql = ""
+    if limit is not None and project is None:
+        limit_sql = " LIMIT ?"
+        params.append(limit)
+    rows = conn.execute(
+        f"SELECT * FROM ledger_events {where}ORDER BY seq ASC{limit_sql}",
+        tuple(params),
+    ).fetchall()
+    events = [_ledger_event_dict(row) for row in rows]
+    if project is not None:
+        proj_nodes, proj_fibers = _project_scope_from_org_nodes(_org_rows(conn), project)
+        events = [
+            ev
+            for ev in events
+            if (ev.get("node_id") is not None and str(ev["node_id"]) in proj_nodes)
+            or str(ev["fiber_id"]) in proj_fibers
+            or _detail_project(ev.get("detail_json")) == project
+        ]
+        if limit is not None:
+            events = events[:limit]
+    return head_seq, events
+
+
 def read_snapshot_from_conn(conn: sqlite3.Connection | None) -> BatonSnapshot:
     """Load all sessions, coordinator batons, handoff-log rows, and org nodes from *conn*."""
     if conn is None:
@@ -1695,7 +1795,9 @@ class BatonStore:
         return self.roots.database_path
 
     @contextmanager
-    def _connect_readonly(self) -> Iterator[sqlite3.Connection | None]:
+    def _connect_readonly(
+        self, *, untouched: bool | None = None
+    ) -> Iterator[sqlite3.Connection | None]:
         def has_database() -> bool:
             _check_db_symlinks(self.db_path)
             if not self.db_path.exists():
@@ -1704,11 +1806,12 @@ class BatonStore:
                 raise PortulaError(f"store: expected a regular database file at {self.db_path}")
             return True
 
+        use_untouched = self._untouched if untouched is None else untouched
         with read_locked(self.roots, has_database) as database_exists:
             if not database_exists:
                 yield None
                 return
-            if self._untouched:
+            if use_untouched:
                 try:
                     with tempfile.TemporaryDirectory(prefix="portula-") as folder:
                         with self._open_readonly(
@@ -3890,51 +3993,135 @@ class BatonStore:
         fiber_id: str | None = None,
         node_id: str | None = None,
         baton: str | None = None,
+        project: str | None = None,
         conformance: str | None = None,
         anomaly_code: str | None = None,
+        since_seq: int | None = None,
         limit: int | None = None,
     ) -> list[dict[str, object]]:
         """Read ``ledger_events`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
-        with self._connect_readonly() as conn:
+        _head_seq, events = self.read_ledger_events_snapshot(
+            fiber_id=fiber_id,
+            node_id=node_id,
+            baton=baton,
+            project=project,
+            conformance=conformance,
+            anomaly_code=anomaly_code,
+            since_seq=since_seq,
+            limit=limit,
+        )
+        return events
+
+    def read_ledger_events_snapshot(
+        self,
+        *,
+        fiber_id: str | None = None,
+        node_id: str | None = None,
+        baton: str | None = None,
+        project: str | None = None,
+        conformance: str | None = None,
+        anomaly_code: str | None = None,
+        since_seq: int | None = None,
+        limit: int | None = None,
+    ) -> tuple[int, list[dict[str, object]]]:
+        """Read ``(head_seq, events)`` in one consistent strictly read-only transaction."""
+        norm_baton = normalize_baton_name(baton) if baton is not None else None
+        norm_project = normalize_project(project) if project is not None else None
+        if since_seq is not None and (
+            isinstance(since_seq, bool) or not isinstance(since_seq, int) or since_seq < 0
+        ):
+            raise PortulaError("ledger: since_seq must be an integer >= 0")
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+        ):
+            raise PortulaError("ledger: limit must be an integer >= 1")
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
-                return []
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_events'"
-            ).fetchone()
-            if has_table is None:
-                return []
-            clauses: list[str] = []
-            params: list[object] = []
-            if fiber_id is not None:
-                clauses.append("fiber_id = ?")
-                params.append(fiber_id)
-            if node_id is not None:
-                clauses.append("node_id = ?")
-                params.append(node_id)
-            if baton is not None:
-                clauses.append("baton = ?")
-                params.append(normalize_baton_name(baton))
-            if conformance is not None:
-                clauses.append("conformance = ?")
-                params.append(conformance)
-            if anomaly_code is not None:
-                clauses.append("anomaly_code = ?")
-                params.append(anomaly_code)
-            where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-            limit_sql = ""
-            if limit is not None:
-                if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-                    raise PortulaError("ledger: limit must be an integer >= 1")
-                limit_sql = f" LIMIT {limit}"
-            rows = conn.execute(
-                f"SELECT * FROM ledger_events {where}ORDER BY seq ASC{limit_sql}",
-                tuple(params),
-            ).fetchall()
-            return [_ledger_event_dict(row) for row in rows]
+                return 0, []
+            conn.execute("BEGIN")
+            try:
+                result = _query_ledger_events_from_conn(
+                    conn,
+                    fiber_id=fiber_id,
+                    node_id=node_id,
+                    baton=norm_baton,
+                    project=norm_project,
+                    conformance=conformance,
+                    anomaly_code=anomaly_code,
+                    since_seq=since_seq,
+                    limit=limit,
+                )
+                conn.commit()
+                return result
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def read_snapshot_with_events(self) -> tuple[BatonSnapshot, list[dict[str, object]]]:
+        """Read the store snapshot and ``ledger_events`` from one consistent read-only transaction."""
+        with self._connect_readonly(untouched=True) as conn:
+            if conn is None:
+                return read_snapshot_from_conn(None), []
+            conn.execute("BEGIN")
+            try:
+                snap = read_snapshot_from_conn(conn)
+                _head_seq, events = _query_ledger_events_from_conn(conn)
+                conn.commit()
+                return snap, events
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def read_audit_snapshot(self) -> dict[str, object]:
+        """Read snapshot, ledger events, claims, and outcomes in one consistent read-only transaction."""
+        with self._connect_readonly(untouched=True) as conn:
+            if conn is None:
+                return {
+                    "snapshot": read_snapshot_from_conn(None),
+                    "head_seq": 0,
+                    "events": [],
+                    "claims": [],
+                    "outcomes": [],
+                }
+            conn.execute("BEGIN")
+            try:
+                snap = read_snapshot_from_conn(conn)
+                head_seq, events = _query_ledger_events_from_conn(conn)
+                claims = (
+                    [
+                        _ledger_claim_dict(row)
+                        for row in conn.execute(
+                            "SELECT * FROM ledger_claims ORDER BY created_at ASC, claim_id ASC"
+                        ).fetchall()
+                    ]
+                    if _has_table(conn, "ledger_claims")
+                    else []
+                )
+                outcomes = (
+                    [
+                        _ledger_outcome_dict(row)
+                        for row in conn.execute(
+                            "SELECT * FROM ledger_outcomes ORDER BY retired_at ASC, claim_id ASC"
+                        ).fetchall()
+                    ]
+                    if _has_table(conn, "ledger_outcomes")
+                    else []
+                )
+                conn.commit()
+                return {
+                    "snapshot": snap,
+                    "head_seq": head_seq,
+                    "events": events,
+                    "claims": claims,
+                    "outcomes": outcomes,
+                }
+            except BaseException:
+                conn.rollback()
+                raise
 
     def list_policy_epochs(self) -> list[dict[str, object]]:
         """Read ``policy_epochs`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return []
             has_table = conn.execute(
@@ -3952,7 +4139,7 @@ class BatonStore:
         node_id: str | None = None,
     ) -> list[dict[str, object]]:
         """Read ``ledger_claims`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return []
             has_table = conn.execute(
@@ -3982,7 +4169,7 @@ class BatonStore:
         node_id: str | None = None,
     ) -> list[dict[str, object]]:
         """Read ``ledger_outcomes`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return []
             has_table = conn.execute(
@@ -4048,7 +4235,9 @@ class BatonStore:
             else f"clm-{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}"
         )
         timestamp = utc_now(now)
-        detail_json = json.dumps(dict(detail), sort_keys=True) if detail is not None else None
+        raw_detail = dict(detail) if detail is not None else None
+        if raw_detail is not None:
+            json.dumps(raw_detail)
 
         with self.write_transaction() as conn:
             eff_fiber_id = fiber_id
@@ -4080,6 +4269,21 @@ class BatonStore:
                     norm_role = str(row["role"])
                 if norm_host is None and row["host"] is not None:
                     norm_host = str(row["host"])
+                if (
+                    row["source"] == "baton"
+                    and row["baton"] is not None
+                    and (raw_detail is None or "baton_generation" not in raw_detail)
+                ):
+                    baton_row = conn.execute(
+                        "SELECT generation, status FROM coordinator_baton WHERE name = ?",
+                        (str(row["baton"]),),
+                    ).fetchone()
+                    if baton_row is not None and baton_row["status"] != "released":
+                        if raw_detail is None:
+                            raw_detail = {}
+                        raw_detail["baton_generation"] = int(baton_row["generation"])
+
+            detail_json = json.dumps(raw_detail, sort_keys=True) if raw_detail is not None else None
 
             conn.execute(
                 """

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
 from html import escape as escape_html
+import json
 import uuid
 
+from . import process
 from .coord import _HOST_SESSION_ENV_VARS
-from .store import BatonSnapshot, BatonStore
+from .ledger import TERMINAL_ORG_STATUSES, role_tier
+from .store import BatonSnapshot, BatonStore, _detail_project, _project_scope_from_org_nodes
 from .validation import (
     ORG_NODE_STATUSES,
     ORG_REGISTER_FIBER_KINDS,
@@ -18,6 +21,7 @@ from .validation import (
     has_control_chars,
     normalize_baton_name,
     normalize_fiber_kind,
+    normalize_generation,
     normalize_host,
     normalize_identifier,
     normalize_label,
@@ -834,11 +838,632 @@ def format_org_node_result_text(result: Mapping[str, object]) -> str:
     return " ".join(bits) + "\n"
 
 
+def _format_step_seconds(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return f"{float(value):g}s"
+
+
+def build_org_events_view(
+    store: BatonStore,
+    *,
+    baton: str | None = None,
+    project: str | None = None,
+    node_id: str | None = None,
+    fiber_id: str | None = None,
+    since_seq: int | None = None,
+    limit: int | None = None,
+    violations: bool = False,
+) -> dict[str, object]:
+    """Build a strictly read-only ``portula-ledger-v1`` event stream view from *store*."""
+    norm_baton = normalize_baton_name(baton, field="--baton") if baton is not None else None
+    norm_project = normalize_project(project, field="--project") if project is not None else None
+    norm_node = normalize_node_id(node_id, field="--node") if node_id is not None else None
+    norm_fiber = normalize_node_id(fiber_id, field="--fiber", max_len=128) if fiber_id is not None else None
+    if since_seq is not None and (
+        isinstance(since_seq, bool) or not isinstance(since_seq, int) or since_seq < 0
+    ):
+        raise PortulaError("--since-seq: expected an integer >= 0")
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+    ):
+        raise PortulaError("--limit: expected an integer >= 1")
+
+    head_seq, events = store.read_ledger_events_snapshot(
+        baton=norm_baton,
+        project=norm_project,
+        node_id=norm_node,
+        fiber_id=norm_fiber,
+        conformance="violation" if violations else None,
+        since_seq=since_seq,
+        limit=limit,
+    )
+    return {
+        "format": "portula-ledger-v1",
+        "capture_root": str(store.roots.capture_root),
+        "state_root": str(store.roots.state_root),
+        "head_seq": head_seq,
+        "filters": {
+            "baton": norm_baton,
+            "project": norm_project,
+            "node": norm_node,
+            "fiber": norm_fiber,
+            "since_seq": since_seq,
+            "limit": limit,
+            "violations": bool(violations),
+        },
+        "events": events,
+    }
+
+
+def render_org_events(view: Mapping[str, object]) -> str:
+    """Render a readable text stream for ``portula org events``."""
+    events = view["events"]
+    head_seq = int(view["head_seq"])  # type: ignore[arg-type]
+    assert isinstance(events, list)
+    if not events:
+        if head_seq == 0:
+            return "(no ledger events)\n"
+        return f"head_seq={head_seq} shown=0\n(no matching ledger events)\n"
+
+    lines = [f"head_seq={head_seq} shown={len(events)}"]
+    for ev in events:
+        assert isinstance(ev, Mapping)
+        node_display = ev.get("node_id") if ev.get("node_id") is not None else "—"
+        bits = [
+            f"#{ev['seq']}",
+            str(ev["recorded_at"]),
+            str(ev["event_type"]),
+            f"trigger={ev['trigger']}",
+            f"fiber={ev['fiber_id']}",
+            f"node={node_display}",
+        ]
+        if ev.get("from_status") is not None or ev.get("to_status") is not None:
+            from_st = ev.get("from_status") if ev.get("from_status") is not None else "—"
+            to_st = ev.get("to_status") if ev.get("to_status") is not None else "—"
+            bits.append(f"status={from_st}->{to_st}")
+        if ev.get("to_role") is not None:
+            bits.append(f"role={ev['to_role']}")
+        if ev.get("tier") is not None:
+            bits.append(f"tier={ev['tier']}")
+        if ev.get("conformance") == "violation":
+            code = ev.get("anomaly_code") or "unknown"
+            bits.append(f"[VIOLATION:{code}]")
+        else:
+            bits.append("allowed")
+        if ev.get("proc_ancestor_node_id") is not None:
+            bits.append(f"proc={ev['proc_ancestor_node_id']}")
+        if ev.get("env_claimed_parent_id") is not None or ev.get("env_claimed_role") is not None:
+            env_p = ev.get("env_claimed_parent_id") if ev.get("env_claimed_parent_id") is not None else "—"
+            env_r = ev.get("env_claimed_role") if ev.get("env_claimed_role") is not None else "—"
+            bits.append(f"env={env_p}:{env_r}")
+        if ev.get("raw_agent_type") is not None:
+            bits.append(f"raw_agent_type={ev['raw_agent_type']}")
+        if ev.get("launch_origin") is not None:
+            bits.append(f"origin={ev['launch_origin']}")
+        wall = _format_step_seconds(ev.get("step_wall_seconds"))
+        if wall is not None:
+            bits.append(f"wall={wall}")
+        lines.append(" ".join(bits))
+    return "\n".join(lines) + "\n"
+
+
+def _add_duration_bucket(
+    buckets: dict[str, dict[str, float]], key: str, field: str, seconds: float
+) -> None:
+    entry = buckets.setdefault(key, {"active_seconds": 0.0, "waiting_seconds": 0.0})
+    entry[field] += seconds
+
+
+def _parse_detail_dict(detail_json: object) -> Mapping[str, object] | None:
+    if not isinstance(detail_json, str) or not detail_json:
+        return None
+    try:
+        parsed = json.loads(detail_json)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _detail_from_host(detail_json: object) -> str | None:
+    parsed = _parse_detail_dict(detail_json)
+    if parsed is None:
+        return None
+    for key in ("from_host", "previous_host"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _detail_baton_generation(detail_json: object) -> int | None:
+    parsed = _parse_detail_dict(detail_json)
+    if parsed is None:
+        return None
+    gen = parsed.get("baton_generation")
+    if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1:
+        return gen
+    return None
+
+
+def _safe_parse_utc(value: object) -> datetime | None:
+    try:
+        return parse_iso_datetime(value)
+    except PortulaError:
+        return None
+
+
+def _build_fiber_generation_windows(
+    all_events: Sequence[Mapping[str, object]],
+) -> tuple[dict[str, list[tuple[datetime, int]]], set[str]]:
+    """Build ordered ``(start_utc, generation)`` transition windows per ``fiber_id``."""
+    windows: dict[str, list[tuple[datetime, int]]] = {}
+    first_is_backfill: set[str] = set()
+    seen_fibers: set[str] = set()
+    for ev in all_events:
+        fid = str(ev["fiber_id"])
+        if fid not in seen_fibers:
+            seen_fibers.add(fid)
+            if ev.get("event_type") == "genesis.backfill":
+                first_is_backfill.add(fid)
+        gen = ev.get("baton_generation")
+        if not (isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1):
+            continue
+        ts = _safe_parse_utc(ev.get("recorded_at"))
+        if ts is None:
+            continue
+        entries = windows.setdefault(fid, [])
+        if not entries or entries[-1][1] != gen:
+            entries.append((ts, gen))
+    return windows, first_is_backfill
+
+
+def _claim_baton_generation(
+    claim: Mapping[str, object],
+    fiber_windows: Mapping[str, list[tuple[datetime, int]]],
+    first_is_backfill: set[str],
+) -> int | None:
+    """Resolve the baton generation *claim* belongs to, or ``None`` if unattributed."""
+    explicit = _detail_baton_generation(claim.get("detail_json"))
+    if explicit is not None:
+        return explicit
+    fid = str(claim["fiber_id"])
+    entries = fiber_windows.get(fid)
+    if not entries:
+        return None
+    created_at = _safe_parse_utc(claim.get("created_at"))
+    if created_at is None:
+        return None
+    resolved: int | None = None
+    for start_ts, gen in entries:
+        if start_ts <= created_at:
+            resolved = gen
+        else:
+            break
+    if resolved is None and fid in first_is_backfill:
+        return entries[0][1]
+    return resolved
+
+
+def build_org_audit(
+    store: BatonStore,
+    *,
+    baton: str | None = None,
+    project: str | None = None,
+    generation: int | None = None,
+) -> dict[str, object]:
+    """Build a strictly read-only ``portula-audit-v1`` sensory audit summary from *store*."""
+    norm_baton = normalize_baton_name(baton, field="--baton") if baton is not None else None
+    norm_project = normalize_project(project, field="--project") if project is not None else None
+    norm_generation = (
+        normalize_generation(generation, field="--generation")
+        if generation is not None
+        else None
+    )
+
+    bundle = store.read_audit_snapshot()
+    snap = bundle["snapshot"]
+    all_events = bundle["events"]
+    all_claims = bundle["claims"]
+    all_outcomes = bundle["outcomes"]
+    assert isinstance(snap, BatonSnapshot)
+    assert isinstance(all_events, list)
+    assert isinstance(all_claims, list)
+    assert isinstance(all_outcomes, list)
+
+    all_nodes = {str(n["node_id"]): n for n in snap.org_nodes}
+    baton_gens = {str(b["name"]): int(b["generation"]) for b in snap.coordinator_batons}
+    proj_node_ids: set[str] = set()
+    proj_fiber_ids: set[str] = set()
+    if norm_project is not None:
+        proj_node_ids, proj_fiber_ids = _project_scope_from_org_nodes(snap.org_nodes, norm_project)
+
+    # Scope org_nodes first without generation to determine project-owned batons consistently.
+    base_nodes: list[dict[str, object]] = []
+    for node in snap.org_nodes:
+        nid = str(node["node_id"])
+        if norm_baton is not None and node.get("baton") != norm_baton and nid != f"baton:{norm_baton}":
+            continue
+        if norm_project is not None and nid not in proj_node_ids:
+            continue
+        base_nodes.append(node)
+
+    if norm_project is not None:
+        scoped_baton_names = {
+            str(n["baton"])
+            for n in base_nodes
+            if n.get("source") == "baton" and n.get("baton") is not None
+        }
+    elif norm_baton is not None:
+        scoped_baton_names = {norm_baton}
+    else:
+        scoped_baton_names = {str(b["name"]) for b in snap.coordinator_batons} | {
+            str(h["name"]) for h in snap.handoffs
+        }
+
+    if norm_generation is not None:
+        scoped_nodes = [
+            node
+            for node in base_nodes
+            if node.get("source") == "baton"
+            and node.get("baton") is not None
+            and baton_gens.get(str(node["baton"])) == norm_generation
+        ]
+    else:
+        scoped_nodes = base_nodes
+
+    scoped_events: list[dict[str, object]] = []
+    for ev in all_events:
+        if norm_baton is not None and ev.get("baton") != norm_baton:
+            continue
+        if norm_project is not None:
+            nid = ev.get("node_id")
+            if not (
+                (nid is not None and str(nid) in proj_node_ids)
+                or str(ev["fiber_id"]) in proj_fiber_ids
+                or _detail_project(ev.get("detail_json")) == norm_project
+            ):
+                continue
+        if norm_generation is not None and ev.get("baton_generation") != norm_generation:
+            continue
+        scoped_events.append(ev)
+
+    scoped_handoffs = [
+        h
+        for h in snap.handoffs
+        if str(h["name"]) in scoped_baton_names
+        and (norm_generation is None or h.get("generation") == norm_generation)
+    ]
+
+    scoped_node_ids = {str(n["node_id"]) for n in scoped_nodes} | {
+        str(e["node_id"]) for e in scoped_events if e.get("node_id") is not None
+    }
+    scoped_fiber_ids = {
+        str(n["fiber_id"]) for n in scoped_nodes if n.get("fiber_id") is not None
+    } | {str(e["fiber_id"]) for e in scoped_events if e.get("fiber_id") is not None}
+
+    has_any_filter = (
+        norm_baton is not None or norm_project is not None or norm_generation is not None
+    )
+    if not has_any_filter:
+        scoped_claims = list(all_claims)
+    else:
+        fiber_windows: dict[str, list[tuple[datetime, int]]] = {}
+        first_is_backfill: set[str] = set()
+        if norm_generation is not None:
+            fiber_windows, first_is_backfill = _build_fiber_generation_windows(all_events)
+        scoped_claims = []
+        for claim in all_claims:
+            cid_node = claim.get("node_id")
+            cid_fiber = str(claim["fiber_id"])
+            if norm_project is not None:
+                c_proj = claim.get("project")
+                if c_proj is not None:
+                    if c_proj != norm_project:
+                        continue
+                elif not (
+                    (cid_node is not None and str(cid_node) in proj_node_ids)
+                    or cid_fiber in proj_fiber_ids
+                ):
+                    continue
+            if norm_baton is not None or norm_generation is not None:
+                if not (
+                    (cid_node is not None and str(cid_node) in scoped_node_ids)
+                    or cid_fiber in scoped_fiber_ids
+                ):
+                    continue
+            if norm_generation is not None:
+                if (
+                    _claim_baton_generation(claim, fiber_windows, first_is_backfill)
+                    != norm_generation
+                ):
+                    continue
+            scoped_claims.append(claim)
+
+    scoped_claim_ids = {str(c["claim_id"]) for c in scoped_claims}
+    scoped_outcomes = [o for o in all_outcomes if str(o["claim_id"]) in scoped_claim_ids]
+
+    # 1. Structure residuals.
+    total_events = len(scoped_events)
+    allowed_events = sum(1 for ev in scoped_events if ev.get("conformance") == "allowed")
+    violation_events = sum(1 for ev in scoped_events if ev.get("conformance") == "violation")
+    by_anomaly_code: dict[str, int] = {}
+    for ev in scoped_events:
+        if ev.get("conformance") == "violation" and ev.get("anomaly_code") is not None:
+            code = str(ev["anomaly_code"])
+            by_anomaly_code[code] = by_anomaly_code.get(code, 0) + 1
+
+    dead_pid_nodes: list[dict[str, object]] = []
+    for node in sorted(scoped_nodes, key=lambda n: str(n["node_id"])):
+        raw_pid = node.get("pid")
+        if node.get("status") not in ("active", "waiting"):
+            continue
+        if type(raw_pid) is not int or raw_pid < 1:
+            continue
+        if not process.is_pid_alive(raw_pid):
+            dead_pid_nodes.append(
+                {
+                    "node_id": node["node_id"],
+                    "fiber_id": node.get("fiber_id"),
+                    "pid": raw_pid,
+                    "status": node["status"],
+                    "role": node["role"],
+                    "host": node.get("host"),
+                    "label": node.get("label"),
+                    "project": node.get("project"),
+                }
+            )
+
+    # 2. Cost residuals.
+    # Walk unfiltered per-fiber history first so filtered views (such as --generation) preserve
+    # the preceding status, role, tier, and host before attributing scoped step intervals.
+    scoped_event_seqs = {int(ev["seq"]) for ev in scoped_events}
+    events_by_fiber: dict[str, list[dict[str, object]]] = {}
+    for ev in all_events:
+        events_by_fiber.setdefault(str(ev["fiber_id"]), []).append(ev)
+
+    total_active_seconds = 0.0
+    total_waiting_seconds = 0.0
+    by_tier: dict[str, dict[str, float]] = {}
+    by_role: dict[str, dict[str, float]] = {}
+    by_host: dict[str, dict[str, float]] = {}
+    for fiber_events in events_by_fiber.values():
+        prev_status: str | None = None
+        prev_role: str | None = None
+        prev_tier: int | None = None
+        prev_host: str | None = None
+        for ev in fiber_events:
+            raw_step = ev.get("step_wall_seconds")
+            node = all_nodes.get(str(ev["node_id"])) if ev.get("node_id") is not None else None
+            if (
+                int(ev["seq"]) in scoped_event_seqs
+                and isinstance(raw_step, (int, float))
+                and not isinstance(raw_step, bool)
+                and raw_step >= 0.0
+            ):
+                effective_from = (
+                    ev.get("from_status") if ev.get("from_status") is not None else prev_status
+                )
+                if effective_from in ("active", "waiting"):
+                    step = float(raw_step)
+                    bucket_field = (
+                        "active_seconds" if effective_from == "active" else "waiting_seconds"
+                    )
+                    if effective_from == "active":
+                        total_active_seconds += step
+                    else:
+                        total_waiting_seconds += step
+                    eff_role = (
+                        ev.get("from_role")
+                        or prev_role
+                        or ev.get("to_role")
+                        or (node.get("role") if node is not None else None)
+                    )
+                    eff_kind = str(
+                        ev.get("fiber_kind")
+                        or (node.get("fiber_kind") if node is not None else "delegated")
+                    )
+                    if ev.get("from_role") is not None:
+                        eff_tier = role_tier(str(ev["from_role"]), fiber_kind=eff_kind)
+                    elif prev_tier is not None:
+                        eff_tier = prev_tier
+                    else:
+                        eff_tier = role_tier(
+                            str(eff_role) if eff_role is not None else None, fiber_kind=eff_kind
+                        )
+                    if eff_tier is None and ev.get("tier") is not None:
+                        eff_tier = int(ev["tier"])
+                    eff_host = (
+                        prev_host
+                        or _detail_from_host(ev.get("detail_json"))
+                        or ev.get("host")
+                        or (node.get("host") if node is not None else None)
+                    )
+                    _add_duration_bucket(
+                        by_tier, str(eff_tier) if eff_tier is not None else "unknown", bucket_field, step
+                    )
+                    _add_duration_bucket(
+                        by_role, str(eff_role) if eff_role is not None else "unknown", bucket_field, step
+                    )
+                    _add_duration_bucket(
+                        by_host, str(eff_host) if eff_host is not None else "unknown", bucket_field, step
+                    )
+            if ev.get("to_status") is not None:
+                prev_status = str(ev["to_status"])
+            if ev.get("to_role") is not None:
+                prev_role = str(ev["to_role"])
+            if ev.get("tier") is not None:
+                prev_tier = int(ev["tier"])
+            elif prev_role is not None:
+                prev_tier = role_tier(
+                    prev_role, fiber_kind=str(ev.get("fiber_kind") or "delegated")
+                )
+            if ev.get("host") is not None:
+                prev_host = str(ev["host"])
+
+    terminal_counts = {st: 0 for st in ("done", "failed", "released")}
+    for node in scoped_nodes:
+        st = str(node["status"])
+        if st in TERMINAL_ORG_STATUSES:
+            terminal_counts[st] += 1
+
+    by_trigger: dict[str, int] = {}
+    for h in scoped_handoffs:
+        trig = str(h.get("trigger") or "unknown")
+        by_trigger[trig] = by_trigger.get(trig, 0) + 1
+    total_handoffs = len(scoped_handoffs)
+    low_credit_handoffs = by_trigger.get("low-credit", 0)
+
+    # 3. Calibration residuals.
+    total_claims = len(scoped_claims)
+    scored_claims = len(scoped_outcomes)
+    pending_claims = total_claims - scored_claims
+    if scored_claims > 0:
+        cal = sum(float(o["calibration_error"]) for o in scoped_outcomes) / scored_claims
+        bias = sum(float(o["residual"]) for o in scoped_outcomes) / scored_claims
+        flips = sum(int(o["flip"]) for o in scoped_outcomes)
+        flip_rate = flips / scored_claims
+    else:
+        cal = None
+        bias = None
+        flips = 0
+        flip_rate = 0.0
+
+    return {
+        "format": "portula-audit-v1",
+        "capture_root": str(store.roots.capture_root),
+        "state_root": str(store.roots.state_root),
+        "filters": {
+            "baton": norm_baton,
+            "project": norm_project,
+            "generation": norm_generation,
+        },
+        "structure_residuals": {
+            "total_events": total_events,
+            "allowed_events": allowed_events,
+            "violation_events": violation_events,
+            "violation_rate": (violation_events / total_events) if total_events > 0 else 0.0,
+            "by_anomaly_code": dict(sorted(by_anomaly_code.items())),
+            "stale_dead_pid": {
+                "count": len(dead_pid_nodes),
+                "nodes": dead_pid_nodes,
+            },
+        },
+        "cost_residuals": {
+            "active_seconds": total_active_seconds,
+            "waiting_seconds": total_waiting_seconds,
+            "by_tier": dict(sorted(by_tier.items())),
+            "by_role": dict(sorted(by_role.items())),
+            "by_host": dict(sorted(by_host.items())),
+            "terminal_outcomes": {
+                **terminal_counts,
+                "total": sum(terminal_counts.values()),
+            },
+            "handoffs": {
+                "total": total_handoffs,
+                "low_credit": low_credit_handoffs,
+                "low_credit_rate": (low_credit_handoffs / total_handoffs) if total_handoffs > 0 else 0.0,
+                "by_trigger": dict(sorted(by_trigger.items())),
+            },
+        },
+        "calibration_residuals": {
+            "total_claims": total_claims,
+            "scored_claims": scored_claims,
+            "pending_claims": pending_claims,
+            "cal": cal,
+            "bias": bias,
+            "flips": flips,
+            "flip_rate": flip_rate,
+        },
+    }
+
+
+def _format_duration_breakdown(label: str, buckets: Mapping[str, Mapping[str, float]]) -> str:
+    if not buckets:
+        return f"  {label}: (none)"
+    parts = [
+        f"{key}(active={vals['active_seconds']:g}s,waiting={vals['waiting_seconds']:g}s)"
+        for key, vals in buckets.items()
+    ]
+    return f"  {label}: " + " ".join(parts)
+
+
+def render_org_audit(audit: Mapping[str, object]) -> str:
+    """Render a scannable text summary for ``portula org audit``."""
+    struct = audit["structure_residuals"]
+    cost = audit["cost_residuals"]
+    cal = audit["calibration_residuals"]
+    assert isinstance(struct, Mapping) and isinstance(cost, Mapping) and isinstance(cal, Mapping)
+
+    anomalies = struct["by_anomaly_code"]
+    stale = struct["stale_dead_pid"]
+    term = cost["terminal_outcomes"]
+    handoffs = cost["handoffs"]
+    assert (
+        isinstance(anomalies, Mapping)
+        and isinstance(stale, Mapping)
+        and isinstance(term, Mapping)
+        and isinstance(handoffs, Mapping)
+    )
+    anomaly_str = ", ".join(f"{k}={v}" for k, v in anomalies.items()) if anomalies else "(none)"
+    lines = [
+        "portula org audit",
+        (
+            f"structure_residuals: total={struct['total_events']} allowed={struct['allowed_events']} "
+            f"violation={struct['violation_events']} rate={float(struct['violation_rate']) * 100:.1f}%"
+        ),
+        f"  anomalies: {anomaly_str}",
+        f"  stale_dead_pid: {stale['count']}",
+    ]
+    dead_nodes = stale["nodes"]
+    assert isinstance(dead_nodes, list)
+    for node in dead_nodes:
+        assert isinstance(node, Mapping)
+        bits = [
+            f"    {node['node_id']}",
+            f"pid={node['pid']}",
+            f"status={node['status']}",
+            f"role={node['role']}",
+        ]
+        if node.get("host") is not None:
+            bits.append(f"host={node['host']}")
+        if node.get("project") is not None:
+            bits.append(f"project={node['project']}")
+        if node.get("label"):
+            bits.append(f'label="{_clean_single_line(node["label"])}"')
+        lines.append(" ".join(bits))
+
+    lines.append(
+        f"cost_residuals: active={float(cost['active_seconds']):g}s waiting={float(cost['waiting_seconds']):g}s"
+    )
+    lines.append(_format_duration_breakdown("by_tier", cost["by_tier"]))  # type: ignore[arg-type]
+    lines.append(_format_duration_breakdown("by_role", cost["by_role"]))  # type: ignore[arg-type]
+    lines.append(_format_duration_breakdown("by_host", cost["by_host"]))  # type: ignore[arg-type]
+    lines.append(
+        f"  terminal_outcomes: done={term['done']} failed={term['failed']} "
+        f"released={term['released']} (total={term['total']})"
+    )
+    lines.append(
+        f"  handoffs: total={handoffs['total']} low_credit={handoffs['low_credit']} "
+        f"rate={float(handoffs['low_credit_rate']) * 100:.1f}%"
+    )
+    cal_str = "—" if cal["cal"] is None else f"{float(cal['cal']):.4f}"
+    bias_str = "—" if cal["bias"] is None else f"{float(cal['bias']):+.4f}"
+    lines.append(
+        f"calibration_residuals: scored={cal['scored_claims']} pending={cal['pending_claims']} "
+        f"cal={cal_str} bias={bias_str} flips={cal['flips']} "
+        f"(rate={float(cal['flip_rate']) * 100:.1f}%)"
+    )
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     "DEFAULT_MOBILE_WIDTH",
     "MIN_MOBILE_WIDTH",
     "MOBILE_ROLE_SHORT",
     "STATUS_GLYPHS",
+    "build_org_audit",
+    "build_org_events_view",
     "build_org_view",
     "escape_mermaid_text",
     "format_age",
@@ -846,6 +1471,8 @@ __all__ = [
     "org_done",
     "org_register",
     "org_update",
+    "render_org_audit",
+    "render_org_events",
     "render_org_markdown",
     "render_org_mermaid",
     "render_org_mobile",

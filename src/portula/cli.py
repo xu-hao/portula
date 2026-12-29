@@ -29,11 +29,15 @@ from .coord import (
 from .files import refuse_symlink
 from .hooks import HOOK_EVENTS, run_hook
 from .org import (
+    build_org_audit,
+    build_org_events_view,
     build_org_view,
     format_org_node_result_text,
     org_done,
     org_register,
     org_update,
+    render_org_audit,
+    render_org_events,
     render_org_markdown,
     render_org_mermaid,
     render_org_mobile,
@@ -447,6 +451,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also finish active and waiting non-baton descendant nodes in this subtree.",
     )
 
+    org_events_parser = org_sub.add_parser(
+        "events",
+        parents=[common],
+        help="Read the append-only causal ledger event stream without modifying the store.",
+    )
+    org_events_parser.add_argument("--baton", default=None, help="Filter by baton name.")
+    org_events_parser.add_argument("--project", default=None, metavar="PROJECT", help="Filter by project.")
+    org_events_parser.add_argument("--node", dest="node_id", default=None, metavar="NODE_ID", help="Filter by node ID.")
+    org_events_parser.add_argument("--fiber", dest="fiber_id", default=None, metavar="FIBER_ID", help="Filter by fiber ID.")
+    org_events_parser.add_argument(
+        "--since-seq", dest="since_seq", type=int, default=None, metavar="N",
+        help="Return events strictly after sequence number N (non-negative integer).",
+    )
+    org_events_parser.add_argument(
+        "--limit", dest="limit", type=int, default=None, metavar="K",
+        help="Return at most K matching events (integer >= 1).",
+    )
+    org_events_parser.add_argument(
+        "--violations", action="store_true", default=False,
+        help="Include only events with conformance = 'violation'.",
+    )
+
+    org_audit_parser = org_sub.add_parser(
+        "audit",
+        parents=[common],
+        help="Summarize structure, cost, and calibration residuals without modifying the store.",
+    )
+    org_audit_parser.add_argument("--baton", default=None, help="Scope audit to this baton.")
+    org_audit_parser.add_argument("--project", default=None, metavar="PROJECT", help="Scope audit to this project.")
+    org_audit_parser.add_argument(
+        "--generation", dest="generation", type=int, default=None, metavar="N",
+        help="Scope audit to baton generation N (integer >= 1).",
+    )
+
     # portula tui
     tui_parser = subparsers.add_parser(
         "tui",
@@ -743,7 +781,11 @@ def main(
             state_dir=args.state_dir,
             env=env_map,
         )
-        store = BatonStore(config.roots, coord=config.coord)
+        untouched = (
+            args.command == "tui"
+            or (args.command == "org" and args.org_command in ("events", "audit"))
+        )
+        store = BatonStore(config.roots, untouched=untouched, coord=config.coord)
         notices: list[str] = []
         if args.command in ("status", "coord", "attach", "handoff"):
             notices.extend(old_store_notices(config, env=env_map))
@@ -854,6 +896,36 @@ def main(
                     _write_json(out_stream, done_result)
                 else:
                     out_stream.write(format_org_node_result_text(done_result))
+                return 0
+
+            if subcmd == "events":
+                events_view = build_org_events_view(
+                    store,
+                    baton=args.baton,
+                    project=args.project,
+                    node_id=args.node_id,
+                    fiber_id=args.fiber_id,
+                    since_seq=args.since_seq,
+                    limit=args.limit,
+                    violations=bool(args.violations),
+                )
+                if args.as_json:
+                    _write_json(out_stream, events_view)
+                else:
+                    out_stream.write(render_org_events(events_view))
+                return 0
+
+            if subcmd == "audit":
+                audit_view = build_org_audit(
+                    store,
+                    baton=args.baton,
+                    project=args.project,
+                    generation=args.generation,
+                )
+                if args.as_json:
+                    _write_json(out_stream, audit_view)
+                else:
+                    out_stream.write(render_org_audit(audit_view))
                 return 0
 
             raise PortulaError(f"unhandled org subcommand: {subcmd}")
