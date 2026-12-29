@@ -99,6 +99,12 @@ def _make_org_tree_parent() -> argparse.ArgumentParser:
         help="Scope the org hierarchy to this baton's subtree.",
     )
     parent.add_argument(
+        "--project",
+        default=argparse.SUPPRESS,
+        metavar="PROJECT",
+        help="Filter by project, keeping connecting ancestors within the baton scope.",
+    )
+    parent.add_argument(
         "--all",
         dest="include_all",
         action="store_true",
@@ -314,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     org_parser.set_defaults(
         org_command=None,
         baton=None,
+        project=None,
         include_all=False,
         org_format=None,
         width=None,
@@ -355,6 +362,12 @@ def build_parser() -> argparse.ArgumentParser:
     org_register_parser.add_argument("--pid", type=int, default=None, metavar="PID", help="OS process ID.")
     org_register_parser.add_argument("--label", default=None, metavar="TEXT", help="Human-readable task or ticket label.")
     org_register_parser.add_argument(
+        "--project",
+        default=argparse.SUPPRESS,
+        metavar="PROJECT",
+        help="Project identifier (default: PORTULA_PROJECT, else inherit the parent's project).",
+    )
+    org_register_parser.add_argument(
         "--status",
         choices=ORG_NODE_STATUSES,
         default="active",
@@ -364,7 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
     org_update_parser = org_sub.add_parser(
         "update",
         parents=[common],
-        help="Update status, label, parent, role, or baton on an existing org node.",
+        help="Update status, label, parent, role, baton, or project on an existing org node.",
     )
     org_update_parser.add_argument("node_id", metavar="NODE_ID", help="Existing org node ID to update.")
     org_update_parser.add_argument("--status", choices=ORG_NODE_STATUSES, default=None, help="Updated node status.")
@@ -389,6 +402,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="baton",
         default=argparse.SUPPRESS,
         help="Updated baton name.",
+    )
+    org_project_group = org_update_parser.add_mutually_exclusive_group()
+    org_project_group.add_argument(
+        "--project", default=argparse.SUPPRESS, metavar="PROJECT", help="Updated project identifier.",
+    )
+    org_project_group.add_argument(
+        "--clear-project", action="store_true", help="Clear this node's project assignment.",
     )
 
     org_done_parser = org_sub.add_parser(
@@ -744,6 +764,7 @@ def main(
                 view = build_org_view(
                     store,
                     baton=args.baton,
+                    project=args.project,
                     include_all=bool(args.include_all),
                     now=args.now,
                 )
@@ -766,6 +787,7 @@ def main(
                     node_id=args.node_id,
                     parent_node_id=args.parent_node_id,
                     baton=args.baton,
+                    project=args.project,
                     host=args.host,
                     session_id=args.session_id,
                     agent_id=args.agent_id,
@@ -791,6 +813,8 @@ def main(
                     clear_parent=args.clear_parent,
                     role=args.role,
                     baton=args.baton,
+                    project=args.project,
+                    clear_project=args.clear_project,
                     now=args.now,
                 )
                 if args.as_json:

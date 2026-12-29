@@ -34,6 +34,7 @@ from .validation import (
     normalize_org_source,
     normalize_org_status,
     normalize_pid,
+    normalize_project,
     normalize_prompt,
     normalize_reason,
     normalize_role,
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS org_nodes (
     node_id TEXT PRIMARY KEY,
     parent_node_id TEXT,
     baton TEXT,
+    project TEXT,
     role TEXT NOT NULL CHECK (role IN (
         'portfolio-coordinator', 'project-coordinator', 'epic-coordinator',
         'leaf-worker', 'reviewer'
@@ -119,6 +121,9 @@ CREATE INDEX IF NOT EXISTS idx_org_nodes_baton
 
 CREATE INDEX IF NOT EXISTS idx_org_nodes_parent
     ON org_nodes (parent_node_id);
+
+CREATE INDEX IF NOT EXISTS idx_org_nodes_project
+    ON org_nodes (project);
 """
 
 
@@ -232,7 +237,12 @@ def _create_schema(conn: sqlite3.Connection) -> None:
 
 
 def _prepare_schema(conn: sqlite3.Connection) -> None:
-    """Create missing tables, and rebuild those that 0.1.0 or 0.2.0 created, keeping every row."""
+    """Upgrade tables in this write transaction, keeping every existing row."""
+    org_columns = _columns(conn, "org_nodes")
+    if "baton" in org_columns and "project" not in org_columns:
+        # Add the column before _create_schema attempts to index it. Older
+        # workstream-named tables receive it when they are rebuilt below.
+        conn.execute("ALTER TABLE org_nodes ADD COLUMN project TEXT")
     legacy: list[str] = []
     for table, added in (
         ("sessions", "baton_holder"),
@@ -253,6 +263,7 @@ def _prepare_schema(conn: sqlite3.Connection) -> None:
     # An index keeps its name when its table is renamed, which would hide the new one.
     for index in (
         "idx_coordinator_handoffs_workstream", "idx_org_nodes_workstream", "idx_org_nodes_parent",
+        "idx_org_nodes_project",
     ):
         conn.execute(f"DROP INDEX IF EXISTS {index}")
     for table in legacy:
@@ -669,6 +680,7 @@ def _org_node_dict(row: Mapping[str, object]) -> dict[str, object]:
         "node_id": row["node_id"],
         "parent_node_id": row["parent_node_id"],
         "baton": row["baton"],
+        "project": row["project"] if "project" in row.keys() else None,
         "role": row["role"],
         "host": row["host"],
         "session_id": row["session_id"],
@@ -691,6 +703,7 @@ def _virtual_baton_org_node(baton: Mapping[str, object]) -> dict[str, object]:
         "node_id": f"baton:{baton['name']}",
         "parent_node_id": f"baton:{parent_name}" if parent_name is not None else None,
         "baton": baton["name"],
+        "project": None,
         "role": baton["role"],
         "host": baton["host"],
         "session_id": baton["session_id"],
@@ -1801,6 +1814,8 @@ class BatonStore:
         parent_node_id: str | None = None,
         inherit_parent_baton: bool = True,
         baton: str | None = None,
+        project: str | None = None,
+        inherit_parent_project: bool = True,
         host: str | None = None,
         session_id: str | None = None,
         agent_id: str | None = None,
@@ -1816,6 +1831,8 @@ class BatonStore:
         With *keep_existing_role*, *role* applies only to a new row: a row already
         recorded keeps the role it has. With *keep_existing_assignment*, a
         helper keeps its parent, role and label and follows the parent's baton.
+        An omitted project keeps a recorded project, otherwise inheriting from
+        the effective parent in this transaction unless inheritance is disabled.
         """
         norm_id = normalize_node_id(node_id, field="node_id")
         norm_source = normalize_org_source(source)
@@ -1830,6 +1847,7 @@ class BatonStore:
             else None
         )
         norm_baton = normalize_baton_name(baton) if baton is not None else None
+        norm_project = normalize_project(project) if project is not None else None
         norm_host = normalize_host(host) if host is not None else None
         norm_sid = (
             normalize_identifier(session_id, field="session_id", max_len=256)
@@ -1888,6 +1906,16 @@ class BatonStore:
             if eff_baton is None and existing is not None:
                 eff_baton = existing["baton"]
 
+            eff_project = norm_project
+            if eff_project is None and existing is not None:
+                eff_project = existing["project"]
+            if eff_project is None and inherit_parent_project and eff_parent is not None:
+                parent = conn.execute(
+                    "SELECT project FROM org_nodes WHERE node_id = ?", (eff_parent,),
+                ).fetchone()
+                if parent is not None:
+                    eff_project = parent["project"]
+
             if keep_existing_role and existing is not None:
                 norm_role = str(existing["role"])
 
@@ -1898,14 +1926,15 @@ class BatonStore:
                 conn.execute(
                     """
                     INSERT INTO org_nodes (
-                        node_id, parent_node_id, baton, role, host, session_id,
+                        node_id, parent_node_id, baton, project, role, host, session_id,
                         agent_id, pid, label, status, source, created_at, updated_at, finished_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         norm_id,
                         eff_parent,
                         eff_baton,
+                        eff_project,
                         norm_role,
                         norm_host,
                         norm_sid,
@@ -1925,6 +1954,7 @@ class BatonStore:
                     UPDATE org_nodes
                     SET parent_node_id = ?,
                         baton = ?,
+                        project = ?,
                         role = ?,
                         host = COALESCE(?, host),
                         session_id = COALESCE(?, session_id),
@@ -1940,6 +1970,7 @@ class BatonStore:
                     (
                         eff_parent,
                         eff_baton,
+                        eff_project,
                         norm_role,
                         norm_host,
                         norm_sid,
@@ -1970,11 +2001,15 @@ class BatonStore:
         clear_parent: bool = False,
         role: str | None = None,
         baton: str | None = None,
+        project: str | None = None,
+        clear_project: bool = False,
         now: str | None = None,
     ) -> dict[str, object]:
         """Update attributes of an existing ``org_nodes`` row."""
         if clear_parent and parent_node_id is not None:
             raise PortulaError("org update: cannot combine --parent and --clear-parent")
+        if clear_project and project is not None:
+            raise PortulaError("org update: cannot combine --project and --clear-project")
         if (
             status is None
             and label is None
@@ -1982,10 +2017,12 @@ class BatonStore:
             and not clear_parent
             and role is None
             and baton is None
+            and project is None
+            and not clear_project
         ):
             raise PortulaError(
                 "org update: specify at least one of --status, --label, --parent, "
-                "--clear-parent, --role, or --baton"
+                "--clear-parent, --role, --baton, --project, or --clear-project"
             )
 
         norm_id = normalize_node_id(node_id, field="node_id")
@@ -2006,6 +2043,7 @@ class BatonStore:
             if baton is not None
             else None
         )
+        norm_project = normalize_project(project, field="--project") if project is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
@@ -2064,12 +2102,22 @@ class BatonStore:
             next_label = norm_label if norm_label is not None else existing["label"]
             next_role = norm_role if norm_role is not None else str(existing["role"])
             next_baton = norm_baton if norm_baton is not None else existing["baton"]
+            next_project = norm_project if norm_project is not None else existing["project"]
+            if clear_project:
+                next_project = None
+            elif next_project is None and norm_parent is not None:
+                parent = conn.execute(
+                    "SELECT project FROM org_nodes WHERE node_id = ?", (next_parent,),
+                ).fetchone()
+                if parent is not None:
+                    next_project = parent["project"]
 
             conn.execute(
                 """
                 UPDATE org_nodes
                 SET parent_node_id = ?,
                     baton = ?,
+                    project = ?,
                     role = ?,
                     label = ?,
                     status = ?,
@@ -2080,6 +2128,7 @@ class BatonStore:
                 (
                     next_parent,
                     next_baton,
+                    next_project,
                     next_role,
                     next_label,
                     next_status,

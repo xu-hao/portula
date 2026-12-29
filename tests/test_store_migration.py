@@ -146,6 +146,7 @@ def assert_history(legacy: Legacy) -> None:
 
 def assert_org(legacy: Legacy) -> None:
     nodes = {n["node_id"]: n for n in legacy.json("org", "--all")["nodes"]}
+    assert all(node["project"] is None for node in nodes.values())
     assert (nodes["baton:ops"]["role"], nodes["baton:ops"]["source"]) == ("portfolio-coordinator", "baton")
     assert nodes["baton:old"]["status"] == "released"
     assert not any(node_id.startswith("ws:") for node_id in nodes)
@@ -304,3 +305,101 @@ def test_a_damaged_legacy_record_stays_damaged_and_stops_nothing_else(legacy: Le
     replaced = legacy.json("coord", "--name", "old", "--host", "codex", "--force-new", "--no-attach")
     assert replaced["baton"]["host"] == "codex"
     assert legacy.json("status")["damaged_batons"] == []
+
+
+def projectless_store(tmp_path: Path) -> tuple[Path, BatonStore]:
+    """Freeze the org table from 0.5.0, before project was a column."""
+    repo = init_git_repo(tmp_path / "repo")
+    store = BatonStore(load_config(start_dir=repo).roots)
+    store.create()
+    conn = sqlite3.connect(store.db_path)
+    try:
+        conn.executescript("""
+            DROP TABLE org_nodes;
+            CREATE TABLE org_nodes (
+                node_id TEXT PRIMARY KEY,
+                parent_node_id TEXT,
+                baton TEXT,
+                role TEXT NOT NULL CHECK (role IN (
+                    'portfolio-coordinator', 'project-coordinator', 'epic-coordinator', 'leaf-worker', 'reviewer'
+                )),
+                host TEXT CHECK (host IS NULL OR host IN ('codex', 'claude', 'agy')),
+                session_id TEXT,
+                agent_id TEXT,
+                pid INTEGER,
+                label TEXT,
+                status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'done', 'failed', 'released')),
+                source TEXT NOT NULL CHECK (source IN ('baton', 'hook', 'cli')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX idx_org_nodes_baton ON org_nodes (baton);
+            CREATE INDEX idx_org_nodes_parent ON org_nodes (parent_node_id);
+        """)
+        conn.executemany(
+            "INSERT INTO org_nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("project", None, "ops", "project-coordinator", "claude", "parent", None, 42,
+                 "Project", "active", "cli", T0, T1, None),
+                ("worker", "project", "ops", "leaf-worker", "claude", "parent", "worker", 43,
+                 "Issue #41", "waiting", "hook", T0, T2, None),
+                ("review", "project", "ops", "reviewer", None, None, None, None,
+                 "Review", "done", "cli", T0, T2, T2),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return repo, store
+
+
+def database_rows(store: BatonStore) -> tuple[list[dict[str, object]], list[str]]:
+    conn = sqlite3.connect(store.db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [dict(row) for row in conn.execute("SELECT * FROM org_nodes ORDER BY node_id")]
+        return rows, list(conn.iterdump())
+    finally:
+        conn.close()
+
+
+def test_projectless_store_reads_without_writes_and_migrates_without_row_loss(tmp_path: Path) -> None:
+    repo, store = projectless_store(tmp_path)
+    before, dump = database_rows(store)
+    view = run_json(["org", "--all"], cwd=repo)
+    assert len(view["nodes"]) == 3 and all(n["project"] is None for n in view["nodes"])
+    assert run_json(["org", "--project", "portula"], cwd=repo)["nodes"] == []
+    assert database_rows(store) == (before, dump)
+
+    node = run_json(
+        ["org", "register", "--id", "new", "--role", "reviewer", "--project", "portula"], cwd=repo,
+    )["node"]
+    assert node["project"] == "portula"
+    after, _ = database_rows(store)
+    old = [row for row in after if row["node_id"] != "new"]
+    assert old == [{**row, "project": None} for row in before]
+    conn = sqlite3.connect(store.db_path)
+    try:
+        columns = {row[1]: row for row in conn.execute("PRAGMA table_info(org_nodes)")}
+        assert columns["project"][2:5] == ("TEXT", 0, None)
+        assert [row[2] for row in conn.execute("PRAGMA index_info(idx_org_nodes_project)")] == ["project"]
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    finally:
+        conn.close()
+
+    # The migration is idempotent, and an existing non-null assignment survives later writes.
+    run_json(["org", "register", "--id", "new", "--role", "reviewer"], cwd=repo)
+    assert store.get_org_node("new")["project"] == "portula"
+    assert len(store.list_org_nodes()) == 4
+
+
+def test_failed_first_write_rolls_back_project_column_and_index(tmp_path: Path) -> None:
+    repo, store = projectless_store(tmp_path)
+    before = database_rows(store)
+    code, _, err = run_cli(
+        ["org", "register", "--id", "new", "--role", "reviewer", "--parent", "new", "--project", "portula"],
+        cwd=repo,
+    )
+    assert code == 1 and "cannot be its own parent" in err
+    assert database_rows(store) == before

@@ -116,9 +116,9 @@ coordinator layer stays where it is, because workers and reviewers never hold a 
 
 A helper inherits its coordinator's `PORTULA_ROLE`. Taking that at face value would record
 every reviewer below a project baton as a `project-coordinator`. The inherited value
-therefore counts only if it differs from the baton's role, or if `PORTULA_LABEL` or
-`PORTULA_PARENT_NODE` came with it, which a coordinator's pane never exports. The table is
-for helpers of type `reviewer` below a `project-coordinator` baton.
+therefore counts only if it differs from the baton's role, or if `PORTULA_LABEL`,
+`PORTULA_PARENT_NODE` or `PORTULA_PROJECT` came with it, which a coordinator's pane never
+exports. The table is for helpers of type `reviewer` below a `project-coordinator` baton.
 
 | `PORTULA_ROLE` | `PORTULA_LABEL` | Recorded role |
 | --- | --- | --- |
@@ -136,16 +136,25 @@ both rows become siblings and closing the project leaves the worker active.
 For example, a portfolio launches a billing project, which starts one native
 worker. The hook matches the live project using the Claude session ID or the
 Antigravity parent conversation ID, trying the root conversation if needed.
-The project's launch environment stays fixed even if its parent changes.
-If `PORTULA_PARENT_NODE` names the matched project itself, the hook keeps
-the worker's explicit role and label. For example, a worker naming `agy:billing`
-can request the `reviewer` role and the label `review task`.
+The project's launch environment stays fixed even if its parent or `project`
+field changes. If `PORTULA_PARENT_NODE` names the matched project itself, the
+hook keeps the worker's explicit role, label and `PORTULA_PROJECT`. For example,
+a worker naming `agy:billing` can request the `reviewer` role and the label
+`review task`.
 
 To change the parent, the proposed node must be a strict descendant of the
 project. Following one or more parent links must reach the project, as it
 does for a billing epic one link below it. The walk stops at a missing row
 or a repeated ID. A value outside the subtree, such as the old portfolio
-baton, causes the hook to ignore all three inherited fields.
+baton, causes the hook to ignore all four inherited fields: parent, role, label
+and `project`.
+
+Without `PORTULA_PARENT_NODE`, a role and label that still match the delegated
+session's row mark the environment as that session's own, and the hook ignores
+its `PORTULA_PROJECT` too: `portula org update --project` changes the row, not
+the CLI's environment. After that command changes the billing row's `project`
+from `billing` to `payments`, a repeat hook leaves an earlier worker's edits
+alone and a new worker gets `payments`.
 
 | Event | Worker parent | Worker role | Active workers after project cleanup |
 | --- | --- | --- | --- |
@@ -154,8 +163,8 @@ baton, causes the hook to ignore all three inherited fields.
 
 The tradeoff is that a repeated agent type alone cannot revise this assignment.
 Use `portula org update` for a deliberate change. With no new worker override,
-the store keeps the existing parent, role and label in the same write transaction
-that refreshes the row. This also protects an edit made after parent lookup.
+the store keeps the existing parent, role, label and project in the same write
+transaction that refreshes the row. This also protects an edit made after parent lookup.
 The worker takes its recorded parent's current baton when available.
 
 A native Claude project and its worker share a root session ID. Without a
