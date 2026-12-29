@@ -70,7 +70,9 @@ The store holds these tables:
   `(S x S) \ T` conformance grading (`allowed` vs `violation`), and calibration claim/outcome
   scoring. Existing pre-upgrade stores are migrated atomically on the first write transaction
   via `genesis.backfill` (`source = 'migration'`) with zero row loss; read-only commands never
-  create or mutate the database.
+  create or mutate the database. See
+  [How the causal ledger tracks lineage, conformance, and audit residuals](causal-ledger.md)
+  for the formal model, `/proc` env-leak derivation, worked scenarios, and limits.
 
 ### The four layers
 
@@ -295,7 +297,9 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   `portula-ledger-v1` (`capture_root`, `state_root`, `head_seq`, `filters`, and `events`).
   Text mode prints a readable stream showing sequence numbers, timestamps, event types,
   triggers, transitions, conformance/anomaly codes, provenance (`/proc`, `env`,
-  `raw_agent_type`, `launch_origin`), and `step_wall_seconds`.
+  `raw_agent_type`, `launch_origin`), and `step_wall_seconds`. See
+  [How the causal ledger tracks lineage, conformance, and audit residuals](causal-ledger.md)
+  for the transition relation, anomaly precedence, and residual formulas.
 - `portula org audit [--baton NAME] [--project PROJECT] [--generation N] [--json]` —
   run a strictly read-only supervisory sensory audit without creating a missing store
   or mutating any row (even when detecting dead PIDs). Scope filters `--baton`,

@@ -16,6 +16,14 @@
 
 ### Added
 
+- Add the first-principles technical report `docs/causal-ledger.md` covering the
+  append-only causal ledger, `/proc` lineage and passive `PORTULA_*` env-leak detection,
+  `(S x S) \ T` conformance grading across all 9 `ANOMALY_CODES`,
+  structure/cost/calibration residual formulas, worked operational scenarios, and model
+  limits; enable MyST `dollarmath` in `docs/conf.py`, link the report from `docs/index.md`,
+  `docs/cli.md`, and `README.md`, and add automated numeric verification in
+  `tests/test_causal_ledger_report.py` (#46).
+
 - Add strictly read-only `portula org events` (`portula-ledger-v1`) and
   `portula org audit` (`portula-audit-v1`) commands without creating missing stores or
   mutating legacy databases: `org events` filters by `--baton`, `--project`, `--node`,
