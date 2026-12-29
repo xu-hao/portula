@@ -22,12 +22,12 @@ from .coord import (
     handoff_release,
     load_env_snapshot,
     old_store_notices,
-    resolve_tmux_target,
     resolve_baton_name,
     run_coord_loop,
 )
 from .files import refuse_symlink
 from .hooks import HOOK_EVENTS, run_hook
+from .mux import TMUX_BACKEND
 from .org import (
     build_org_audit,
     build_org_events_view,
@@ -997,7 +997,7 @@ def main(
         if args.command == "_coord-run":
             tmux_target = None
             if args.tmux_socket is not None and args.tmux_session is not None:
-                tmux_target = resolve_tmux_target(
+                tmux_target = TMUX_BACKEND.resolve_target(
                     state_root=config.roots.state_root,
                     name=name,
                     env=env_map,

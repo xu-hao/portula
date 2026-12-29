@@ -1,0 +1,18 @@
+Issue #62 focused test log
+
+Command: python -m pytest -q tests/test_mux_backend.py tests/test_coord_tmux.py tests/test_coord_handoff.py tests/test_conversation_resume.py tests/test_tui.py
+........................................................................ [ 27%]
+........................................................................ [ 54%]
+........................................................................ [ 82%]
+...............................................                          [100%]
+263 passed in 219.27s (0:03:39)
+
+Final backend contract assertions:
+Command: python -m pytest -q tests/test_mux_backend.py
+...                                                                      [100%]
+3 passed in 1.08s
+
+Final tmux start and configuration regression:
+Command: python -m pytest -q tests/test_coord_tmux.py -k "canned_tmux_status or generated_config_options"
+..                                                                       [100%]
+2 passed, 73 deselected in 2.20s
