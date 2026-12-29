@@ -496,12 +496,7 @@ def _is_strict_descendant(
     return False
 
 
-def _hook_caller_pid(
-    host: str,
-    snap: BatonSnapshot | None = None,
-    *,
-    own_node_id: str | None = None,
-) -> int | None:
+def _hook_caller_pid(host: str) -> int | None:
     """Return the host process PID above this hook invocation, or ``None`` if unavailable."""
     ppid = os.getppid()
     if ppid <= 1:
@@ -513,17 +508,7 @@ def _hook_caller_pid(
             parent_pid = ancs[1]
             parent_argv = process_argv(parent_pid)
             if any(os.path.basename(arg) == host for arg in parent_argv[:2]):
-                taken = {
-                    int(node["pid"])
-                    for node in (snap.org_nodes if snap is not None else ())
-                    if type(node.get("pid")) is int
-                    and int(node["pid"]) >= 1
-                    and node.get("agent_id") is None
-                    and node["status"] in ("active", "waiting")
-                    and node["node_id"] != own_node_id
-                }
-                if parent_pid not in taken:
-                    return parent_pid
+                return parent_pid
     return ppid
 
 
@@ -531,6 +516,7 @@ def _nearest_live_proc_ancestors(
     snap: BatonSnapshot,
     *,
     child_node_id: str | None,
+    current_cli_pid: int | None = None,
 ) -> list[dict[str, object]]:
     """Return live non-baton ``org_nodes`` rows matching the nearest live ``/proc`` ancestor PID."""
     by_pid: dict[int, list[dict[str, object]]] = {}
@@ -546,7 +532,12 @@ def _nearest_live_proc_ancestors(
         by_pid.setdefault(raw_pid, []).append(node)
     if not by_pid:
         return []
-    for anc_pid in ancestor_pids():
+    ancs = (
+        ancestor_pids(start_pid=current_cli_pid)[1:]
+        if current_cli_pid is not None
+        else ancestor_pids()
+    )
+    for anc_pid in ancs:
         group = by_pid.get(anc_pid)
         if group and is_pid_alive(anc_pid):
             return group
@@ -573,15 +564,15 @@ def _select_proc_ancestor(
         exact = [n for n in group if n["node_id"] == env_claimed_parent]
         if exact:
             return max(exact, key=_proc_ancestor_rank)
-    leaked = [
-        n
-        for n in group
-        if env_claimed_parent != n["node_id"]
-        and env_claimed_parent == n["parent_node_id"]
-        and delegated_role == n["role"]
-    ]
-    if leaked:
-        return max(leaked, key=_proc_ancestor_rank)
+        leaked = [
+            n
+            for n in group
+            if env_claimed_parent != n["node_id"]
+            and env_claimed_parent == n["parent_node_id"]
+            and delegated_role == n["role"]
+        ]
+        if leaked:
+            return max(leaked, key=_proc_ancestor_rank)
     return max(group, key=_proc_ancestor_rank)
 
 
@@ -645,7 +636,12 @@ def resolve_delegated_lineage(
     env_claimed_parent, reg_parent, baton_name = _resolve_env_claimed_parent(
         store, snap, env, own_node_id=own_node_id
     )
-    group = _nearest_live_proc_ancestors(snap, child_node_id=own_node_id)
+    current_cli_pid = _hook_caller_pid(host)
+    group = _nearest_live_proc_ancestors(
+        snap,
+        child_node_id=own_node_id,
+        current_cli_pid=current_cli_pid,
+    )
     ancestor = _select_proc_ancestor(
         group,
         env_claimed_parent=env_claimed_parent,
@@ -661,6 +657,7 @@ def resolve_delegated_lineage(
     is_leak = (
         ancestor is not None
         and ancestor["source"] != "baton"
+        and env_claimed_parent is not None
         and env_claimed_parent != ancestor["node_id"]
         and env_claimed_parent == ancestor["parent_node_id"]
         and delegated_role == ancestor["role"]
@@ -933,7 +930,7 @@ def _handle_session_start(
             snapshot=snap,
         )
         node_id = f"{host}:{sid}"
-        pid = _hook_caller_pid(host, snap, own_node_id=node_id)
+        pid = _hook_caller_pid(host)
         session, delegated_org_node = store.register_delegated_session(
             host=host,
             session_id=sid,
@@ -944,6 +941,7 @@ def _handle_session_start(
             baton=resolution.baton,
             project=resolution.project,
             inherit_parent_project=True,
+            replace_project_from_parent=resolution.inherited_env_leak,
             pid=pid,
             label=resolution.label,
             clear_label=resolution.inherited_env_leak,

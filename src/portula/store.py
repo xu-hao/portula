@@ -1022,6 +1022,7 @@ class BatonStore:
         baton: str | None = None,
         project: str | None = None,
         inherit_parent_project: bool = True,
+        replace_project_from_parent: bool = False,
         pid: int | None = None,
         label: str | None = None,
         clear_label: bool = False,
@@ -1073,6 +1074,7 @@ class BatonStore:
                 norm_baton=norm_baton,
                 norm_project=norm_project,
                 inherit_parent_project=inherit_parent_project,
+                replace_project_from_parent=replace_project_from_parent,
                 norm_host=norm_host,
                 norm_sid=norm_sid,
                 norm_agent_id=None,
@@ -1916,6 +1918,7 @@ class BatonStore:
         norm_baton: str | None,
         norm_project: str | None,
         inherit_parent_project: bool,
+        replace_project_from_parent: bool = False,
         norm_host: str | None,
         norm_sid: str | None,
         norm_agent_id: str | None,
@@ -1942,6 +1945,7 @@ class BatonStore:
             norm_parent = existing["parent_node_id"]
             norm_baton = None
             inherit_parent_baton = True
+            replace_project_from_parent = False
             keep_existing_role = True
             norm_label = None
             clear_label = False
@@ -1970,13 +1974,24 @@ class BatonStore:
             eff_baton = existing["baton"]
 
         eff_project = norm_project
-        if eff_project is None and existing is not None:
-            eff_project = existing["project"]
-        if eff_project is None and inherit_parent_project and eff_parent is not None:
-            parent = conn.execute(
-                "SELECT project FROM org_nodes WHERE node_id = ?", (eff_parent,),
-            ).fetchone()
-            if parent is not None:
+        if eff_project is None:
+            need_parent = (
+                inherit_parent_project
+                and eff_parent is not None
+                and (replace_project_from_parent or existing is None or existing["project"] is None)
+            )
+            parent = (
+                conn.execute(
+                    "SELECT project FROM org_nodes WHERE node_id = ?", (eff_parent,),
+                ).fetchone()
+                if need_parent
+                else None
+            )
+            if replace_project_from_parent and parent is not None:
+                eff_project = parent["project"]
+            elif existing is not None and existing["project"] is not None:
+                eff_project = existing["project"]
+            elif parent is not None:
                 eff_project = parent["project"]
 
         if keep_existing_role and existing is not None:
@@ -2066,6 +2081,7 @@ class BatonStore:
         baton: str | None = None,
         project: str | None = None,
         inherit_parent_project: bool = True,
+        replace_project_from_parent: bool = False,
         host: str | None = None,
         session_id: str | None = None,
         agent_id: str | None = None,
@@ -2084,7 +2100,10 @@ class BatonStore:
         helper keeps its parent, role and label and follows the parent's baton.
         With *clear_label*, an existing row's label is cleared to ``NULL``.
         An omitted project keeps a recorded project, otherwise inheriting from
-        the effective parent in this transaction unless inheritance is disabled.
+        the effective parent in this transaction unless inheritance is disabled;
+        with *replace_project_from_parent* (and *inherit_parent_project*), an
+        omitted project reads the effective parent's current project (including
+        ``NULL``) before falling back to any recorded project.
         """
         if clear_label and label is not None:
             raise PortulaError("org: cannot combine label and clear_label")
@@ -2129,6 +2148,7 @@ class BatonStore:
                 norm_baton=norm_baton,
                 norm_project=norm_project,
                 inherit_parent_project=inherit_parent_project,
+                replace_project_from_parent=replace_project_from_parent,
                 norm_host=norm_host,
                 norm_sid=norm_sid,
                 norm_agent_id=norm_agent_id,

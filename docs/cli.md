@@ -663,21 +663,23 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     `PORTULA_PROJECT` as its project, otherwise inheriting the parent's project). Invalid
     project environment values are ignored so the hook can still record the node.
     Before registering the session, the hook also walks `/proc/<pid>/stat` parent PIDs
-    via `ancestor_pids()` (stopping cleanly at PID 1, cycles, missing or unreadable
-    entries, or depth 64) and selects the nearest live ancestor — skipping zombie or dead
+    via `ancestor_pids()` strictly above the current host CLI process (unwrapping any
+    hook wrapper shell so a same-process `/clear` or `/new` conversation is never
+    mistaken for a nested subprocess, and stopping cleanly at PID 1, cycles, missing or
+    unreadable entries, or depth 64) and selects the nearest live ancestor — skipping zombie or dead
     process states via `is_pid_alive()` as well as finished/non-live `org_nodes` rows —
     among `active` or `waiting` non-`baton` `org_nodes` with a recorded `pid`:
     - When `PORTULA_PARENT_NODE` names the nearest live tracked ancestor itself, the child
       keeps that parent along with its requested `PORTULA_ROLE`, `PORTULA_LABEL`, and
       `PORTULA_PROJECT` (or inherits the ancestor's project).
-    - When the child's claimed parent (`PORTULA_PARENT_NODE` or a managed open baton
+    - When the child's verified parent claim (`PORTULA_PARENT_NODE` or a managed open baton
       verified via `managed_baton()` checks on `PORTULA_COORD_MANAGED`,
-      `PORTULA_BATON_NAME`, `PORTULA_BATON_GENERATION`, and `PORTULA_HOST`) and
-      `PORTULA_ROLE` passively match that live non-`baton` ancestor's own
-      `(parent_node_id, role)` instead of naming the ancestor (an unmanaged,
+      `PORTULA_BATON_NAME`, `PORTULA_BATON_GENERATION`, and `PORTULA_HOST` — an absent or
+      rejected claim never matches a parentless ancestor, and an unmanaged,
       wrong-generation, or wrong-host `PORTULA_BATON_NAME` still links non-leak
-      registration to `baton:<name>` but never triggers leak demotion or reparenting),
-      the hook repairs the
+      registration to `baton:<name>`) and
+      `PORTULA_ROLE` passively match that live non-`baton` ancestor's own
+      `(parent_node_id, role)` instead of naming the ancestor, the hook repairs the
       leaked environment automatically: it writes `sessions` and `org_nodes` atomically
       in one transaction (so a conflict such as a parent cycle rolls back both and leaves
       retries intact), attaches the child under the ancestor, overrides its effective role
@@ -689,7 +691,8 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
       clears the inherited parent `PORTULA_LABEL` (including to `NULL` on an existing
       `org_nodes` row), and preserves a valid `PORTULA_PROJECT` distinct from the
       ancestor's current `project` (otherwise inheriting the ancestor's current
-      `project`).
+      `project`, including `None`, even when replacing a stale project on an existing
+      `org_nodes` row).
     A recorded delegated role is never promoted, and cannot hand off or release a
     baton. `portfolio-coordinator` is never delegated. A session that a coordinator starts
     inherits that coordinator's own `PORTULA_ROLE`, so to delegate the same role (an epic
