@@ -80,6 +80,9 @@
 
 ### Changed
 
+- Record first-class projects in `portfolio-coordinator` native and CLI launch
+  recipes, and document subtree inheritance, inherited-environment repair,
+  project-scoped org/ledger diagnostics and the TUI project filter (#60).
 - `portfolio-coordinator` Project Charters now describe semantic projects instead of
   one Git repository each (#38). A project is one cohesive feature, improvement, or
   fix, with at most one active `project-coordinator`. Disjoint projects may run
