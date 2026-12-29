@@ -542,7 +542,9 @@ def _record_helper_org_node(
         elif (
             explicit_role == parent_row["role"]
             and raw_label in ("", parent_row["label"])
-            and project in (None, parent_row["project"])
+            # Without a parent marker these are the parent's launch values, and org update may
+            # have changed its project since.
+            and (env_parent is None or project in (None, parent_row["project"]))
         ):
             explicit_role, raw_label, project = None, "", None
 

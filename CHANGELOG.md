@@ -14,11 +14,8 @@
   with `--baton` and `--all`. All org text renderers and mutation confirmations display
   assigned projects, mobile output respects `--width`, and both org JSON formats expose
   the nullable node field. The hierarchy JSON also records the requested project filter (#41).
-
-### Fixed
-
-- Strip a caller's `PORTULA_PROJECT` when starting a coordinator pane, alongside the
-  delegated parent and label, so the coordinator does not inherit a task's project (#41).
+- `portula coord` strips a caller's `PORTULA_PROJECT`, alongside the delegated parent and
+  label, so a new coordinator does not inherit a task's project (#41).
 
 ## 0.5.0 (2026-12-28)
 

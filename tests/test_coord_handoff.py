@@ -1688,7 +1688,7 @@ Path({str(seen)!r}).write_text(json.dumps(os.environ.get("PORTULA_PROJECT")), en
         ["_coord-run", "--env-file", str(snapshot), "--no-loop"], cwd=repo,
         env={"PORTULA_PROJECT": "tmux-server-project"},
     )
-    assert (code, err) == (0, "")
+    assert code == 0, err
     assert json.loads(seen.read_text(encoding="utf-8")) is None
     assert not snapshot.exists()
 

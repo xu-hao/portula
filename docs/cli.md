@@ -327,9 +327,13 @@ The following worked scenarios are expected outcomes, recomputed by the project 
 Inheritance must not overwrite an assigned project, run on label-only updates, cascade
 from an edited parent to existing descendants, or run during a read. A cleared project
 is unassigned rather than permanently excluded: a later registration, helper hook or
-reparent can inherit again. Repeated native helper hooks ignore the parent session's
-stale assignment markers; an explicit project supplied for the helper itself counts as
-an assignment marker alongside a parent or label. `PORTULA_PROJECT` alone does not grant
+reparent can inherit again. Repeated native helper hooks ignore assignment markers
+inherited from the parent session: a `PORTULA_PARENT_NODE` outside the parent's subtree,
+or, with no parent marker, a role and label that still match the parent's. In the second
+case its `PORTULA_PROJECT` is ignored too, so after a parent's project changes from
+`portula` to `docs`, an earlier helper keeps `portula` and its parent and role edits,
+while a new helper gets `docs`. An explicit project supplied for the helper itself counts as an
+assignment marker alongside a parent or label. `PORTULA_PROJECT` alone does not grant
 a role or baton ownership. `portula coord` strips it, including when an existing tmux
 server starts a fresh pane, and its canonical exported variables never include it.
 
@@ -346,18 +350,23 @@ ancestry, so the index does not make a large org chart constant-time.
 
 The assumptions above have limits. A missing parent leaves the child unassigned;
 creating that parent later does not backfill the child until a later eligible write.
+`portula coord` creates baton nodes unassigned, even below a baton that has a project;
+assign one with `org update baton:<name> --project`, and later children inherit it.
 Stale launch environments cannot infer an owner's intended reassignment, so use
 `org update --project` to correct membership. There is no automatic descendant rewrite.
+Without `PORTULA_PARENT_NODE`, changing the parent's role or label as well makes its old
+launch values look like the helper's own, and the next helper hook applies them.
 The identifier bound limits stored input, but project names are labels rather than an
 authorization boundary or a repository identity guarantee. Mobile widths bound output
 line length and may hide the end of a long identifier; JSON retains the complete value.
 This deterministic copying rule has no failure-rate, timing or statistical model;
 event ordering is serialized by the store transaction, and there are no rounding decisions.
 
-To verify these scenarios, migration rollback, environment isolation and renderer bounds:
+To verify these scenarios, migration rollback, environment isolation and renderer bounds,
+run this from a source checkout installed with the `test` extra:
 
 ```sh
-agc run --label "project assignment scenarios" -- python -m pytest -q tests/test_org_hierarchy.py tests/test_hooks.py tests/test_store_migration.py tests/test_coord_handoff.py -k project
+python -m pytest -q tests/test_org_hierarchy.py tests/test_hooks.py tests/test_store_migration.py tests/test_coord_handoff.py -k project
 ```
 
 ## Interactive view: `portula tui`
@@ -637,19 +646,20 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     `parentConversationId`, `rootConversationId`, parent `session_id`, or active
     managed baton): the hook records the child in `org_nodes` (`source = 'hook'`,
     `status = 'active'`, role from a valid delegated `PORTULA_ROLE` or `agent_type`
-    else `leaf-worker`, label from `PORTULA_LABEL` or `agent_type`) and still prints
+    else `leaf-worker`, label from `PORTULA_LABEL` or `agent_type`, project from
+    `PORTULA_PROJECT` or the parent) and still prints
     `{}` without modifying `coordinator_baton`, `sessions`, or `CLAUDE_ENV_FILE`.
     For a native helper, the hook first looks up the live parent by Claude
     session ID or Antigravity parent conversation ID, falling back to the root
     conversation ID. When the parent is a delegated session, its inherited
-    `PORTULA_PARENT_NODE`, `PORTULA_ROLE` and `PORTULA_LABEL` belong to that
-    session. The helper starts under it with its own `agent_type` or the
-    default `leaf-worker` role. Repeat hooks without a new explicit assignment
-    preserve the recorded parent, role and label, including `portula org update`
-    edits. Setting `PORTULA_PARENT_NODE` to the matched parent itself preserves
-    the worker's explicit role and label. Only a descendant can replace that
-    parent through `PORTULA_PARENT_NODE`. After a project moves, the worker inherits
-    its recorded parent's current baton on refresh.
+    `PORTULA_PARENT_NODE`, `PORTULA_ROLE`, `PORTULA_LABEL` and `PORTULA_PROJECT`
+    belong to that session. The helper starts under it with its own `agent_type` or
+    the default `leaf-worker` role. Repeat hooks without a new explicit assignment
+    preserve the recorded parent, role, label and project, including `portula org
+    update` edits. Setting `PORTULA_PARENT_NODE` to the matched parent itself
+    preserves the worker's explicit role, label and project. Only a descendant can
+    replace that parent through `PORTULA_PARENT_NODE`. After a project moves, the
+    worker inherits its recorded parent's current baton on refresh.
     For native Claude projects, worker hooks identify only the root session
     and worker agent. Use `portula org update <worker_node_id> --parent <project_node_id>`
     and verify the link with `portula org --json` before recursive cleanup.

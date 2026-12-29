@@ -314,6 +314,44 @@ def test_helper_project_marker_overrides_assignment_but_inherited_project_preser
     assert (node["parent_node_id"], node["role"], node["project"]) == (parent, "leaf-worker", "worker-project")
 
 
+@pytest.mark.parametrize("host", ["claude", "agy"])
+@pytest.mark.parametrize(
+    "change, later_project", [(["--project", "moved"], "moved"), (["--clear-project"], None)],
+    ids=["changed", "cleared"],
+)
+def test_changing_a_parents_project_keeps_edits_to_helpers_that_share_its_launch_environment(
+    repo: Path, host: str, change: list[str], later_project: str | None
+) -> None:
+    # Delegated by role alone: no PORTULA_PARENT_NODE shows that the helper's environment is the parent's.
+    parent = f"{host}:parent"
+    launch_env = {"PORTULA_ROLE": "project-coordinator", "PORTULA_PROJECT": "portula"}
+
+    def helper(agent: str) -> tuple[dict[str, str], str]:
+        if host == "claude":
+            return {"session_id": "parent", "agent_id": agent}, f"claude:parent:{agent}"
+        return {"conversationId": agent, "parentConversationId": "parent"}, f"agy:{agent}"
+
+    key = "conversationId" if host == "agy" else "session_id"
+    hook("session-start", {key: "parent"}, cwd=repo, host=host, **launch_env)
+    payload, worker = helper("worker")
+    hook("session-start", payload, cwd=repo, host=host, **launch_env)
+    for argv in (
+        ["org", "register", "--id", "epic", "--role", "epic-coordinator", "--parent", parent],
+        ["org", "update", worker, "--parent", "epic", "--role", "reviewer"],
+        ["org", "update", parent, *change],
+    ):
+        code, _, err = run(argv, cwd=repo)
+        assert (code, err) == (0, "")
+    hook("session-start", payload, cwd=repo, host=host, **launch_env)
+    node = store_for(repo).get_org_node(worker)
+    assert (node["parent_node_id"], node["role"], node["project"]) == ("epic", "reviewer", "portula")
+
+    # A helper first seen after the change follows its parent, not the launch environment.
+    payload, later = helper("later")
+    hook("session-start", payload, cwd=repo, host=host, **launch_env)
+    assert store_for(repo).get_org_node(later)["project"] == later_project
+
+
 def test_project_environment_alone_never_makes_an_ordinary_session_delegated(repo: Path) -> None:
     assert hook("session-start", {"session_id": "ordinary"}, cwd=repo, host="claude", PORTULA_PROJECT="portula") == {}
     assert not store_for(repo).roots.state_root.exists()
