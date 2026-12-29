@@ -60,6 +60,13 @@
   and prose changes only; runtime code, tests, the store, and the CLI are
   unchanged.
 
+### Fixed
+
+- Isolated coordinator tmux servers now keep only Portula's prefix bindings
+  and disable status-bar right-click and wheel bindings. Attaching refreshes
+  those bindings on existing servers. `portula coord` and `portula attach`
+  refuse self-attachments and same-server attachment cycles (#49).
+
 ## 0.5.0 (2026-12-28)
 
 ### Upgrade

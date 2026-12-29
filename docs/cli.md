@@ -494,15 +494,19 @@ tmux server, never your own:
   session at a time and other batons never wait. A caller that cannot get the lock within 20 seconds exits
   with an error naming the file; retry it once the other call has finished.
   Attaching to a session that is already running does not take the lock.
-- **Keys:** the prefix is `Ctrl+]` (`Ctrl+] d` detaches, `Ctrl+] Ctrl+]` sends a
-  literal `Ctrl+]`), so an outer personal tmux keeps `Ctrl+B`. `Ctrl+] o` opens
-  [`portula tui`](#interactive-view-portula-tui) for this store in a popup over the
-  coordinator, which keeps running; `q` closes it. Without Textual the popup shows
-  `portula org` until you press Enter. The popup needs tmux 3.3 or later; an older tmux
-  has no `Ctrl+] o`. Attaching also gives these keys to a tmux server that an earlier
-  portula started. `TMUX` and
-  `TMUX_PANE` are removed before running tmux, so `portula coord` and
-  `portula attach` also work from inside another tmux session.
+- **Keys**. The prefix table contains only `Ctrl+] d` to detach, `Ctrl+] Ctrl+]`
+  to send a literal `Ctrl+]`, and, on tmux 3.3 or later, `Ctrl+] o` to open
+  [`portula tui`](#interactive-view-portula-tui) over the coordinator. Press
+  `q` to close it. Without Textual the popup shows `portula org` until you
+  press Enter. Pane mouse support stays enabled. Status-bar right-click and
+  wheel bindings are disabled. Attaching reloads these bindings on a server
+  started by an earlier Portula version.
+- **Nested attachment**. `portula coord` and `portula attach` work from another
+  tmux session, including one on the same server. They refuse attachment from
+  the destination session or from a session the destination already displays
+  through nested clients. Use `portula coord --no-attach` or
+  `portula attach --print-command` to inspect the session from its own pane.
+  See [how Portula checks tmux attachments](tmux-attachment.md).
 - **Status bar:** a top bar shows
   `[portula coord] baton:<name> · <role> · <folder> · gen:<N> · <host>` (the role is
   shortened, as in `portfolio-coord`, and the folder is the start folder's repository or
