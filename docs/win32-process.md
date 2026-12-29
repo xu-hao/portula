@@ -1,0 +1,183 @@
+# Windows process identity and launch origin
+
+The objective is to minimize false process-ancestry and coordinator-origin claims:
+an unreadable identity must grant zero `launched` classifications. The cost is
+incomplete results: access denial may produce `False`, `[]`, or `unknown` even for
+a running process. These are conservative observations, not proof that a process
+never existed. No measured false-positive rate is claimed.
+
+The implementation lives in `src/portula/process.py`. Windows uses only Python's
+standard library and `ctypes`, Python's interface to native DLL functions. Linux
+and macOS keep the existing `/proc` implementation, including its behavior when
+`/proc` is unavailable. This process-inspection foundation does not by itself
+make the tmux coordinator or the rest of the CLI work on Windows.
+
+Assumptions:
+
+1. The OS returns accurate process handles and creation times. A **PID** is a
+   reusable numeric identifier: PID 200 can refer to a different process after
+   its original owner exits. A handle refers to one process object instead.
+2. A genuine parent was created no later than its child. Equal timestamps are
+   allowed; time 30 for both processes passes the ordering check.
+3. PEB inspection is available only for matching x86 or x64 inspector/target
+   architectures, confirmed by `IsWow64Process2`. A 64-bit inspector reading a
+   32-bit target returns `[]` rather than interpreting the wrong offsets.
+4. The observed chain contains the coordinator loop and recognizable host
+   processes. Inherited `PORTULA_*` values alone provide no evidence.
+
+## From one handle to one parent edge
+
+`is_pid_alive` rejects booleans, non-integers, non-positive numbers, and numbers
+larger than an unsigned Windows DWORD (a 32-bit value). It opens a process with
+query and synchronization rights and calls `WaitForSingleObject(handle, 0)`.
+The zero timeout makes the check nonblocking. Only `WAIT_TIMEOUT` (258), followed
+by a successful `GetExitCodeProcess` reporting `STILL_ACTIVE` (259), counts as
+live. An exited process whose chosen exit code happens to be 259 stays dead.
+Every successful open has a `CloseHandle`, including failure paths.
+
+`ancestor_pids` takes one Toolhelp process snapshot with
+`CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)`, then enumerates
+`Process32FirstW`/`Process32NextW`. A partial enumeration is discarded. A
+**parent map** maps each observed child PID to its recorded parent: for example,
+`300 → 200 → 100 → 0`. Unlike Unix PID 1, parent zero marks the Windows root.
+
+For each traversed PID, `GetProcessTimes` supplies its creation **FILETIME**, a
+64-bit count of 100-nanosecond ticks. The native API supplies two 32-bit words;
+the implementation shifts the high word by 32 bits and combines it with the low
+word. The worked examples below use synthetic positive tick values, as the tests
+do, rather than calendar timestamps.
+
+Start with the smallest parent edge: child 300 has time 30 and parent 200 has
+time 20. Since 20 ≤ 30, the edge can be followed. If the recorded parent PID
+has been recycled and its current owner has time 31, 31 > 30 and the edge must
+not be followed. Looking up only the PID would incorrectly accept that edge.
+
+The starting process is timed before the snapshot and again during the walk.
+Each accepted identity is checked again after the walk. If a creation time
+changes or becomes unreadable, that PID and everything above it are removed.
+A set of visited PIDs prevents cycles. `max_depth` defaults to 64 and counts
+returned PIDs, including the starting PID; invalid or non-positive depths return
+an empty list.
+
+| Snapshot and creation times | Returned PIDs | Reason |
+| --- | --- | --- |
+| `300:30 → 200:20 → 100:10 → 0` | `[300, 200, 100]` | Verified chain |
+| Same chain, `max_depth=2` | `[300, 200]` | Bounded walk |
+| `300:30 → 200:31` | `[300]` | Parent newer than child; must not follow |
+| `300:30 → 200:30 → 100:10 → 0` | `[300, 200, 100]` | Equal timestamps allowed |
+| Parent 200 changes from 20 to 21 on the final check | `[300]` | PID reuse during observation |
+| `300:30 → 200:20 → 300` | `[300, 200]` | Cycle guard |
+| No readable snapshot or starting process | `[]` | Cold start with no evidence |
+
+## Reading argv without guessing
+
+An **executable image** is the program loaded by the OS, such as
+`C:\bin\codex.exe`. `win32_process_executable` obtains its full path with
+`QueryFullProcessImageNameW`, growing a bounded buffer when necessary.
+
+`process_argv` dynamically looks up `NtQueryInformationProcess` in `ntdll.dll`.
+`ProcessBasicInformation` provides a **PEB**, the process environment block:
+OS-maintained process information containing a pointer to process parameters.
+`ReadProcessMemory` reads that PEB and the parameters' `CommandLine` descriptor.
+For an 8-byte pointer the relevant offsets are 32 and 112 bytes; for a 4-byte
+pointer they are 16 and 64. Fixed-width ctypes fields preserve Windows layouts
+in tests running on Unix as well.
+
+The command-line **UNICODE_STRING** descriptor stores byte lengths and a buffer
+address, not a Python string. Its length must be positive, even, no greater than
+its even maximum, and bounded by 65,534 bytes. Addresses must be nonzero,
+properly aligned, and must not overflow the native pointer range. Reads must
+return exactly the requested byte count. A descriptor re-read rejects concurrent
+pointer or length changes; another handle wait rejects an observed exit.
+
+UTF-16 encodes some characters as a **surrogate pair**, two 16-bit units for one
+character: `λ😀` uses 3 units and 6 bytes. Strict UTF-16 decoding rejects unpaired
+surrogates and embedded NULs. The reader uses the explicit length; a remote NUL
+terminator is not required. It never scans unbounded remote memory.
+
+`CommandLineToArgvW` parses the validated string using Windows quoting rules,
+and `LocalFree` releases its allocation. An empty command line is rejected
+before parsing because that API would otherwise substitute the inspector's own
+executable. Failed, short, denied, unsupported, or racing reads return `[]`.
+
+## Deriving the launch-origin decision
+
+Windows classification starts from the current process, so a recycled parent PID
+cannot be accepted merely because `os.getppid()` still names it. The same bounded
+walk verifies the process chain, then examines each ancestor's command line,
+image, and still-matching creation time. It never reads environment claims or
+POSIX foreground process groups.
+
+The first `_coord-run --name <name>` (also the older `--workstream` spelling)
+in the verified chain establishes the baton. Below it, native `codex.exe`,
+`claude.exe`, and `agy.exe` images identify hosts case-insensitively. Known Node
+and Python interpreters running a correspondingly named script also count.
+For example, `node.exe C:\npm\codex.js` counts as one observed host.
+
+| Observed ancestors above current PID 900, created at time 40 | Hosts below named loop | Origin |
+| --- | --- | --- |
+| `300:30 codex.exe → 200:20 powershell.exe → 100:10 named loop` | 1 | `launched` |
+| `300:30 codex.exe → 200:20 claude.exe → 100:10 named loop` | 2 | `nested` |
+| Same chain with two `codex.exe` images | 2 | `nested` |
+| A complete readable chain with no matching loop, even with inherited env | — | `outside` |
+| Named loop immediately above current process, with no host below it | 0 | `outside` |
+| An unreadable ancestor, changed PID identity, or incomplete chain without a loop | — | `unknown` |
+
+There is no history or smoothing: a failed observation immediately becomes
+`unknown` or a shortened ancestry list. Once access recovers, the next observation
+can succeed. Repeated or correlated access failures never accumulate evidence.
+
+## Executable lookup and quoting for backends
+
+`resolve_win_executable` searches Windows `PATH` and `PATHEXT` in order, using
+Windows path semantics even in injected Linux tests. An explicit directory is
+honored without searching `PATH`; empty entries do not implicitly add the current
+directory. The default suffix order is `.COM;.EXE;.BAT;.CMD`. An explicit suffix
+is preserved. Callers can inject `is_file` for deterministic tests.
+
+`quote_win_cmdline` uses the standard library's Windows CRT quoting rules for
+`CreateProcess`: spaces, empty arguments, quotes, and backslashes survive argument
+parsing. It rejects NULs and non-string arguments. This is not shell escaping:
+`.cmd`/`.bat` files require a separate shell invocation, and neither `cmd.exe` nor
+PowerShell quoting is supplied here.
+
+## Limits and safeguards
+
+- Toolhelp and creation-time reads are not atomic together. Before/after identity
+  checks and parent ordering reject observed reuse, but cannot prove that nothing
+  changed between every pair of calls. Windows system-clock changes can also
+  violate creation-time ordering; the result is a shorter chain or `unknown`.
+- Process security can hide live ancestors. `[]`, `False`, and `unknown` bound the
+  resulting claims; no privilege escalation or inherited-env fallback is attempted.
+- Internal NT structures may change. Architecture checks, exact reads, strict
+  bounds, and optional runtime symbol lookup make known failures return `[]`.
+  An unannounced ABI change that still produces plausible data is not detectable
+  in every case. ARM64 and cross-architecture PEB reads are unsupported.
+- Two host processes may be launcher layers for one session. Without foreground
+  groups Windows conservatively returns `nested` in that case, potentially denying
+  the actual coordinator a `launched` classification. A single recognized
+  interpreter/script process still counts as one host.
+- The 64-entry depth bound prevents unbounded walks; a named loop beyond it gives
+  `unknown`. Snapshot storage is proportional to the machine's process count;
+  there is no independent snapshot-size cap. Image buffers stop at 32,768 wide
+  characters, and each remote read is bounded by 65,534 bytes.
+- This mechanism repairs accidental identity confusion. A malicious process owned
+  by the same user can alter its command line or mimic a host; process inspection
+  is not an authentication boundary. Different process runtimes do not affect the
+  rule: no elapsed-time estimator or probabilistic model is involved.
+
+## Reproduce the examples
+
+`python -m pytest -q tests/test_win32_process.py` verifies the tables, both pointer
+layouts, the 6-byte Unicode example, the largest accepted buffer, native DLL-call
+arguments, resource cleanup, and failure paths with deterministic injected data.
+The existing process/hook tests retain the Linux behavior checks. These tests do
+not replace native Windows integration coverage of the actual DLLs.
+
+The API contracts are documented by Microsoft:
+[Toolhelp process entries](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w),
+[process creation times](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes),
+[dynamic NT query lookup](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess),
+[PEB layout](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-peb),
+[process parameters](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-rtl_user_process_parameters),
+and [Windows command-line parsing](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw).

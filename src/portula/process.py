@@ -1,9 +1,13 @@
-"""Which agent process a portula command runs under, read from Linux ``/proc``."""
+"""Process identity and lineage from Linux ``/proc`` or the Windows process APIs."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+import ctypes
+import ntpath
 import os
 from pathlib import Path
-from typing import Literal
+import subprocess
+import sys
+from typing import Any, Literal
 
 from .validation import HOSTS
 
@@ -17,9 +21,410 @@ _PROC = Path("/proc")
 # The kernel's fixed name for the PID namespace that contains every other one.
 _INITIAL_PID_NAMESPACE = "pid:[4026531836]"
 
+_DWORD = ctypes.c_uint32
+_BOOL = ctypes.c_int32
+_HANDLE = ctypes.c_void_p
+_WAIT_TIMEOUT = 258
+_STILL_ACTIVE = 259
+_QUERY_LIMITED = 0x1000
+_SYNCHRONIZE = 0x100000
+_MAX_WIN_CMDLINE_BYTES = 65534
 
-def process_argv(pid: int) -> list[str]:
+
+class _ProcessEntry32W(ctypes.Structure):
+    # Windows LONG/WCHAR are 4/2 bytes, including in tests on LP64 Unix hosts.
+    _fields_ = [
+        ("dwSize", _DWORD), ("cntUsage", _DWORD), ("th32ProcessID", _DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", _DWORD),
+        ("cntThreads", _DWORD), ("th32ParentProcessID", _DWORD),
+        ("pcPriClassBase", ctypes.c_int32), ("dwFlags", _DWORD),
+        ("szExeFile", ctypes.c_uint16 * 260),
+    ]
+
+
+class _FileTime(ctypes.Structure):
+    _fields_ = [("low", _DWORD), ("high", _DWORD)]
+
+
+def _win32_layouts(pointer_size: int) -> tuple[type, type, type]:
+    """The documented native PBI, PEB prefix and process-parameters prefix."""
+    pointer = {4: ctypes.c_uint32, 8: ctypes.c_uint64}[pointer_size]
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [("Length", ctypes.c_uint16), ("MaximumLength", ctypes.c_uint16),
+                    ("Buffer", pointer)]
+
+    class BasicInformation(ctypes.Structure):
+        _fields_ = [("ExitStatus", ctypes.c_int32), ("PebBaseAddress", pointer),
+                    ("AffinityMask", pointer), ("BasePriority", ctypes.c_int32),
+                    ("UniqueProcessId", pointer), ("InheritedFromUniqueProcessId", pointer)]
+
+    class Peb(ctypes.Structure):
+        _fields_ = [("Reserved1", ctypes.c_byte * 4), ("Reserved3", pointer * 2),
+                    ("Ldr", pointer), ("ProcessParameters", pointer)]
+
+    class Parameters(ctypes.Structure):
+        _fields_ = [("Reserved1", ctypes.c_byte * 16), ("Reserved2", pointer * 10),
+                    ("ImagePathName", UnicodeString), ("CommandLine", UnicodeString)]
+
+    return BasicInformation, Peb, Parameters
+
+
+class Win32ProcessOps:
+    """Injectable stdlib-only Win32 boundary; DLLs load only on first Windows use.
+
+    Tests can supply DLL-shaped objects with ``dll_loader`` and an error reader.
+    ``pointer_size`` models a native 32- or 64-bit inspector in those tests. Remote
+    PEB reads require a matching x86/x64 architecture, never a guessed layout.
+    Every acquired handle or Shell32 allocation is released before returning.
+    """
+
+    def __init__(
+        self, *, dll_loader: Callable[[str], Any] | None = None,
+        get_last_error: Callable[[], int] | None = None, pointer_size: int | None = None,
+    ) -> None:
+        if dll_loader is None:
+            dll_loader = lambda name: ctypes.WinDLL(name, use_last_error=True)
+        self._last_error = get_last_error or ctypes.get_last_error
+        self.pointer_size = pointer_size or ctypes.sizeof(_HANDLE)
+        self._basic, self._peb, self._parameters = _win32_layouts(self.pointer_size)
+        kernel = dll_loader("kernel32.dll")
+        shell = dll_loader("shell32.dll")
+
+        def bind(dll: Any, name: str, result: Any, *args: Any) -> Any:
+            function = getattr(dll, name)
+            function.restype, function.argtypes = result, list(args)
+            return function
+
+        pointer = ctypes.c_void_p
+        dword_pointer = ctypes.POINTER(_DWORD)
+        self._open = bind(kernel, "OpenProcess", _HANDLE, _DWORD, _BOOL, _DWORD)
+        self._close = bind(kernel, "CloseHandle", _BOOL, _HANDLE)
+        self._wait = bind(kernel, "WaitForSingleObject", _DWORD, _HANDLE, _DWORD)
+        self._exit_code = bind(kernel, "GetExitCodeProcess", _BOOL, _HANDLE, dword_pointer)
+        self._times = bind(kernel, "GetProcessTimes", _BOOL, _HANDLE,
+                           *([ctypes.POINTER(_FileTime)] * 4))
+        self._snapshot = bind(kernel, "CreateToolhelp32Snapshot", _HANDLE, _DWORD, _DWORD)
+        self._first = bind(kernel, "Process32FirstW", _BOOL, _HANDLE,
+                           ctypes.POINTER(_ProcessEntry32W))
+        self._next = bind(kernel, "Process32NextW", _BOOL, _HANDLE,
+                          ctypes.POINTER(_ProcessEntry32W))
+        self._image = bind(kernel, "QueryFullProcessImageNameW", _BOOL, _HANDLE, _DWORD,
+                           ctypes.c_wchar_p, dword_pointer)
+        self._read = bind(kernel, "ReadProcessMemory", _BOOL, _HANDLE, pointer, pointer,
+                          ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
+        self._current = bind(kernel, "GetCurrentProcess", _HANDLE)
+        self._free = bind(kernel, "LocalFree", _HANDLE, pointer)
+        self._split = bind(shell, "CommandLineToArgvW", ctypes.POINTER(ctypes.c_wchar_p),
+                           ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int))
+        try:
+            self._wow64 = bind(kernel, "IsWow64Process2", _BOOL, _HANDLE,
+                               ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint16))
+        except AttributeError:
+            self._wow64 = None
+        # Runtime lookup is required: this internal NT interface may be absent.
+        try:
+            self._query = bind(dll_loader("ntdll.dll"), "NtQueryInformationProcess",
+                               ctypes.c_int32, _HANDLE, _DWORD, pointer, _DWORD, dword_pointer)
+        except (AttributeError, OSError):
+            self._query = None
+
+    def _handle_is_alive(self, handle: int) -> bool:
+        # Wait first: an exited program can itself have used exit code STILL_ACTIVE.
+        code = _DWORD()
+        return (self._wait(handle, 0) == _WAIT_TIMEOUT
+                and bool(self._exit_code(handle, ctypes.byref(code)))
+                and code.value == _STILL_ACTIVE)
+
+    def is_alive(self, pid: int) -> bool:
+        if not _valid_win_pid(pid):
+            return False
+        handle = self._open(_QUERY_LIMITED | _SYNCHRONIZE, False, pid)
+        if not handle:
+            return False
+        try:
+            return self._handle_is_alive(handle)
+        finally:
+            self._close(handle)
+
+    def creation_time(self, pid: int) -> int | None:
+        if not _valid_win_pid(pid):
+            return None
+        handle = self._open(_QUERY_LIMITED | _SYNCHRONIZE, False, pid)
+        if not handle:
+            return None
+        try:
+            created, exited, kernel, user = (_FileTime() for _ in range(4))
+            if not self._times(handle, *(ctypes.byref(t) for t in (created, exited, kernel, user))):
+                return None
+            value = (created.high << 32) | created.low
+            return value if value > 0 and self._handle_is_alive(handle) else None
+        finally:
+            self._close(handle)
+
+    def snapshot(self) -> dict[int, int] | None:
+        """A single Toolhelp parent map, or None for a failed/partial enumeration."""
+        handle = self._snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not handle or handle == _HANDLE(-1).value:
+            return None
+        try:
+            entry = _ProcessEntry32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            parents: dict[int, int] = {}
+            found = self._first(handle, ctypes.byref(entry))
+            while found:
+                if entry.th32ProcessID in parents:
+                    return None
+                parents[entry.th32ProcessID] = entry.th32ParentProcessID
+                found = self._next(handle, ctypes.byref(entry))
+            return parents if self._last_error() == 18 else None  # ERROR_NO_MORE_FILES
+        finally:
+            self._close(handle)
+
+    def executable(self, pid: int) -> str | None:
+        if not _valid_win_pid(pid):
+            return None
+        handle = self._open(_QUERY_LIMITED, False, pid)
+        if not handle:
+            return None
+        try:
+            capacity = 260
+            while capacity <= 32768:
+                buffer = ctypes.create_unicode_buffer(capacity)
+                size = _DWORD(capacity)
+                if self._image(handle, 0, buffer, ctypes.byref(size)):
+                    value = buffer[:size.value]
+                    return value if 0 < size.value < capacity and "\0" not in value else None
+                if self._last_error() != 122 or capacity == 32768:  # ERROR_INSUFFICIENT_BUFFER
+                    return None
+                capacity = min(capacity * 2, 32768)
+            return None
+        finally:
+            self._close(handle)
+
+    def _same_architecture(self, handle: int) -> bool:
+        if self._wow64 is None:
+            return False
+
+        def machine(process: int) -> int | None:
+            emulated, native = ctypes.c_uint16(), ctypes.c_uint16()
+            if not self._wow64(process, ctypes.byref(emulated), ctypes.byref(native)):
+                return None
+            return emulated.value or native.value
+
+        target = machine(handle)
+        own = machine(self._current())
+        return target == own and {0x014C: 4, 0x8664: 8}.get(target) == self.pointer_size
+
+    def _read_memory(self, handle: int, address: int, size: int) -> bytes | None:
+        if (not 0 < size <= _MAX_WIN_CMDLINE_BYTES
+                or not 0 < address <= (1 << (8 * self.pointer_size)) - size):
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        read = ctypes.c_size_t()
+        if not self._read(handle, address, buffer, size, ctypes.byref(read)) or read.value != size:
+            return None
+        return buffer.raw
+
+    def command_line(self, pid: int) -> str | None:
+        """Read the same-architecture PEB CommandLine; never fall back to our own argv."""
+        if not _valid_win_pid(pid) or self._query is None:
+            return None
+        handle = self._open(0x0400 | 0x0010 | _SYNCHRONIZE, False, pid)
+        if not handle:
+            return None
+        try:
+            if not self._handle_is_alive(handle) or not self._same_architecture(handle):
+                return None
+            basic, size = self._basic(), _DWORD()
+            if (self._query(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic), ctypes.byref(size)) < 0
+                    or size.value != ctypes.sizeof(basic) or basic.UniqueProcessId != pid):
+                return None
+            if basic.PebBaseAddress % self.pointer_size:
+                return None
+            raw = self._read_memory(handle, basic.PebBaseAddress, ctypes.sizeof(self._peb))
+            if raw is None:
+                return None
+            parameters = self._peb.from_buffer_copy(raw).ProcessParameters
+            if parameters % self.pointer_size:
+                return None
+            raw = self._read_memory(handle, parameters, ctypes.sizeof(self._parameters))
+            if raw is None:
+                return None
+            command = self._parameters.from_buffer_copy(raw).CommandLine
+            length, maximum, address = command.Length, command.MaximumLength, command.Buffer
+            if (not 0 < length <= maximum <= _MAX_WIN_CMDLINE_BYTES
+                    or length % 2 or maximum % 2 or not address or address % 2):
+                return None
+            raw = self._read_memory(handle, address, length)
+            if raw is None:
+                return None
+            # Check the descriptor again to detect a concurrent command-line rewrite.
+            updated = self._read_memory(handle, parameters, ctypes.sizeof(self._parameters))
+            if updated is None:
+                return None
+            check = self._parameters.from_buffer_copy(updated).CommandLine
+            if ((check.Length, check.MaximumLength, check.Buffer) != (length, maximum, address)
+                    or not self._handle_is_alive(handle)):
+                return None
+            try:
+                text = raw.decode("utf-16-le")
+            except UnicodeError:
+                return None
+            return text if "\0" not in text else None
+        finally:
+            self._close(handle)
+
+    def command_line_to_argv(self, command_line: str) -> list[str]:
+        try:
+            size = len(command_line.encode("utf-16-le"))
+        except UnicodeError:
+            return []
+        if not 0 < size <= _MAX_WIN_CMDLINE_BYTES or "\0" in command_line:
+            return []
+        count = ctypes.c_int()
+        argv = self._split(command_line, ctypes.byref(count))
+        if not argv:
+            return []
+        try:
+            if not 0 < count.value <= len(command_line) + 1:
+                return []
+            result = [argv[index] for index in range(count.value)]
+            return result if all(isinstance(arg, str) for arg in result) else []
+        finally:
+            self._free(argv)
+
+
+_WIN32_OPS: Win32ProcessOps | None = None
+
+
+def _valid_win_pid(pid: int) -> bool:
+    return not isinstance(pid, bool) and isinstance(pid, int) and 0 < pid <= 0xFFFFFFFF
+
+
+def _get_win32_ops(injected: Win32ProcessOps | None) -> Win32ProcessOps | None:
+    global _WIN32_OPS
+    if injected is not None:
+        return injected
+    if _WIN32_OPS is None:
+        try:
+            _WIN32_OPS = Win32ProcessOps()
+        except (OSError, AttributeError):
+            return None
+    return _WIN32_OPS
+
+
+def _win32_lineage(
+    pid: int, max_depth: int, ops: Win32ProcessOps,
+) -> tuple[list[tuple[int, int]], bool]:
+    """Return verified (PID, creation FILETIME) pairs and whether parent zero was reached."""
+    if (not _valid_win_pid(pid) or isinstance(max_depth, bool)
+            or not isinstance(max_depth, int) or max_depth <= 0):
+        return [], False
+    try:
+        initial_time = ops.creation_time(pid)
+        parents = ops.snapshot()
+    except OSError:
+        return [], False
+    if initial_time is None or parents is None:
+        return [], False
+    chain: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    child_time: int | None = None
+    complete = False
+    while _valid_win_pid(pid) and pid not in seen and len(chain) < max_depth:
+        try:
+            created = ops.creation_time(pid)
+        except OSError:
+            break
+        if (pid not in parents or created is None
+                or (not chain and created != initial_time)
+                or (child_time is not None and created > child_time)):
+            break
+        chain.append((pid, created))
+        seen.add(pid)
+        parent = parents[pid]
+        if parent == 0 and not isinstance(parent, bool):
+            complete = True
+            break
+        child_time, pid = created, parent
+    # A PID may have exited or been reused while we walked the snapshot.
+    for index, (pid, created) in enumerate(chain):
+        try:
+            stable = ops.creation_time(pid) == created
+        except OSError:
+            stable = False
+        if not stable:
+            return chain[:index], False
+    return chain, complete
+
+
+def win32_process_executable(
+    pid: int, *, win32_ops: Win32ProcessOps | None = None,
+) -> str | None:
+    """Resolve a Windows process image via QueryFullProcessImageNameW, or return None."""
+    if not _valid_win_pid(pid) or (win32_ops is None and sys.platform != "win32"):
+        return None
+    ops = _get_win32_ops(win32_ops)
+    try:
+        return ops.executable(pid) if ops is not None else None
+    except OSError:
+        return None
+
+
+def resolve_win_executable(
+    command: str, *, path: str | None = None, pathext: str | None = None,
+    is_file: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Search Windows PATH/PATHEXT without implicitly searching the current directory.
+
+    An explicit directory is honored. Returned .cmd/.bat files still need a shell;
+    this helper does not launch anything or introduce shell quoting.
+    """
+    if not isinstance(command, str) or not command or "\0" in command or '"' in command:
+        return None
+    check = is_file or os.path.isfile
+    search = os.environ.get("PATH", "") if path is None else path
+    extensions = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD") if pathext is None else pathext
+    suffixes = [ext for ext in extensions.split(";") if ext.startswith(".") and not any(
+        char in ext for char in '/\\\0" '
+    )]
+    suffixes = list(dict.fromkeys(ext.lower() for ext in suffixes))
+    explicit = bool(ntpath.dirname(command))
+    folders = [""] if explicit else [part.strip('"') for part in search.split(";") if part.strip('"')]
+    # An explicitly suffixed executable is not turned into e.g. zellij.exe.cmd.
+    endings = [""] if ntpath.splitext(command)[1] else suffixes
+    for folder in folders:
+        for suffix in endings:
+            candidate = ntpath.normpath(ntpath.join(folder, command + suffix))
+            try:
+                if check(candidate):
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def quote_win_cmdline(argv: Sequence[str]) -> str:
+    """Quote argv for CreateProcess/CRT parsing, not for cmd.exe or PowerShell."""
+    if isinstance(argv, (str, bytes)) or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
+        raise ValueError("Windows argv must contain strings without NUL characters")
+    return subprocess.list2cmdline(argv)
+
+
+def process_argv(pid: int, *, win32_ops: Win32ProcessOps | None = None) -> list[str]:
     """Return the command line of *pid*, or an empty list if it cannot be read."""
+    if win32_ops is not None or sys.platform == "win32":
+        if not _valid_win_pid(pid):
+            return []
+        ops = _get_win32_ops(win32_ops)
+        if ops is None:
+            return []
+        try:
+            command = ops.command_line(pid)
+            return ops.command_line_to_argv(command) if command else []
+        except OSError:
+            return []
     try:
         raw = (_PROC / str(pid) / "cmdline").read_bytes()
     except OSError:
@@ -48,8 +453,16 @@ def _read_proc_stat(pid: int) -> tuple[str, int] | None:
     return state_raw.decode("ascii"), ppid
 
 
-def is_pid_alive(pid: int) -> bool:
-    """Return whether *pid* has a readable ``/proc/<pid>/stat`` entry in a live process state."""
+def is_pid_alive(pid: int, *, win32_ops: Win32ProcessOps | None = None) -> bool:
+    """Check a live process handle on Windows, or a live ``/proc/<pid>/stat`` entry."""
+    if win32_ops is not None or sys.platform == "win32":
+        if not _valid_win_pid(pid):
+            return False
+        ops = _get_win32_ops(win32_ops)
+        try:
+            return ops.is_alive(pid) if ops is not None else False
+        except OSError:
+            return False
     if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
         return False
     parsed = _read_proc_stat(pid)
@@ -59,12 +472,24 @@ def is_pid_alive(pid: int) -> bool:
     return state not in ("Z", "X", "x")
 
 
-def ancestor_pids(start_pid: int | None = None, *, max_depth: int = 64) -> list[int]:
-    """Walk ``/proc/<pid>/stat`` upward from *start_pid* (default ``os.getppid()``).
+def ancestor_pids(
+    start_pid: int | None = None, *, max_depth: int = 64,
+    win32_ops: Win32ProcessOps | None = None,
+) -> list[int]:
+    """Walk upward from *start_pid* (default ``os.getppid()``).
 
-    Stops cleanly on ``pid <= 1``, a parent cycle, a missing or unreadable ``/proc`` entry, or
-    *max_depth*.
+    Linux/macOS retain the ``/proc`` walk, stopping at ``pid <= 1``. Windows uses
+    one Toolhelp snapshot, stops at parent zero, and rejects unverified creation
+    times or parents newer than children. Both guard cycles and *max_depth*.
     """
+    if win32_ops is not None or sys.platform == "win32":
+        ops = _get_win32_ops(win32_ops)
+        if ops is None:
+            return []
+        chain, _complete = _win32_lineage(
+            os.getppid() if start_pid is None else start_pid, max_depth, ops,
+        )
+        return [pid for pid, _created in chain]
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth <= 0:
         return []
     pid = os.getppid() if start_pid is None else start_pid
@@ -123,13 +548,51 @@ def _sees_every_process(name: str) -> bool:
     return any(runs_baton(process_argv(pid), name) for pid in pids)
 
 
-def launch_origin(name: str) -> Origin:
+def _win32_is_host(argv: Sequence[str], executable: str) -> bool:
+    base = ntpath.basename(executable).lower()
+    if ntpath.splitext(base)[0] in HOSTS and ntpath.splitext(base)[1] in (".exe", ".com"):
+        return True
+    if base not in ("node.exe", "nodejs.exe", "python.exe", "pythonw.exe", "py.exe") or len(argv) < 2:
+        return False
+    script, extension = ntpath.splitext(ntpath.basename(argv[1]).lower())
+    return script in HOSTS and extension in (".js", ".cjs", ".mjs", ".py")
+
+
+def _win32_launch_origin(name: str, ops: Win32ProcessOps) -> Origin:
+    # Include this process to verify that its parent PID has not been recycled.
+    chain, complete = _win32_lineage(os.getpid(), 64, ops)
+    if not chain:
+        return "unknown"
+    hosts = 0
+    above = 0
+    for pid, created in chain[1:]:
+        argv = process_argv(pid, win32_ops=ops)
+        executable = win32_process_executable(pid, win32_ops=ops)
+        try:
+            stable = ops.creation_time(pid) == created
+        except OSError:
+            stable = False
+        if not argv or not executable or not stable:
+            return "unknown"
+        if runs_baton(argv, name):
+            if not above or not hosts:
+                return "outside"
+            return "nested" if hosts > 1 else "launched"
+        hosts += _win32_is_host(argv, executable)
+        above += 1
+    return "outside" if complete else "unknown"
+
+
+def launch_origin(name: str, *, win32_ops: Win32ProcessOps | None = None) -> Origin:
     """Tell the coordinator that `portula coord` launched from any session below it.
 
     An environment and a first-come session ID cannot: children inherit the one and may be first
     with the other, and ``/clear`` or ``/new`` changes the coordinator's own ID. The environment may
     even be another terminal's: Codex's shared background server keeps that of whoever started it.
     """
+    if win32_ops is not None or sys.platform == "win32":
+        ops = _get_win32_ops(win32_ops)
+        return _win32_launch_origin(name, ops) if ops is not None else "unknown"
     above: list[tuple[list[str], int]] = []
     pid = os.getppid()
     while pid != 1:
@@ -157,4 +620,8 @@ def launch_origin(name: str) -> Origin:
     return "nested" if any(_is_host(argv, script=True) for argv, _ in above[host + 1 :]) else "launched"
 
 
-__all__ = ["Origin", "ancestor_pids", "is_pid_alive", "launch_origin", "process_argv", "runs_baton"]
+__all__ = [
+    "Origin", "Win32ProcessOps", "ancestor_pids", "is_pid_alive", "launch_origin",
+    "process_argv", "runs_baton", "win32_process_executable", "resolve_win_executable",
+    "quote_win_cmdline",
+]

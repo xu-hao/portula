@@ -16,6 +16,13 @@
 
 ### Added
 
+- Add injectable, stdlib-only Win32 process inspection with nonblocking liveness,
+  Toolhelp ancestry verified by process creation times, executable image lookup,
+  bounded PEB command-line reads and Windows argument parsing, process-based launch
+  origin classification, and reusable Windows executable/quoting helpers. Linux
+  and macOS process behavior is unchanged. Document the Windows inspection contract
+  and limits in `docs/win32-process.md` (#64).
+
 - Add the first-principles technical report `docs/causal-ledger.md` covering the
   append-only causal ledger, `/proc` lineage and passive `PORTULA_*` env-leak detection,
   `(S x S) \ T` conformance grading across all 9 `ANOMALY_CODES`,
