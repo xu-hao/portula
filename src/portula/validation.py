@@ -178,6 +178,15 @@ def normalize_label(value: object, *, field: str = "label", max_len: int = 512) 
     return normalize_identifier(value, field=field, max_len=max_len)
 
 
+def normalize_project(value: object, *, field: str = "project", max_len: int = 128) -> str:
+    """Validate a non-empty, printable project identifier without whitespace."""
+    if not isinstance(value, str) or not value or len(value) > max_len:
+        raise PortulaError(f"{field}: expected a non-empty project identifier (<= {max_len} chars)")
+    if not value.isprintable() or has_control_chars(value) or any(ch.isspace() for ch in value):
+        raise PortulaError(f"{field}: project identifier must not contain whitespace or control characters")
+    return value
+
+
 def normalize_org_status(value: object, *, field: str = "status") -> str:
     """Validate an ``org_nodes.status`` lifecycle value."""
     if not isinstance(value, str):

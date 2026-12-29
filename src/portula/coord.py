@@ -58,10 +58,11 @@ _SESSION_ENV_KEYS_TO_STRIP: tuple[str, ...] = (
     "CLAUDE_SESSION_ID",
     "AGY_CONVERSATION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
-    # A parent node or a label belongs to the session that was delegated with it, not to a
+    # A parent node, label or project belongs to the session delegated with it, not to a
     # coordinator started from there, nor to what that coordinator starts in turn.
     "PORTULA_PARENT_NODE",
     "PORTULA_LABEL",
+    "PORTULA_PROJECT",
     # 0.1.0 and 0.2.0 exported or read these.
     "PORTULA_BATON_WORKSTREAM",
     "PORTULA_WORKSTREAM",

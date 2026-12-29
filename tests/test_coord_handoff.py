@@ -1658,6 +1658,41 @@ with open({str(log_file)!r}, "w", encoding="utf-8") as fh:
     assert not good.exists()
 
 
+@pytest.mark.parametrize("host", ["claude", "codex", "agy"])
+def test_coord_strips_project_from_snapshot_attach_plan_and_launched_host(
+    tmp_path: Path, fake_tmux_bin: Path, host: str,
+) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    seen = tmp_path / "host-project.json"
+    write_executable(
+        fake_tmux_bin / host,
+        f"""
+import json, os
+from pathlib import Path
+Path({str(seen)!r}).write_text(json.dumps(os.environ.get("PORTULA_PROJECT")), encoding="utf-8")
+""",
+    )
+    code, out, err = run_cli(
+        ["coord", "--host", host, "--no-attach", "--json"], cwd=repo, env={"PORTULA_PROJECT": "caller-project"},
+    )
+    assert (code, err) == (0, "")
+    result = json.loads(out)
+    assert "PORTULA_PROJECT" not in result["attach_plan"]["env"]
+    assert "PORTULA_PROJECT" not in coord.build_baton_env_vars(
+        {**result["baton"], "project": "portula"}, state_root=tmp_path / "state",
+    )
+    start = next(args for args in tmux_calls(fake_tmux_bin) if "new-session" in args)
+    snapshot = Path(start[start.index("--env-file") + 1])
+    assert "PORTULA_PROJECT" not in json.loads(snapshot.read_text(encoding="utf-8"))
+    code, _, err = run_cli(
+        ["_coord-run", "--env-file", str(snapshot), "--no-loop"], cwd=repo,
+        env={"PORTULA_PROJECT": "tmux-server-project"},
+    )
+    assert code == 0, err
+    assert json.loads(seen.read_text(encoding="utf-8")) is None
+    assert not snapshot.exists()
+
+
 # ---------------------------------------------------------------------------
 # 5. Review-driven regression tests (caller safety, attach atomicity, edge cases)
 # ---------------------------------------------------------------------------

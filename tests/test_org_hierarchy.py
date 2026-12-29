@@ -110,6 +110,225 @@ def repo(tmp_path: Path) -> Path:
     return init_git_repo(tmp_path / "repo")
 
 
+@pytest.mark.parametrize("value", ["portula", "team/core", "Core_2", "工具", "p" * 128])
+def test_normalize_project_accepts_printable_identifiers(value: str) -> None:
+    from portula.validation import normalize_project
+
+    assert normalize_project(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, 41, "", "p" * 129, "two projects", " portula", "portula ", "a\tb", "a\nb",
+     "a\x00b", "a\x7fb", "a\u0085b", "a\u00a0b", "a\u200bb"],
+)
+def test_normalize_project_rejects_invalid_identifiers(value: object) -> None:
+    from portula.validation import PortulaError, normalize_project
+
+    with pytest.raises(PortulaError, match="project"):
+        normalize_project(value)
+
+
+def test_normalize_project_honors_field_and_length_limit() -> None:
+    from portula.validation import PortulaError, normalize_project
+
+    assert normalize_project("core", max_len=4) == "core"
+    with pytest.raises(PortulaError, match="--project"):
+        normalize_project("cores", field="--project", max_len=4)
+
+
+def test_project_registration_precedence_and_subtree_inheritance(repo: Path) -> None:
+    def register(node_id: str, *args: str, **env: str) -> dict:
+        result = run_json(
+            ["org", "register", "--id", node_id, "--role", "leaf-worker", *args], cwd=repo, env=env,
+        )
+        assert result["format"] == "portula-org-node-v1"
+        return result["node"]
+
+    assert register("root", "--project", "portula")["project"] == "portula"
+    assert register("epic", "--parent", "root")["project"] == "portula"
+    assert register("leaf", PORTULA_PARENT_NODE="epic")["project"] == "portula"
+    assert register("env", "--parent", "root", PORTULA_PROJECT="docs")["project"] == "docs"
+    assert register("flag", "--parent", "root", "--project", "cli", PORTULA_PROJECT="bad value")["project"] == "cli"
+    assert register("unassigned")["project"] is None
+
+    # An omitted project preserves a recorded assignment, even if its parent changes project.
+    run_json(["org", "update", "root", "--project", "next"], cwd=repo)
+    assert register("leaf", "--parent", "root")["project"] == "portula"
+    assert register("unassigned", "--parent", "root")["project"] == "next"
+    assert {n["node_id"]: n["project"] for n in run_json(["org"], cwd=repo)["nodes"]}["epic"] == "portula"
+
+
+def test_project_upsert_uses_effective_parent_and_preserves_assignments(repo: Path) -> None:
+    store = store_for(repo)
+    for node_id in ("first", "second"):
+        store.upsert_org_node(node_id=node_id, role="project-coordinator", project=node_id)
+    node = store.upsert_org_node(
+        node_id="worker", role="leaf-worker", parent_node_id="first", inherit_parent_project=False,
+    )
+    assert node["project"] is None
+    node = store.upsert_org_node(
+        node_id="worker", role="reviewer", parent_node_id="second", source="hook",
+        keep_existing_assignment=True,
+    )
+    assert (node["parent_node_id"], node["project"]) == ("first", "first")
+    node = store.upsert_org_node(
+        node_id="worker", role="reviewer", parent_node_id="second", project="explicit",
+        keep_existing_assignment=True,
+    )
+    assert (node["parent_node_id"], node["project"]) == ("first", "explicit")
+    node = store.upsert_org_node(
+        node_id="worker", role="reviewer", parent_node_id="second", keep_existing_assignment=True,
+    )
+    assert node["project"] == "explicit"
+    assert store.upsert_org_node(node_id="worker", role="reviewer", parent_node_id="second")["project"] == "explicit"
+    assert store.upsert_org_node(node_id="orphan", role="reviewer", parent_node_id="missing")["project"] is None
+
+
+def test_project_update_and_reparenting_only_fill_unassigned_nodes(repo: Path) -> None:
+    store = store_for(repo)
+    store.upsert_org_node(node_id="parent", role="project-coordinator", project="portula")
+    store.upsert_org_node(node_id="worker", role="leaf-worker")
+
+    def update(*args: str) -> dict:
+        return run_json(["org", "update", "worker", *args], cwd=repo)["node"]
+
+    assert update("--parent", "parent")["project"] == "portula"
+    assert update("--clear-project")["project"] is None
+    assert update("--label", "Still unassigned")["project"] is None
+    assert update("--parent", "parent", "--project", "docs")["project"] == "docs"
+    assert update("--clear-parent")["project"] == "docs"
+    assert update("--parent", "parent")["project"] == "docs"
+    assert update("--parent", "parent", "--clear-project")["project"] is None
+    assert update("--project", "portula")["project"] == "portula"
+    before = store.get_org_node("worker")
+    from portula.validation import PortulaError
+
+    with pytest.raises(PortulaError, match="--project.*--clear-project"):
+        store.update_org_node("worker", project="docs", clear_project=True)
+    code, _, _ = run_cli(["org", "update", "worker", "--project", "docs", "--clear-project"], cwd=repo)
+    assert code == 2
+    assert store.get_org_node("worker") == before
+
+
+@pytest.mark.parametrize("project", ["", "bad value", "p" * 129, "a\u200bb"])
+def test_project_cli_rejects_invalid_flags_and_environment(repo: Path, project: str) -> None:
+    run_json(["org", "register", "--id", "worker", "--role", "leaf-worker"], cwd=repo)
+    for args, env in (
+        (["org", "--project", project], {}),
+        (["org", "tree", "--project", project], {}),
+        (["org", "register", "--id", "new", "--role", "leaf-worker", "--project", project], {}),
+        (["org", "register", "--id", "new", "--role", "leaf-worker"], {"PORTULA_PROJECT": project}),
+        (["org", "update", "worker", "--project", project], {}),
+    ):
+        code, _, err = run_cli(args, cwd=repo, env=env)
+        assert code == 1 and "project" in err
+    assert store_for(repo).get_org_node("new") is None
+    assert store_for(repo).get_org_node("worker")["project"] is None
+
+
+@pytest.mark.parametrize("subcommand", [[], ["tree"]], ids=["org", "tree"])
+def test_project_filter_keeps_connecting_ancestors_and_combines_with_baton(repo: Path, subcommand: list[str]) -> None:
+    store = store_for(repo)
+    for node_id, parent, baton, project, status in (
+        ("root", None, "ops", None, "done"),
+        ("bridge", "root", "ops", "docs", "done"),
+        ("match", "bridge", "ops", "portula", "active"),
+        ("other", "match", "ops", "docs", "active"),
+        ("history", "root", "ops", "portula", "done"),
+        ("outside", None, "elsewhere", "portula", "waiting"),
+    ):
+        store.upsert_org_node(
+            node_id=node_id, parent_node_id=parent, baton=baton, project=project,
+            role="leaf-worker", status=status,
+        )
+
+    def view(*args: str) -> dict:
+        return run_json(["org", *subcommand, "--project", "portula", *args], cwd=repo)
+
+    filtered = view()
+    assert filtered["format"] == "portula-org-v1"
+    assert filtered["project"] == "portula"
+    assert [n["node_id"] for n in filtered["nodes"]] == ["root", "bridge", "match", "outside"]
+    assert filtered["counts"]["total"] == 4
+    assert [n["node_id"] for n in view("--baton", "ops")["nodes"]] == ["root", "bridge", "match"]
+    assert {n["node_id"] for n in view("--all")["nodes"]} == {"root", "bridge", "match", "history", "outside"}
+    assert run_json(["org", *subcommand, "--project", "missing"], cwd=repo)["nodes"] == []
+    assert run_json(["org", *subcommand], cwd=repo)["project"] is None
+
+    # An active ancestor cannot keep an otherwise finished project visible.
+    store.update_org_node("root", status="active")
+    store.upsert_org_node(
+        node_id="finished-project", parent_node_id="root", role="reviewer", project="archived", status="done",
+    )
+    assert run_json(["org", *subcommand, "--project", "archived"], cwd=repo)["nodes"] == []
+    historical = run_json(["org", *subcommand, "--project", "archived", "--all"], cwd=repo)
+    assert [n["node_id"] for n in historical["nodes"]] == ["root", "finished-project"]
+
+
+def test_project_filter_does_not_create_a_missing_store(repo: Path) -> None:
+    assert run_json(["org", "--project", "portula"], cwd=repo)["nodes"] == []
+    assert not store_for(repo).roots.state_root.exists()
+
+
+def test_project_store_validates_both_write_paths(repo: Path) -> None:
+    from portula.validation import PortulaError
+
+    store = store_for(repo)
+    before = store.upsert_org_node(node_id="worker", role="leaf-worker", project="portula")
+    with pytest.raises(PortulaError, match="project"):
+        store.upsert_org_node(node_id="worker", role="reviewer", project="bad value")
+    with pytest.raises(PortulaError, match="project"):
+        store.update_org_node("worker", project="bad value")
+    assert store.get_org_node("worker") == before
+
+
+def test_project_assignment_survives_baton_synchronization(repo: Path) -> None:
+    run_json(["coord", "--name", "ops", "--host", "codex", "--no-attach"], cwd=repo)
+    node = run_json(["org", "update", "baton:ops", "--project", "portula"], cwd=repo)["node"]
+    assert node["project"] == "portula"
+    run_json(["handoff", "--release", "--name", "ops"], cwd=repo)
+    node = store_for(repo).get_org_node("baton:ops")
+    assert (node["status"], node["project"]) == ("released", "portula")
+
+
+@pytest.mark.parametrize("fmt", ["tree", "mobile", "markdown", "mermaid"])
+def test_project_is_visible_in_every_org_renderer_and_confirmation(repo: Path, fmt: str) -> None:
+    code, out, err = run_cli(
+        ["org", "register", "--role", "project-coordinator", "--id", "root", "--project", "portula"], cwd=repo,
+    )
+    assert (code, err) == (0, "") and "project=portula" in out
+    code, out, err = run_cli(["org", "--format", fmt], cwd=repo)
+    assert (code, err) == (0, "") and "project=portula" in out
+    for action in (["update", "root", "--project", "docs"], ["done", "root"]):
+        code, out, err = run_cli(["org", *action], cwd=repo)
+        assert (code, err) == (0, "") and "project=docs" in out
+
+
+@pytest.mark.parametrize("width", [28, 40, 80])
+def test_project_mobile_card_respects_width_for_long_identifiers(repo: Path, width: int) -> None:
+    run_json(["org", "register", "--role", "leaf-worker", "--id", "worker", "--project", "p" * 128], cwd=repo)
+    code, out, err = run_cli(["org", "--format", "mobile", "--width", str(width)], cwd=repo)
+    assert (code, err) == (0, "")
+    assert "project=" in out and "…" in out
+    assert all(len(line) <= width for line in out.splitlines())
+
+
+def test_project_renderer_escapes_markup_in_identifiers(repo: Path) -> None:
+    from markdown_it import MarkdownIt
+
+    project = 'core_<x>|["tag"]`*'
+    run_json(["org", "register", "--id", "worker", "--role", "leaf-worker", "--project", project], cwd=repo)
+    code, markdown, err = run_cli(["org", "--format", "markdown"], cwd=repo)
+    assert (code, err) == (0, "")
+    rendered = MarkdownIt().render(markdown)
+    assert "<x>" not in rendered and "&lt;x&gt;" in rendered
+    assert 'project=core\\_&lt;x&gt;|\\["tag"\\]\\`\\*' in markdown
+    code, mermaid, err = run_cli(["org", "--format", "mermaid"], cwd=repo)
+    assert (code, err) == (0, "")
+    assert "project=core_#60;x#62;#124;#91;#quot;tag#quot;#93;#96;*" in mermaid
+
+
 # ---------------------------------------------------------------------------
 # 1. 0.2.0 SQLite in-place migration (sessions CHECK & coordinator_baton)
 # ---------------------------------------------------------------------------
