@@ -541,6 +541,9 @@ goes by the environment and the session ID alone.
 `portula coord` and `portula attach` run every coordinator TUI inside a dedicated
 tmux server, never your own:
 
+The [multiplexer boundary](mux-backend.md) explains target resolution, session
+ownership, batch probes, and how the coordinator uses the tmux backend.
+
 - **Socket:** `tmux -L portula-<hash>`, where `<hash>` is the first 12 hex digits
   of the SHA-256 of the resolved state root, so the user has one server with one
   session per baton. Sessions are named `portula-<name>`. In a name with

@@ -16,6 +16,11 @@
 
 ### Added
 
+- Add an immutable multiplexer backend boundary with a POSIX tmux implementation,
+  preserving coordinator attachment, status, stop, legacy sessions, CLI output, and
+  batched TUI polling. Document its ownership and query rules in
+  `docs/mux-backend.md` (#62).
+
 - Add the first-principles technical report `docs/causal-ledger.md` covering the
   append-only causal ledger, `/proc` lineage and passive `PORTULA_*` env-leak detection,
   `(S x S) \ T` conformance grading across all 9 `ANOMALY_CODES`,
