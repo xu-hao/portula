@@ -13,7 +13,7 @@ import threading
 import pytest
 from textual.widgets import DataTable, Input, OptionList, Static
 
-from portula import tui
+from portula import process, tui
 from portula.cli import main as cli_main
 from portula.config import load_config
 from portula.store import BatonStore
@@ -239,6 +239,7 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         raise AssertionError("a refresh must not clear the table")
 
     monkeypatch.setattr(DataTable, "clear", no_clear)
+    monkeypatch.setattr(process, "is_pid_alive", lambda _pid: True)
     app = build(store)
     async with app.run_test(size=size) as pilot:
         await loaded(pilot)
@@ -274,7 +275,9 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         )
         assert column(app, "org", "NODE") == expected_initial_nodes
         assert rendered_table_column(app, "org", "NODE") == expected_initial_nodes
-        assert column(app, "org", "STATE") == ["active"] * 6 + ["waiting"]
+        # epic:19 is an epic-coordinator (tier 2) directly under portfolio-coordinator baton:ops (tier 0),
+        # so the ledger grades it as a layer_skip_fork violation and TUI marks its STATE with `!`.
+        assert column(app, "org", "STATE") == ["active", "active", "active", "active", "!active", "active", "waiting"]
         assert column(app, "org", "HOST") == ["claude", "claude", "codex", "codex", "agy", "codex", "claude"]
         assert column(app, "org", "BATON") == ["—", "—", "ops", "ops-api", "ops", "ops", "ops"]
         assert column(app, "org", "GEN") == ["—", "—", "2", "1", "—", "—", "—"]
@@ -739,10 +742,12 @@ async def test_m_previews_the_chat_renderings_and_question_mark_lists_the_keys(
         await pilot.pause()
         assert text(app, "#show-title") == "Keys"
         listed = text(app, "#show-body")
-        assert listed.splitlines()[:11] == [
+        assert listed.splitlines()[:13] == [
             "v, tab switch between the org chart and the batons",
             "enter  everything about the selected row",
+            "[, ]   scroll the detail pane up or down",
             "h      hide finished and released history",
+            "P      show probe fibers",
             "b      baton filter",
             "p      project filter",
             "f      role filter",
@@ -1393,3 +1398,227 @@ async def test_tui_loads_deep_hidden_finished_history_without_recursion_error(re
         await pilot.press("h")
         await pilot.pause()
         assert len(keys(app, "org")) == 1151
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_tui_violation_and_dead_pid_badges_preserve_width_budget(
+    repo: Path, size: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = store_for(repo)
+    live_pid = os.getpid()
+    dead_pid = 999991
+    monkeypatch.setattr(process, "is_pid_alive", lambda pid: pid == live_pid)
+
+    store.upsert_org_node(
+        node_id="proj:main",
+        role="project-coordinator",
+        project="portula-core",
+        host="claude",
+        label="Main coordinator",
+        now="2026-12-29T10:00:00Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:healthy",
+        role="leaf-worker",
+        parent_node_id="proj:main",
+        project="portula-core",
+        host="codex",
+        pid=live_pid,
+        label="Healthy worker",
+        now="2026-12-29T10:00:10Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:viol",
+        role="leaf-worker",
+        parent_node_id="proj:main",
+        project="portula-core",
+        host="agy",
+        pid=live_pid,
+        inherited_env_leak=True,
+        raw_agent_type="custom-sub",
+        proc_ancestor_node_id="proj:main",
+        env_claimed_parent_id="baton:portfolio",
+        env_claimed_role="project-coordinator",
+        label="Leaked worker",
+        now="2026-12-29T10:00:20Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:dead",
+        role="leaf-worker",
+        parent_node_id="proj:main",
+        project="portula-core",
+        host="codex",
+        status="waiting",
+        pid=dead_pid,
+        label="Dead waiting worker",
+        now="2026-12-29T10:00:30Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:done-dead",
+        role="leaf-worker",
+        parent_node_id="proj:main",
+        project="portula-core",
+        host="codex",
+        status="done",
+        pid=dead_pid,
+        label="Finished dead worker",
+        now="2026-12-29T10:00:40Z",
+    )
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        table = app.query_one("#org", DataTable)
+        widths = {str(col.label): col.width for col in table.ordered_columns}
+        assert table.virtual_size.width <= table.size.width and table.max_scroll_x == 0
+        assert widths["PROJECT"] >= 11 and widths["LABEL"] >= 11
+        if size[0] >= 100:
+            assert widths["PROJECT"] >= 16 and widths["LABEL"] >= 20
+
+        states = dict(zip(keys(app, "org"), column(app, "org", "STATE")))
+        rendered_states = dict(zip(keys(app, "org"), rendered_table_column(app, "org", "STATE")))
+        assert states["proj:main"] == "active"
+        assert states["leaf:healthy"] == "active"
+        assert "!" in states["leaf:viol"]
+        assert "!" in rendered_states["leaf:viol"]
+        assert "!" in states["leaf:dead"]
+        assert "!" in rendered_states["leaf:dead"]
+
+        # Finished node with dead PID does not get a stale dead-PID `!` badge.
+        await pilot.press("h")
+        await pilot.pause()
+        hist_states = dict(zip(keys(app, "org"), column(app, "org", "STATE")))
+        assert hist_states["leaf:done-dead"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_tui_P_toggles_probe_fibers_independently_of_project_filter(
+    repo: Path, size: tuple[int, int]
+) -> None:
+    store = store_for(repo)
+    store.upsert_org_node(
+        node_id="proj:main",
+        role="project-coordinator",
+        project="alpha",
+        host="claude",
+        label="Alpha coordinator",
+        now="2026-12-29T10:00:00Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:delegated",
+        role="leaf-worker",
+        parent_node_id="proj:main",
+        project="alpha",
+        host="codex",
+        fiber_kind="delegated",
+        label="Delegated ticket",
+        now="2026-12-29T10:00:10Z",
+    )
+    store.upsert_org_node(
+        node_id="probe:research",
+        role="leaf-worker",
+        parent_node_id="proj:main",
+        project="alpha",
+        host="claude",
+        fiber_kind="probe",
+        label="Research probe",
+        now="2026-12-29T10:00:20Z",
+    )
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["proj:main", "leaf:delegated"]
+        assert "[probes]" not in text(app, "#subject")
+
+        # Shift+P shows probe fibers and displays [probes] indicator.
+        await pilot.press("P")
+        await pilot.pause()
+        assert keys(app, "org") == ["proj:main", "leaf:delegated", "probe:research"]
+        assert "[probes]" in text(app, "#subject")
+
+        # Help modal reflects the toggle state.
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert "P      hide probe fibers" in text(app, "#show-body")
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Lowercase `p` still opens the Project filter picker.
+        await pilot.press("p")
+        await pilot.pause()
+        assert text(app, "#filter-title") == "Project filter"
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Pressing Shift+P again hides probe fibers.
+        await pilot.press("P")
+        await pilot.pause()
+        assert keys(app, "org") == ["proj:main", "leaf:delegated"]
+        assert "[probes]" not in text(app, "#subject")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_tui_enter_modal_shows_chronological_fiber_timeline_and_dead_pid_warning(
+    repo: Path, size: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = store_for(repo)
+    dead_pid = 999992
+    monkeypatch.setattr(process, "is_pid_alive", lambda _pid: False)
+
+    store.upsert_org_node(
+        node_id="proj:main",
+        role="project-coordinator",
+        project="alpha",
+        host="claude",
+        now="2026-12-29T10:00:00Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:traced",
+        role="leaf-worker",
+        parent_node_id="proj:main",
+        project="alpha",
+        host="claude",
+        pid=dead_pid,
+        raw_agent_type="research-helper",
+        proc_ancestor_node_id="proj:main",
+        env_claimed_parent_id="baton:portfolio",
+        env_claimed_role="project-coordinator",
+        inherited_env_leak=True,
+        label="Traced worker",
+        now="2026-12-29T10:00:10Z",
+    )
+    store.update_org_node(
+        "leaf:traced",
+        status="waiting",
+        now="2026-12-29T10:00:40Z",
+    )
+    store.update_org_node(
+        "leaf:traced",
+        status="active",
+        now="2026-12-29T10:01:40Z",
+    )
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        body = text(app, "#show-body")
+        assert f"stale dead PID {dead_pid}" in body
+        assert "Fiber timeline" in body
+        assert "fiber.fork" in body
+        assert "fiber.status" in body
+        assert "inherited_env_leak" in body
+        assert "proc=proj:main" in body
+        assert "env=baton:portfolio" in body
+        assert "research-helper" in body
+        assert "30s" in body
+        assert "60s" in body
+        timeline = body[body.index("Fiber timeline") :]
+        assert timeline.index("fiber.fork") < timeline.index("10:00:40Z") < timeline.index("10:01:40Z")
+        await pilot.press("escape")
+        await pilot.pause()

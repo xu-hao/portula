@@ -4,6 +4,21 @@
 
 ### Added
 
+- Add strictly read-only `portula org events` (`portula-ledger-v1`) and
+  `portula org audit` (`portula-audit-v1`) commands without creating missing stores or
+  mutating legacy databases: `org events` filters by `--baton`, `--project`, `--node`,
+  `--fiber`, `--since-seq`, `--limit` (applied after filters), and `--violations`,
+  reporting global `head_seq`; `org audit` scopes by `--baton`, `--project`, and
+  `--generation` and summarizes `structure_residuals` (including read-time
+  `stale_dead_pid` detection via `process.is_pid_alive`), `cost_residuals` (exact
+  active vs `waiting` seconds by tier/role/host, terminal outcome counts, and
+  `low-credit` handoff rate), and `calibration_residuals` (`cal`, `bias`, and `flips`
+  across scored claims). Also extend `portula tui` with `!` violation/dead-PID badges in
+  `STATE` (keeping 80-column width budgets), default-hidden `probe` fibers with a `P`
+  (`shift+p`) toggle and `[probes]` header indicator, a scrollable chronological fiber
+  timeline and dead-PID warning inside the `Enter` node modal, and `[` / `]` detail
+  scroll keys plus `P` in the `?` keys modal and CLI docs (#45).
+
 - Add the stdlib-only append-only causal event log (`src/portula/ledger.py`,
   `policy_epochs`, `fiber_counter`, `ledger_events` with `BEFORE UPDATE` /
   `BEFORE DELETE` abort triggers, `ledger_claims`, and `ledger_outcomes`) across

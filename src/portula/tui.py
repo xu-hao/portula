@@ -11,10 +11,11 @@ import sys
 import threading
 from typing import TextIO
 
-from . import frame
+from . import frame, process
 from .coord import tmux_session_name, tmux_session_states, tmux_socket_name
 from .org import (
     MOBILE_ROLE_SHORT,
+    _format_step_seconds,
     _parse_stored_timestamp,
     build_org_view,
     format_age,
@@ -59,14 +60,14 @@ _LONG_HEX_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{16,}(?![0-9a-fA-F])")
 # Label, width in an 80-column terminal, and whether the column holds right-aligned amounts.
 # With one cell of padding on each side of every column, each table is 80 cells wide.
 _ORG_COLUMNS = (
-    ("STATE", 6, False),
+    ("STATE", 7, False),
     ("PROJECT", 11, False),
     ("ROLE", 4, False),
     ("HOST", 4, False),
     ("BATON", 5, False),
     ("GEN", 3, True),
     ("NODE", 13, False),
-    ("LABEL", 13, False),
+    ("LABEL", 12, False),
     ("AGE", 3, False),
 )
 _BATON_COLUMNS = (
@@ -170,8 +171,8 @@ async def _off_loop(operation: Callable[[], object]) -> object:
 def read_snapshot(
     store: BatonStore, *, env: Mapping[str, str], now: str | None = None
 ) -> dict[str, object]:
-    """Read the store and its tmux sessions once, creating nothing."""
-    snap = store.snapshot()
+    """Read the store, ledger events, PID liveness, and tmux sessions once, creating nothing."""
+    snap, events = store.read_snapshot_with_events()
     open_batons = [
         str(baton["name"])
         for baton in snap.coordinator_batons
@@ -182,12 +183,28 @@ def read_snapshot(
         if open_batons
         else {}
     )
+    violation_fibers = {
+        str(event["fiber_id"])
+        for event in events
+        if event.get("conformance") == "violation" and event.get("fiber_id") is not None
+    }
+    dead_pids = {
+        str(node["node_id"])
+        for node in snap.org_nodes
+        if node.get("status") in ("active", "waiting")
+        and type(node.get("pid")) is int
+        and int(node["pid"]) >= 1
+        and not process.is_pid_alive(int(node["pid"]))
+    }
     return {
         "captured_at": utc_now(now),
         "state_root": str(store.roots.state_root),
         "tmux_socket": tmux_socket_name(store.roots.state_root),
         "store": snap,
         "tmux": tmux,
+        "ledger_events": events,
+        "violation_fibers": violation_fibers,
+        "dead_pids": dead_pids,
     }
 
 
@@ -598,8 +615,44 @@ def baton_modal(name: str, snapshot: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _timeline_line(event: Mapping[str, object]) -> str:
+    """Format one chronological ``ledger_events`` row for the node detail modal."""
+    bits = [
+        f"#{event['seq']}",
+        _when(event["recorded_at"]),
+        str(event["event_type"]),
+        f"trigger={event['trigger']}",
+    ]
+    if event.get("from_status") is not None or event.get("to_status") is not None:
+        from_st = _shown(event.get("from_status"))
+        to_st = _shown(event.get("to_status"))
+        bits.append(f"{from_st}→{to_st}")
+    if event.get("from_role") is not None and event.get("to_role") is not None and event["from_role"] != event["to_role"]:
+        bits.append(f"role={event['from_role']}→{event['to_role']}")
+    elif event.get("to_role") is not None:
+        bits.append(f"role={event['to_role']}")
+    if event.get("conformance") == "violation":
+        bits.append(f"VIOLATION:{event.get('anomaly_code') or 'unknown'}")
+    else:
+        bits.append("allowed")
+    if event.get("proc_ancestor_node_id") is not None:
+        bits.append(f"proc={event['proc_ancestor_node_id']}")
+    if event.get("env_claimed_parent_id") is not None or event.get("env_claimed_role") is not None:
+        bits.append(f"env={_shown(event.get('env_claimed_parent_id'))}:{_shown(event.get('env_claimed_role'))}")
+    if event.get("raw_agent_type") is not None:
+        bits.append(f"raw_agent_type={event['raw_agent_type']}")
+    if event.get("launch_origin") is not None:
+        bits.append(f"origin={event['launch_origin']}")
+    if event.get("source") is not None:
+        bits.append(f"src={event['source']}")
+    wall = _format_step_seconds(event.get("step_wall_seconds"))
+    if wall is not None:
+        bits.append(f"wall={wall}")
+    return " ".join(bits)
+
+
 def node_modal(node_id: str, snapshot: Mapping[str, object]) -> str:
-    """Everything recorded about one org node: its ancestors, children, and baton."""
+    """Everything recorded about one org node: ancestors, children, baton, and fiber timeline."""
     snap = snapshot["store"]
     assert isinstance(snap, BatonSnapshot)
     nodes = {str(node["node_id"]): node for node in snap.org_nodes}
@@ -617,14 +670,37 @@ def node_modal(node_id: str, snapshot: Mapping[str, object]) -> str:
         return " · ".join(bits)
 
     ancestors, children = _node_lineage(node, snap)
-
-    lines = [node_detail(node, snapshot, compact_lineage=False), "", "Ancestors, top first"]
+    dead_pids = snapshot.get("dead_pids") or ()
+    lines = [node_detail(node, snapshot, compact_lineage=False)]
+    if node_id in dead_pids:
+        lines.append(
+            f"WARNING: stale dead PID {_shown(node.get('pid'))} (OS process is not alive)"
+        )
+    lines += ["", "Ancestors, top first"]
     lines += [brief(other) for other in reversed(ancestors)] or ["  (none: this is a top-level node)"]
     lines += ["", f"Children ({len(children)})"]
     lines += [brief(other) for other in children] or ["  (none)"]
     baton = _backing_baton(node, snap)
     if baton is not None:
         lines += ["", "Baton", baton_modal(str(baton["name"]), snapshot)]
+
+    fiber_id = node.get("fiber_id")
+    raw_events = snapshot.get("ledger_events") or ()
+    timeline = sorted(
+        (
+            ev
+            for ev in raw_events
+            if fiber_id is not None and ev.get("fiber_id") == fiber_id
+        ),
+        key=lambda ev: int(ev["seq"]),
+    )
+    heading = (
+        f"Fiber timeline ({fiber_id}), oldest first ({len(timeline)})"
+        if fiber_id is not None
+        else f"Fiber timeline, oldest first ({len(timeline)})"
+    )
+    lines += ["", heading]
+    lines += [f"  {_timeline_line(ev)}" for ev in timeline] or ["  (none)"]
     return "\n".join(lines)
 
 
@@ -637,6 +713,8 @@ def chat_preview(view: Mapping[str, object]) -> str:
         options += f" --project {shlex.quote(str(view['project']))}"
     if view.get("include_all"):
         options += " --all"
+    elif view.get("include_probes"):
+        options += " --probes"
     return (
         f"portula org --format mobile{options}\n\n{render_org_mobile(view)}\n"
         f"portula org --format mermaid{options}\n\n{render_org_mermaid(view)}"
@@ -841,6 +919,7 @@ def build_app(
         BINDINGS = [
             Binding("v", "view", "view"),
             Binding("h", "history", "history"),
+            Binding("P", "probes", "probes"),
             Binding("b", "baton", "baton"),
             Binding("p", "project", "project"),
             Binding("f", "role", "role"),
@@ -856,6 +935,7 @@ def build_app(
             self.theme = "textual-light"
             self._view = "org"
             self._show_history = False
+            self._show_probes = False
             self._baton_filter = baton
             self._project_filter: str | None = None
             self._role_filter: str | None = None
@@ -1048,6 +1128,7 @@ def build_app(
                     baton=self._baton_filter,
                     project=self._project_filter,
                     include_all=self._show_history,
+                    include_probes=self._show_probes,
                     now=captured_at,
                     snapshot=snap,
                 )
@@ -1065,18 +1146,30 @@ def build_app(
                 else []
             )
             self._org_rows = {str(node["node_id"]): node for node in nodes}
+            violation_fibers = snapshot.get("violation_fibers") or set()
+            dead_pids = snapshot.get("dead_pids") or set()
             org_table = self.query_one("#org", DataTable)
             org_widths = _fitted_widths(
                 org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes), _ORG_FLEXIBLE
             )
             full_roles = org_widths[_ORG_ROLE_COL] >= _FULL_ROLE_WIDTH
             node_col_width = org_widths[_ORG_NODE_COL]
+
+            def state_cell(node: Mapping[str, object]) -> Text:
+                flagged = (
+                    (node.get("fiber_id") is not None and str(node["fiber_id"]) in violation_fibers)
+                    or str(node["node_id"]) in dead_pids
+                )
+                label = f"!{node['status']}" if flagged else str(node["status"])
+                style = "bold red" if flagged else _STATE_STYLES.get(str(node["status"]))
+                return _cell(label, style)
+
             self._reconcile(
                 org_table,
                 org_widths,
                 {
                     str(node["node_id"]): (
-                        _cell(node["status"], _STATE_STYLES.get(str(node["status"]))),
+                        state_cell(node),
                         _cell(_shown(node.get("project"))),
                         _role_cell(node["role"], full=full_roles),
                         _cell(_shown(node.get("host"))),
@@ -1128,10 +1221,12 @@ def build_app(
             baton_text = self._baton_filter or "all batons"
             project_text = self._project_filter or "all projects"
             host_text = self._host_filter or "all hosts"
+            probes_text = " · [probes]" if self._show_probes else ""
             self._subjects["org"] = (
                 f"PORTULA │ ORG │ {sum(1 for n in nodes if n['status'] == 'active')} active · "
                 f"{sum(1 for n in nodes if n['status'] == 'waiting')} waiting · "
-                f"{baton_text} · {project_text} · {self._role_filter or 'all roles'} · {host_text} · "
+                f"{baton_text} · {project_text} · {self._role_filter or 'all roles'} · {host_text}"
+                f"{probes_text} · "
                 f"history {'shown · h hide' if self._show_history else 'hidden · h show'} · v batons"
             )
             total = len(snap.coordinator_batons)
@@ -1254,6 +1349,11 @@ def build_app(
             if self._snapshot is not None:
                 self._render_snapshot()
 
+        def action_probes(self) -> None:
+            self._show_probes = not self._show_probes
+            if self._snapshot is not None:
+                self._render_snapshot()
+
         def _pick(
             self, title: str, all_label: str, choices: list[str], attribute: str
         ) -> None:
@@ -1300,6 +1400,7 @@ def build_app(
 
         def action_keys(self) -> None:
             history = "hide" if self._show_history else "show"
+            probes = "hide" if self._show_probes else "show"
             self.push_screen(
                 Show(
                     "Keys",
@@ -1308,7 +1409,9 @@ def build_app(
                         for key, meaning in (
                             ("v, tab", "switch between the org chart and the batons"),
                             ("enter", "everything about the selected row"),
+                            ("[, ]", "scroll the detail pane up or down"),
                             ("h", f"{history} finished and released history"),
+                            ("P", f"{probes} probe fibers"),
                             ("b", "baton filter"),
                             ("p", "project filter"),
                             ("f", "role filter"),
