@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tomllib
 
+from . import win32
 from .files import refuse_symlink
 from .state import LOCK_TIMEOUT, StateRoots, expand_home, resolve_roots, user_directory
 from .validation import PortulaError, has_control_chars, normalize_host
@@ -210,6 +211,8 @@ def _parse_config_file(
 
 def _regular_file(path: Path) -> bool:
     """Return whether a default config candidate exists, refusing symlinks and non-files."""
+    if win32.is_windows():
+        refuse_symlink(path, label="config")
     if not (path.exists() or path.is_symlink()):
         return False
     refuse_symlink(path, label="config")
@@ -226,7 +229,9 @@ def user_config_path(env: Mapping[str, str]) -> Path:
 def _find_user_config(env: Mapping[str, str]) -> Path | None:
     try:
         path = user_config_path(env)
-    except PortulaError:  # no HOME: there is no user file, and --state-dir may still be given
+    except PortulaError:  # POSIX permits --state-dir without HOME; Windows reports AppData errors.
+        if win32.is_windows():
+            raise
         return None
     return path.resolve() if _regular_file(path) else None
 

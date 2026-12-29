@@ -16,6 +16,13 @@
 
 ### Added
 
+- Add the stdlib-only Windows filesystem boundary: AppData defaults with
+  known-folder fallback, lexical reparse-point and junction refusal (including
+  SQLite sidecars), SID/DACL privacy checks and private creation, shared/exclusive
+  `LockFileEx` helpers, and bounded atomic-replace retries. Preserve POSIX behavior
+  and the first-writer read protocol; add injected Linux tests and a technical
+  report. Full Windows command support remains part of #48 (#63).
+
 - Add the first-principles technical report `docs/causal-ledger.md` covering the
   append-only causal ledger, `/proc` lineage and passive `PORTULA_*` env-leak detection,
   `(S x S) \ T` conformance grading across all 9 `ANOMALY_CODES`,

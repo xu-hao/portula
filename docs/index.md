@@ -24,6 +24,7 @@ quickstart
 cli
 baton-protocol
 causal-ledger
+windows-files
 tmux-attachment
 contributing
 changelog
