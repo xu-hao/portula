@@ -669,3 +669,449 @@ def test_org_events_and_audit_are_stdlib_only(repo: Path) -> None:
     )
     proc = subprocess.run([sys.executable, "-P", "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def _snapshot_store_dir(folder: Path) -> dict[str, tuple[object, ...]] | None:
+    if not folder.exists():
+        return None
+    found: dict[str, tuple[object, ...]] = {}
+    for path in (folder, *sorted(folder.rglob("*"))):
+        info = path.lstat()
+        content = path.read_bytes() if path.is_file() else b""
+        found[str(path.relative_to(folder))] = (
+            info.st_ino,
+            oct(info.st_mode),
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            content,
+        )
+    return found
+
+
+_WAL_PRE_LEDGER_WRITER = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA journal_mode = WAL")
+conn.execute("PRAGMA wal_autocheckpoint = 0")
+conn.execute(
+    "INSERT INTO org_nodes VALUES ("
+    "'worker:wal-unckpt', 'baton:portfolio', 'portfolio', 'alpha', 'leaf-worker', "
+    "'codex', 's-wal', NULL, NULL, 'Uncheckpointed WAL worker', 'active', 'cli', "
+    "'2026-12-28T10:06:00Z', '2026-12-28T10:06:00Z', NULL)"
+)
+os._exit(0)
+"""
+
+
+_WAL_LEDGER_WRITER = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA journal_mode = WAL")
+conn.execute("PRAGMA wal_autocheckpoint = 0")
+conn.execute(
+    "INSERT INTO ledger_events ("
+    "recorded_at, policy_epoch_id, baton, baton_generation, tier, fiber_id, node_id, "
+    "fiber_kind, event_type, trigger, source, host, conformance"
+    ") VALUES ("
+    "'2026-12-29T10:05:00Z', 1, 'ops', NULL, 3, 'fib-999-deadbeef', 'leaf:wal', "
+    "'delegated', 'fiber.fork', 'cli.org_register', 'cli', 'codex', 'allowed')"
+)
+os._exit(0)
+"""
+
+
+def test_org_events_audit_and_store_readers_never_touch_wal_or_shm_sidecars(
+    tmp_path: Path,
+) -> None:
+    # 1. Missing store: CLI and direct BatonStore snapshot readers create nothing.
+    missing_repo = _init_repo(tmp_path / "missing_repo")
+    missing_store = store_for(missing_repo)
+    assert _snapshot_store_dir(missing_store.roots.state_root) is None
+    assert missing_store.read_ledger_events_snapshot() == (0, [])
+    assert missing_store.read_audit_snapshot()["events"] == []
+    snap_missing, events_missing = missing_store.read_snapshot_with_events()
+    assert snap_missing.org_nodes == [] and events_missing == []
+    assert _snapshot_store_dir(missing_store.roots.state_root) is None
+
+    # 2a. Pre-ledger WAL database cleanly closed (no -wal/-shm files on disk):
+    # mode=ro without untouched=True creates/modifies -shm sidecar; readers must leave dir untouched.
+    pre_closed_state = tmp_path / "pre_closed_state"
+    pre_closed_repo, pre_closed_store = _pre_ledger_store(
+        tmp_path / "pre_closed", dead_pid=None, state_dir=pre_closed_state
+    )
+    conn = sqlite3.connect(pre_closed_store.db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        pre_closed_store.db_path.with_name(pre_closed_store.db_path.name + suffix).unlink(
+            missing_ok=True
+        )
+    before_pre_closed = _snapshot_store_dir(pre_closed_state)
+    assert before_pre_closed is not None
+    assert "portula.sqlite3-shm" not in before_pre_closed
+    assert "portula.sqlite3-wal" not in before_pre_closed
+
+    assert pre_closed_store.read_ledger_events_snapshot() == (0, [])
+    assert _snapshot_store_dir(pre_closed_state) == before_pre_closed
+    assert pre_closed_store.read_audit_snapshot()["events"] == []
+    assert _snapshot_store_dir(pre_closed_state) == before_pre_closed
+    snap_pc, events_pc = pre_closed_store.read_snapshot_with_events()
+    assert len(snap_pc.org_nodes) == 2 and events_pc == []
+    assert _snapshot_store_dir(pre_closed_state) == before_pre_closed
+    assert run_json(["org", "events", "--state-dir", str(pre_closed_state)], cwd=pre_closed_repo)["events"] == []
+    assert _snapshot_store_dir(pre_closed_state) == before_pre_closed
+    assert run_json(["org", "audit", "--state-dir", str(pre_closed_state)], cwd=pre_closed_repo)["structure_residuals"]["total_events"] == 0  # type: ignore[index]
+    assert _snapshot_store_dir(pre_closed_state) == before_pre_closed
+
+    # 2b. Pre-ledger WAL database with uncheckpointed -wal and -shm sidecars:
+    # must observe uncheckpointed WAL rows while keeping -wal/-shm and dir byte-identical.
+    pre_wal_state = tmp_path / "pre_wal_state"
+    pre_wal_repo, pre_wal_store = _pre_ledger_store(
+        tmp_path / "pre_wal", dead_pid=None, state_dir=pre_wal_state
+    )
+    subprocess.run(
+        [sys.executable, "-c", _WAL_PRE_LEDGER_WRITER, str(pre_wal_store.db_path)],
+        check=True,
+    )
+    wal_path = pre_wal_store.db_path.with_name(pre_wal_store.db_path.name + "-wal")
+    shm_path = pre_wal_store.db_path.with_name(pre_wal_store.db_path.name + "-shm")
+    assert wal_path.stat().st_size > 0
+    assert shm_path.exists()
+    before_pre_wal = _snapshot_store_dir(pre_wal_state)
+
+    assert pre_wal_store.read_ledger_events_snapshot() == (0, [])
+    assert _snapshot_store_dir(pre_wal_state) == before_pre_wal
+    audit_pw = pre_wal_store.read_audit_snapshot()
+    assert any(n["node_id"] == "worker:wal-unckpt" for n in audit_pw["snapshot"].org_nodes)  # type: ignore[attr-defined]
+    assert _snapshot_store_dir(pre_wal_state) == before_pre_wal
+    snap_pw, _ = pre_wal_store.read_snapshot_with_events()
+    assert any(n["node_id"] == "worker:wal-unckpt" for n in snap_pw.org_nodes)
+    assert _snapshot_store_dir(pre_wal_state) == before_pre_wal
+    assert run_json(["org", "events", "--state-dir", str(pre_wal_state)], cwd=pre_wal_repo)["head_seq"] == 0
+    assert _snapshot_store_dir(pre_wal_state) == before_pre_wal
+    assert run_json(["org", "audit", "--state-dir", str(pre_wal_state)], cwd=pre_wal_repo)["structure_residuals"]["total_events"] == 0  # type: ignore[index]
+    assert _snapshot_store_dir(pre_wal_state) == before_pre_wal
+
+    # 3. Ledger-enabled WAL database (both with uncheckpointed -wal/-shm and cleanly closed).
+    ledger_repo = _init_repo(tmp_path / "ledger_repo")
+    ledger_store = store_for(ledger_repo)
+    ledger_store.start_baton(
+        name="ops", host="claude", start_dir=ledger_repo, status="active", now="2026-12-29T10:00:00Z"
+    )
+    ledger_store.register_claim(
+        claim_id="clm-wal", node_id="baton:ops", p_success=0.8, now="2026-12-29T10:00:05Z"
+    )
+    conn = sqlite3.connect(ledger_store.db_path)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        ledger_store.db_path.with_name(ledger_store.db_path.name + suffix).unlink(missing_ok=True)
+    before_ledger_closed = _snapshot_store_dir(ledger_store.roots.state_root)
+    assert "portula.sqlite3-shm" not in before_ledger_closed  # type: ignore[operator]
+
+    assert ledger_store.read_ledger_events_snapshot()[0] >= 1
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_closed
+    assert ledger_store.read_audit_snapshot()["claims"][0]["claim_id"] == "clm-wal"  # type: ignore[index]
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_closed
+    assert len(ledger_store.read_snapshot_with_events()[1]) >= 1
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_closed
+    assert run_json(["org", "events"], cwd=ledger_repo)["head_seq"] >= 1
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_closed
+    assert run_json(["org", "audit"], cwd=ledger_repo)["calibration_residuals"]["total_claims"] == 1  # type: ignore[index]
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_closed
+
+    subprocess.run(
+        [sys.executable, "-c", _WAL_LEDGER_WRITER, str(ledger_store.db_path)],
+        check=True,
+    )
+    assert ledger_store.db_path.with_name(ledger_store.db_path.name + "-wal").stat().st_size > 0
+    assert ledger_store.db_path.with_name(ledger_store.db_path.name + "-shm").exists()
+    before_ledger_wal = _snapshot_store_dir(ledger_store.roots.state_root)
+
+    head_wal, ev_wal = ledger_store.read_ledger_events_snapshot()
+    assert any(e["node_id"] == "leaf:wal" for e in ev_wal) and head_wal >= 2
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_wal
+    audit_wal = ledger_store.read_audit_snapshot()
+    assert any(e["node_id"] == "leaf:wal" for e in audit_wal["events"])  # type: ignore[attr-defined]
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_wal
+    _, ev_tui = ledger_store.read_snapshot_with_events()
+    assert any(e["node_id"] == "leaf:wal" for e in ev_tui)
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_wal
+    cli_ev = run_json(["org", "events"], cwd=ledger_repo)
+    assert any(e["node_id"] == "leaf:wal" for e in cli_ev["events"])  # type: ignore[attr-defined]
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_wal
+    cli_audit = run_json(["org", "audit"], cwd=ledger_repo)
+    assert cli_audit["structure_residuals"]["total_events"] == len(ev_wal)  # type: ignore[index]
+    assert _snapshot_store_dir(ledger_store.roots.state_root) == before_ledger_wal
+
+
+def test_org_audit_generation_preserves_predecessor_host_role_and_status(repo: Path) -> None:
+    store = store_for(repo)
+    # Baton ops:
+    # - gen 1: active on claude for 60s -> handoff to codex (gen 2, step=60s)
+    # - gen 2: pending_launch 15s (excluded), active on codex for 45s -> handoff to agy (gen 3, step=45s)
+    # - gen 3: pending_launch 10s (excluded), active on agy for 30s -> release (gen 3, step=30s)
+    store.start_baton(
+        name="ops", host="claude", start_dir=repo, session_id="s-1", status="active",
+        now="2026-12-29T10:00:00Z",
+    )
+    store.handoff_baton(
+        name="ops", to_host="codex", trigger="low-credit", reason="quota", now="2026-12-29T10:01:00Z",
+    )
+    store.activate_baton(
+        name="ops", expected_generation=2, session_id="s-2", now="2026-12-29T10:01:15Z",
+    )
+    store.handoff_baton(
+        name="ops", to_host="agy", trigger="manual", reason="rotate", now="2026-12-29T10:02:00Z",
+    )
+    store.activate_baton(
+        name="ops", expected_generation=3, session_id="s-3", now="2026-12-29T10:02:10Z",
+    )
+    store.release_baton(name="ops", now="2026-12-29T10:02:40Z")
+
+    unfiltered = run_json(["org", "audit", "--baton", "ops"], cwd=repo)
+    assert unfiltered["cost_residuals"]["active_seconds"] == pytest.approx(135.0)  # type: ignore[index]
+    assert unfiltered["cost_residuals"]["by_host"] == {  # type: ignore[index]
+        "agy": {"active_seconds": pytest.approx(30.0), "waiting_seconds": pytest.approx(0.0)},
+        "claude": {"active_seconds": pytest.approx(60.0), "waiting_seconds": pytest.approx(0.0)},
+        "codex": {"active_seconds": pytest.approx(45.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+
+    gen2 = run_json(["org", "audit", "--baton", "ops", "--generation", "2"], cwd=repo)
+    assert gen2["cost_residuals"]["active_seconds"] == pytest.approx(60.0)  # type: ignore[index]
+    assert gen2["cost_residuals"]["waiting_seconds"] == pytest.approx(0.0)  # type: ignore[index]
+    assert gen2["cost_residuals"]["by_host"] == {  # type: ignore[index]
+        "claude": {"active_seconds": pytest.approx(60.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+    assert gen2["cost_residuals"]["by_role"] == {  # type: ignore[index]
+        "portfolio-coordinator": {"active_seconds": pytest.approx(60.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+    assert gen2["cost_residuals"]["by_tier"] == {  # type: ignore[index]
+        "0": {"active_seconds": pytest.approx(60.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+
+    gen3 = run_json(["org", "audit", "--baton", "ops", "--generation", "3"], cwd=repo)
+    assert gen3["cost_residuals"]["active_seconds"] == pytest.approx(75.0)  # type: ignore[index]
+    assert gen3["cost_residuals"]["by_host"] == {  # type: ignore[index]
+        "agy": {"active_seconds": pytest.approx(30.0), "waiting_seconds": pytest.approx(0.0)},
+        "codex": {"active_seconds": pytest.approx(45.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+
+    # Override changing host, role, and tier across generation boundary:
+    # gen 1: claude portfolio-coordinator (tier 0) active 50s
+    # gen 2: baton.override -> codex project-coordinator (tier 1) active 20s -> release
+    store.start_baton(
+        name="ovr", host="claude", role="portfolio-coordinator", start_dir=repo,
+        status="active", now="2026-12-29T11:00:00Z",
+    )
+    store.start_baton(
+        name="ovr", host="codex", role="project-coordinator", start_dir=repo,
+        status="active", force_new=True, now="2026-12-29T11:00:50Z",
+    )
+    store.release_baton(name="ovr", now="2026-12-29T11:01:10Z")
+
+    ovr_gen2 = run_json(["org", "audit", "--baton", "ovr", "--generation", "2"], cwd=repo)
+    assert ovr_gen2["cost_residuals"]["by_host"] == {  # type: ignore[index]
+        "claude": {"active_seconds": pytest.approx(50.0), "waiting_seconds": pytest.approx(0.0)},
+        "codex": {"active_seconds": pytest.approx(20.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+    assert ovr_gen2["cost_residuals"]["by_role"] == {  # type: ignore[index]
+        "portfolio-coordinator": {"active_seconds": pytest.approx(50.0), "waiting_seconds": pytest.approx(0.0)},
+        "project-coordinator": {"active_seconds": pytest.approx(20.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+    assert ovr_gen2["cost_residuals"]["by_tier"] == {  # type: ignore[index]
+        "0": {"active_seconds": pytest.approx(50.0), "waiting_seconds": pytest.approx(0.0)},
+        "1": {"active_seconds": pytest.approx(20.0), "waiting_seconds": pytest.approx(0.0)},
+    }
+
+
+def test_org_audit_generation_isolates_claims_and_outcomes_across_handoffs(repo: Path) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        name="ops", host="claude", start_dir=repo, status="active", now="2026-12-29T10:00:00Z"
+    )
+    baton_node = store.get_org_node("baton:ops")
+    assert baton_node is not None and baton_node["fiber_id"] is not None
+    baton_fiber = str(baton_node["fiber_id"])
+
+    # Generation 1 claim on persistent baton fiber + child fiber created in gen 1.
+    c1 = store.register_claim(
+        claim_id="baton-g1",
+        node_id="baton:ops",
+        expected_outcome="released",
+        p_success=0.8,
+        now="2026-12-29T10:00:10Z",
+    )
+    store.upsert_org_node(
+        node_id="proj:alpha",
+        role="project-coordinator",
+        parent_node_id="baton:ops",
+        project="alpha",
+        host="claude",
+        now="2026-12-29T10:00:15Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:g1",
+        role="leaf-worker",
+        parent_node_id="proj:alpha",
+        project="alpha",
+        host="codex",
+        now="2026-12-29T10:00:20Z",
+    )
+    store.register_claim(
+        claim_id="child-g1",
+        node_id="leaf:g1",
+        p_success=0.9,
+        now="2026-12-29T10:00:25Z",
+    )
+    store.finish_org_node("leaf:g1", now="2026-12-29T10:00:35Z")
+
+    # Generation 2 claim on the SAME persistent baton fiber + child fiber in gen 2.
+    store.handoff_baton(
+        name="ops", to_host="codex", trigger="low-credit", now="2026-12-29T10:01:00Z"
+    )
+    store.activate_baton(
+        name="ops", expected_generation=2, session_id="s-2", now="2026-12-29T10:01:05Z"
+    )
+    c2 = store.register_claim(
+        claim_id="baton-g2",
+        node_id="baton:ops",
+        expected_outcome="released",
+        p_success=0.4,
+        now="2026-12-29T10:01:10Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:g2",
+        role="leaf-worker",
+        parent_node_id="proj:alpha",
+        project="alpha",
+        host="codex",
+        now="2026-12-29T10:01:20Z",
+    )
+    store.register_claim(
+        claim_id="child-g2",
+        node_id="leaf:g2",
+        p_success=0.2,
+        now="2026-12-29T10:01:25Z",
+    )
+    store.finish_org_node("leaf:g2", failed=True, now="2026-12-29T10:01:35Z")
+
+    # Generation 3 claim registered via fiber_id (still same persistent baton fiber) + pending child.
+    store.handoff_baton(
+        name="ops", to_host="agy", trigger="manual", now="2026-12-29T10:02:00Z"
+    )
+    store.activate_baton(
+        name="ops", expected_generation=3, session_id="s-3", now="2026-12-29T10:02:05Z"
+    )
+    c3 = store.register_claim(
+        claim_id="baton-g3",
+        fiber_id=baton_fiber,
+        expected_outcome="done",
+        p_success=0.9,
+        now="2026-12-29T10:02:10Z",
+    )
+    store.upsert_org_node(
+        node_id="leaf:g3",
+        role="leaf-worker",
+        parent_node_id="proj:alpha",
+        project="alpha",
+        host="agy",
+        now="2026-12-29T10:02:20Z",
+    )
+    store.register_claim(
+        claim_id="child-g3",
+        node_id="leaf:g3",
+        p_success=0.6,
+        now="2026-12-29T10:02:25Z",
+    )
+
+    assert c1["fiber_id"] == c2["fiber_id"] == c3["fiber_id"] == baton_fiber
+
+    # Before release: each generation sees ONLY its own pending baton claim (never gen 3 in gen 1/2!).
+    for gen in (1, 2, 3):
+        scoped_before = run_json(["org", "audit", "--baton", "ops", "--generation", str(gen)], cwd=repo)
+        assert scoped_before["calibration_residuals"] == {
+            "total_claims": 1,
+            "scored_claims": 0,
+            "pending_claims": 1,
+            "cal": None,
+            "bias": None,
+            "flips": 0,
+            "flip_rate": 0.0,
+        }
+
+    # Release scores baton-g1 (cal=0.8, bias=-0.8, flip=1), baton-g2 (cal=0.4, bias=-0.4, flip=0),
+    # and baton-g3 (cal=0.9, bias=-0.9, flip=1). Each generation's outcomes stay strictly isolated.
+    store.release_baton(name="ops", now="2026-12-29T10:03:00Z")
+
+    for gen, exp_cal, exp_bias, exp_flips in (
+        (1, 0.8, -0.8, 1),
+        (2, 0.4, -0.4, 0),
+        (3, 0.9, -0.9, 1),
+    ):
+        for argv in (
+            ["org", "audit", "--baton", "ops", "--generation", str(gen)],
+            ["org", "audit", "--generation", str(gen)],
+        ):
+            cal = run_json(argv, cwd=repo)["calibration_residuals"]
+            assert cal["total_claims"] == 1  # type: ignore[index]
+            assert cal["scored_claims"] == 1  # type: ignore[index]
+            assert cal["pending_claims"] == 0  # type: ignore[index]
+            assert cal["cal"] == pytest.approx(exp_cal)  # type: ignore[index]
+            assert cal["bias"] == pytest.approx(exp_bias)  # type: ignore[index]
+            assert cal["flips"] == exp_flips  # type: ignore[index]
+            assert cal["flip_rate"] == pytest.approx(float(exp_flips))  # type: ignore[index]
+
+    # Restarting released baton allocates a new fiber_id at generation 4; gen 1..3 remain untouched.
+    store.start_baton(
+        name="ops", host="claude", start_dir=repo, status="active", force_new=True,
+        now="2026-12-29T10:04:00Z",
+    )
+    store.register_claim(
+        claim_id="baton-g4", node_id="baton:ops", p_success=0.7, now="2026-12-29T10:04:10Z"
+    )
+    assert run_json(["org", "audit", "--baton", "ops", "--generation", "1"], cwd=repo)["calibration_residuals"]["total_claims"] == 1  # type: ignore[index]
+    assert run_json(["org", "audit", "--baton", "ops", "--generation", "4"], cwd=repo)["calibration_residuals"] == {
+        "total_claims": 1,
+        "scored_claims": 0,
+        "pending_claims": 1,
+        "cal": None,
+        "bias": None,
+        "flips": 0,
+        "flip_rate": 0.0,
+    }
+    # Unfiltered --baton ops still covers all 7 claims (4 baton + 3 child).
+    full_ops = run_json(["org", "audit", "--baton", "ops"], cwd=repo)["calibration_residuals"]
+    assert full_ops["total_claims"] == 7  # type: ignore[index]
+    assert full_ops["scored_claims"] == 5  # type: ignore[index]
+    assert full_ops["pending_claims"] == 2  # type: ignore[index]
+
+    # Legacy/direct claim rows without detail_json["baton_generation"] also resolve strictly
+    # via the (fiber_id, baton_generation) chronological window.
+    store.start_baton(
+        name="win", host="claude", start_dir=repo, status="active", now="2026-12-29T11:00:00Z"
+    )
+    win_node = store.get_org_node("baton:win")
+    assert win_node is not None and win_node["fiber_id"] is not None
+    win_fiber = str(win_node["fiber_id"])
+    store.handoff_baton(name="win", to_host="codex", trigger="manual", now="2026-12-29T11:01:00Z")
+    store.handoff_baton(name="win", to_host="agy", trigger="manual", now="2026-12-29T11:02:00Z")
+    with store.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO ledger_claims (
+                claim_id, fiber_id, node_id, expected_outcome, p_success,
+                source, detail_json, created_at
+            ) VALUES ('win-g2-nodetail', ?, 'baton:win', 'done', 0.65, 'cli', NULL, '2026-12-29T11:01:20Z')
+            """,
+            (win_fiber,),
+        )
+    assert run_json(["org", "audit", "--baton", "win", "--generation", "1"], cwd=repo)["calibration_residuals"]["total_claims"] == 0  # type: ignore[index]
+    assert run_json(["org", "audit", "--baton", "win", "--generation", "2"], cwd=repo)["calibration_residuals"]["total_claims"] == 1  # type: ignore[index]
+    assert run_json(["org", "audit", "--baton", "win", "--generation", "3"], cwd=repo)["calibration_residuals"]["total_claims"] == 0  # type: ignore[index]

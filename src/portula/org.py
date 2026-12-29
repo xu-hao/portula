@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
 from html import escape as escape_html
+import json
 import uuid
 
 from . import process
@@ -954,6 +955,96 @@ def _add_duration_bucket(
     entry[field] += seconds
 
 
+def _parse_detail_dict(detail_json: object) -> Mapping[str, object] | None:
+    if not isinstance(detail_json, str) or not detail_json:
+        return None
+    try:
+        parsed = json.loads(detail_json)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _detail_from_host(detail_json: object) -> str | None:
+    parsed = _parse_detail_dict(detail_json)
+    if parsed is None:
+        return None
+    for key in ("from_host", "previous_host"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _detail_baton_generation(detail_json: object) -> int | None:
+    parsed = _parse_detail_dict(detail_json)
+    if parsed is None:
+        return None
+    gen = parsed.get("baton_generation")
+    if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1:
+        return gen
+    return None
+
+
+def _safe_parse_utc(value: object) -> datetime | None:
+    try:
+        return parse_iso_datetime(value)
+    except PortulaError:
+        return None
+
+
+def _build_fiber_generation_windows(
+    all_events: Sequence[Mapping[str, object]],
+) -> tuple[dict[str, list[tuple[datetime, int]]], set[str]]:
+    """Build ordered ``(start_utc, generation)`` transition windows per ``fiber_id``."""
+    windows: dict[str, list[tuple[datetime, int]]] = {}
+    first_is_backfill: set[str] = set()
+    seen_fibers: set[str] = set()
+    for ev in all_events:
+        fid = str(ev["fiber_id"])
+        if fid not in seen_fibers:
+            seen_fibers.add(fid)
+            if ev.get("event_type") == "genesis.backfill":
+                first_is_backfill.add(fid)
+        gen = ev.get("baton_generation")
+        if not (isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1):
+            continue
+        ts = _safe_parse_utc(ev.get("recorded_at"))
+        if ts is None:
+            continue
+        entries = windows.setdefault(fid, [])
+        if not entries or entries[-1][1] != gen:
+            entries.append((ts, gen))
+    return windows, first_is_backfill
+
+
+def _claim_baton_generation(
+    claim: Mapping[str, object],
+    fiber_windows: Mapping[str, list[tuple[datetime, int]]],
+    first_is_backfill: set[str],
+) -> int | None:
+    """Resolve the baton generation *claim* belongs to, or ``None`` if unattributed."""
+    explicit = _detail_baton_generation(claim.get("detail_json"))
+    if explicit is not None:
+        return explicit
+    fid = str(claim["fiber_id"])
+    entries = fiber_windows.get(fid)
+    if not entries:
+        return None
+    created_at = _safe_parse_utc(claim.get("created_at"))
+    if created_at is None:
+        return None
+    resolved: int | None = None
+    for start_ts, gen in entries:
+        if start_ts <= created_at:
+            resolved = gen
+        else:
+            break
+    if resolved is None and fid in first_is_backfill:
+        return entries[0][1]
+    return resolved
+
+
 def build_org_audit(
     store: BatonStore,
     *,
@@ -1057,6 +1148,10 @@ def build_org_audit(
     if not has_any_filter:
         scoped_claims = list(all_claims)
     else:
+        fiber_windows: dict[str, list[tuple[datetime, int]]] = {}
+        first_is_backfill: set[str] = set()
+        if norm_generation is not None:
+            fiber_windows, first_is_backfill = _build_fiber_generation_windows(all_events)
         scoped_claims = []
         for claim in all_claims:
             cid_node = claim.get("node_id")
@@ -1075,6 +1170,12 @@ def build_org_audit(
                 if not (
                     (cid_node is not None and str(cid_node) in scoped_node_ids)
                     or cid_fiber in scoped_fiber_ids
+                ):
+                    continue
+            if norm_generation is not None:
+                if (
+                    _claim_baton_generation(claim, fiber_windows, first_is_backfill)
+                    != norm_generation
                 ):
                     continue
             scoped_claims.append(claim)
@@ -1114,8 +1215,11 @@ def build_org_audit(
             )
 
     # 2. Cost residuals.
+    # Walk unfiltered per-fiber history first so filtered views (such as --generation) preserve
+    # the preceding status, role, tier, and host before attributing scoped step intervals.
+    scoped_event_seqs = {int(ev["seq"]) for ev in scoped_events}
     events_by_fiber: dict[str, list[dict[str, object]]] = {}
-    for ev in scoped_events:
+    for ev in all_events:
         events_by_fiber.setdefault(str(ev["fiber_id"]), []).append(ev)
 
     total_active_seconds = 0.0
@@ -1126,12 +1230,14 @@ def build_org_audit(
     for fiber_events in events_by_fiber.values():
         prev_status: str | None = None
         prev_role: str | None = None
+        prev_tier: int | None = None
         prev_host: str | None = None
         for ev in fiber_events:
             raw_step = ev.get("step_wall_seconds")
             node = all_nodes.get(str(ev["node_id"])) if ev.get("node_id") is not None else None
             if (
-                isinstance(raw_step, (int, float))
+                int(ev["seq"]) in scoped_event_seqs
+                and isinstance(raw_step, (int, float))
                 and not isinstance(raw_step, bool)
                 and raw_step >= 0.0
             ):
@@ -1157,13 +1263,19 @@ def build_org_audit(
                         ev.get("fiber_kind")
                         or (node.get("fiber_kind") if node is not None else "delegated")
                     )
-                    eff_tier = role_tier(
-                        str(eff_role) if eff_role is not None else None, fiber_kind=eff_kind
-                    )
+                    if ev.get("from_role") is not None:
+                        eff_tier = role_tier(str(ev["from_role"]), fiber_kind=eff_kind)
+                    elif prev_tier is not None:
+                        eff_tier = prev_tier
+                    else:
+                        eff_tier = role_tier(
+                            str(eff_role) if eff_role is not None else None, fiber_kind=eff_kind
+                        )
                     if eff_tier is None and ev.get("tier") is not None:
                         eff_tier = int(ev["tier"])
                     eff_host = (
                         prev_host
+                        or _detail_from_host(ev.get("detail_json"))
                         or ev.get("host")
                         or (node.get("host") if node is not None else None)
                     )
@@ -1180,6 +1292,12 @@ def build_org_audit(
                 prev_status = str(ev["to_status"])
             if ev.get("to_role") is not None:
                 prev_role = str(ev["to_role"])
+            if ev.get("tier") is not None:
+                prev_tier = int(ev["tier"])
+            elif prev_role is not None:
+                prev_tier = role_tier(
+                    prev_role, fiber_kind=str(ev.get("fiber_kind") or "delegated")
+                )
             if ev.get("host") is not None:
                 prev_host = str(ev["host"])
 

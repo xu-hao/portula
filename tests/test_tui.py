@@ -1622,3 +1622,89 @@ async def test_tui_enter_modal_shows_chronological_fiber_timeline_and_dead_pid_w
         assert timeline.index("fiber.fork") < timeline.index("10:00:40Z") < timeline.index("10:01:40Z")
         await pilot.press("escape")
         await pilot.pause()
+
+
+def _snapshot_store_dir(folder: Path) -> dict[str, tuple[object, ...]]:
+    found: dict[str, tuple[object, ...]] = {}
+    for path in (folder, *sorted(folder.rglob("*"))):
+        info = path.lstat()
+        content = path.read_bytes() if path.is_file() else b""
+        found[str(path.relative_to(folder))] = (
+            info.st_ino,
+            oct(info.st_mode),
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            content,
+        )
+    return found
+
+
+@pytest.mark.asyncio
+async def test_tui_never_creates_or_modifies_wal_and_shm_sidecars(
+    repo: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    store = store_for(repo)
+    store.start_baton(
+        name="ops", host="claude", start_dir=repo, status="active", now="2026-12-29T10:00:00Z"
+    )
+    store.upsert_org_node(
+        node_id="proj:alpha",
+        role="project-coordinator",
+        parent_node_id="baton:ops",
+        project="alpha",
+        host="claude",
+        now="2026-12-29T10:00:10Z",
+    )
+
+    # 1. Cleanly checkpointed WAL store (no -wal or -shm on disk): TUI must not create them.
+    conn = sqlite3.connect(store.db_path)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        store.db_path.with_name(store.db_path.name + suffix).unlink(missing_ok=True)
+    before_closed = _snapshot_store_dir(store.roots.state_root)
+    assert "portula.sqlite3-shm" not in before_closed
+    assert "portula.sqlite3-wal" not in before_closed
+
+    app = build(store)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["baton:ops", "proj:alpha"]
+        await pilot.press("r", "v", "v", "enter")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+    assert _snapshot_store_dir(store.roots.state_root) == before_closed
+
+    # 2. Active/crashed uncheckpointed WAL writer (-wal and -shm present on disk):
+    # TUI must read the uncheckpointed row while leaving the entire store directory untouched.
+    writer = (
+        "import os, sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+        "conn.execute('PRAGMA journal_mode = WAL')\n"
+        "conn.execute('PRAGMA wal_autocheckpoint = 0')\n"
+        "conn.execute(\"INSERT INTO org_nodes ("
+        "node_id, parent_node_id, baton, project, role, host, status, source, "
+        "created_at, updated_at, fiber_id, fiber_kind) VALUES ("
+        "'leaf:wal-tui', 'proj:alpha', 'ops', 'alpha', 'leaf-worker', 'codex', 'active', 'cli', "
+        "'2026-12-29T10:01:00Z', '2026-12-29T10:01:00Z', 'fib-888-cafebabe', 'delegated')\")\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run([sys.executable, "-c", writer, str(store.db_path)], check=True)
+    assert store.db_path.with_name(store.db_path.name + "-wal").stat().st_size > 0
+    assert store.db_path.with_name(store.db_path.name + "-shm").exists()
+    before_wal = _snapshot_store_dir(store.roots.state_root)
+
+    app2 = build(store)
+    async with app2.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        assert "leaf:wal-tui" in keys(app2, "org")
+        await pilot.press("r")
+        await pilot.pause()
+    assert _snapshot_store_dir(store.roots.state_root) == before_wal

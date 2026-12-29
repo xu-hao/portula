@@ -781,7 +781,11 @@ def main(
             state_dir=args.state_dir,
             env=env_map,
         )
-        store = BatonStore(config.roots, coord=config.coord)
+        untouched = (
+            args.command == "tui"
+            or (args.command == "org" and args.org_command in ("events", "audit"))
+        )
+        store = BatonStore(config.roots, untouched=untouched, coord=config.coord)
         notices: list[str] = []
         if args.command in ("status", "coord", "attach", "handoff"):
             notices.extend(old_store_notices(config, env=env_map))

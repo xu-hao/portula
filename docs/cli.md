@@ -302,8 +302,10 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   `--project`, and `--generation` (integer `>= 1`) consistently restrict nodes, events,
   handoffs, and claims (`--project` matches nodes/events assigned to that project and
   baton handoffs only for `source = 'baton'` nodes assigned to that project;
-  `--generation` matches rows with `baton_generation = N` or baton records/handoffs at
-  generation `N`). `--json` emits `portula-audit-v1` with three sections:
+  `--generation` matches rows with `baton_generation = N`, baton records/handoffs at
+  generation `N`, and claims/outcomes belonging to generation `N`, while preserving each
+  fiber's preceding host, role, tier, and status context when attributing scoped step
+  intervals). `--json` emits `portula-audit-v1` with three sections:
   - `structure_residuals`: `total_events`, `allowed_events`, `violation_events`,
     `violation_rate`, `by_anomaly_code`, and `stale_dead_pid` (`count` and `nodes`
     listing scoped `active`/`waiting` nodes with non-null `pid` whose OS process is no

@@ -1795,7 +1795,9 @@ class BatonStore:
         return self.roots.database_path
 
     @contextmanager
-    def _connect_readonly(self) -> Iterator[sqlite3.Connection | None]:
+    def _connect_readonly(
+        self, *, untouched: bool | None = None
+    ) -> Iterator[sqlite3.Connection | None]:
         def has_database() -> bool:
             _check_db_symlinks(self.db_path)
             if not self.db_path.exists():
@@ -1804,11 +1806,12 @@ class BatonStore:
                 raise PortulaError(f"store: expected a regular database file at {self.db_path}")
             return True
 
+        use_untouched = self._untouched if untouched is None else untouched
         with read_locked(self.roots, has_database) as database_exists:
             if not database_exists:
                 yield None
                 return
-            if self._untouched:
+            if use_untouched:
                 try:
                     with tempfile.TemporaryDirectory(prefix="portula-") as folder:
                         with self._open_readonly(
@@ -4032,7 +4035,7 @@ class BatonStore:
             isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
         ):
             raise PortulaError("ledger: limit must be an integer >= 1")
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return 0, []
             conn.execute("BEGIN")
@@ -4056,7 +4059,7 @@ class BatonStore:
 
     def read_snapshot_with_events(self) -> tuple[BatonSnapshot, list[dict[str, object]]]:
         """Read the store snapshot and ``ledger_events`` from one consistent read-only transaction."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return read_snapshot_from_conn(None), []
             conn.execute("BEGIN")
@@ -4071,7 +4074,7 @@ class BatonStore:
 
     def read_audit_snapshot(self) -> dict[str, object]:
         """Read snapshot, ledger events, claims, and outcomes in one consistent read-only transaction."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return {
                     "snapshot": read_snapshot_from_conn(None),
@@ -4118,7 +4121,7 @@ class BatonStore:
 
     def list_policy_epochs(self) -> list[dict[str, object]]:
         """Read ``policy_epochs`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return []
             has_table = conn.execute(
@@ -4136,7 +4139,7 @@ class BatonStore:
         node_id: str | None = None,
     ) -> list[dict[str, object]]:
         """Read ``ledger_claims`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return []
             has_table = conn.execute(
@@ -4166,7 +4169,7 @@ class BatonStore:
         node_id: str | None = None,
     ) -> list[dict[str, object]]:
         """Read ``ledger_outcomes`` rows strictly read-only (returning ``[]`` on missing/legacy stores)."""
-        with self._connect_readonly() as conn:
+        with self._connect_readonly(untouched=True) as conn:
             if conn is None:
                 return []
             has_table = conn.execute(
@@ -4232,7 +4235,9 @@ class BatonStore:
             else f"clm-{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}"
         )
         timestamp = utc_now(now)
-        detail_json = json.dumps(dict(detail), sort_keys=True) if detail is not None else None
+        raw_detail = dict(detail) if detail is not None else None
+        if raw_detail is not None:
+            json.dumps(raw_detail)
 
         with self.write_transaction() as conn:
             eff_fiber_id = fiber_id
@@ -4264,6 +4269,21 @@ class BatonStore:
                     norm_role = str(row["role"])
                 if norm_host is None and row["host"] is not None:
                     norm_host = str(row["host"])
+                if (
+                    row["source"] == "baton"
+                    and row["baton"] is not None
+                    and (raw_detail is None or "baton_generation" not in raw_detail)
+                ):
+                    baton_row = conn.execute(
+                        "SELECT generation, status FROM coordinator_baton WHERE name = ?",
+                        (str(row["baton"]),),
+                    ).fetchone()
+                    if baton_row is not None and baton_row["status"] != "released":
+                        if raw_detail is None:
+                            raw_detail = {}
+                        raw_detail["baton_generation"] = int(baton_row["generation"])
+
+            detail_json = json.dumps(raw_detail, sort_keys=True) if raw_detail is not None else None
 
             conn.execute(
                 """
