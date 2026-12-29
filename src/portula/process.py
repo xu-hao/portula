@@ -27,6 +27,62 @@ def process_argv(pid: int) -> list[str]:
     return [os.fsdecode(part) for part in raw.rstrip(b"\0").split(b"\0")] if raw else []
 
 
+def _read_proc_stat(pid: int) -> tuple[str, int] | None:
+    """Return ``(state, ppid)`` from ``/proc/<pid>/stat``, or ``None`` if missing or invalid."""
+    try:
+        raw = (_PROC / str(pid) / "stat").read_bytes()
+    except OSError:
+        return None
+    head, sep, tail = raw.rpartition(b")")
+    if sep != b")" or b"(" not in head:
+        return None
+    try:
+        stat_pid = int(head.partition(b"(")[0].strip())
+        fields = tail.split()
+        state_raw = fields[0]
+        ppid = int(fields[1])
+    except (ValueError, IndexError):
+        return None
+    if stat_pid < 1 or ppid < 0 or len(state_raw) != 1 or not state_raw.isalpha():
+        return None
+    return state_raw.decode("ascii"), ppid
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return whether *pid* has a readable ``/proc/<pid>/stat`` entry in a live process state."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+        return False
+    parsed = _read_proc_stat(pid)
+    if parsed is None:
+        return False
+    state, _ppid = parsed
+    return state not in ("Z", "X", "x")
+
+
+def ancestor_pids(start_pid: int | None = None, *, max_depth: int = 64) -> list[int]:
+    """Walk ``/proc/<pid>/stat`` upward from *start_pid* (default ``os.getppid()``).
+
+    Stops cleanly on ``pid <= 1``, a parent cycle, a missing or unreadable ``/proc`` entry, or
+    *max_depth*.
+    """
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth <= 0:
+        return []
+    pid = os.getppid() if start_pid is None else start_pid
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return []
+    ancestors: list[int] = []
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen and len(ancestors) < max_depth:
+        parsed = _read_proc_stat(pid)
+        if parsed is None:
+            break
+        _state, ppid = parsed
+        seen.add(pid)
+        ancestors.append(pid)
+        pid = ppid
+    return ancestors
+
+
 def _parent_and_group(pid: int) -> tuple[int, int]:
     """Return the parent and the process group of *pid*, or zeros if they cannot be read."""
     try:
@@ -101,4 +157,4 @@ def launch_origin(name: str) -> Origin:
     return "nested" if any(_is_host(argv, script=True) for argv, _ in above[host + 1 :]) else "launched"
 
 
-__all__ = ["Origin", "launch_origin", "process_argv", "runs_baton"]
+__all__ = ["Origin", "ancestor_pids", "is_pid_alive", "launch_origin", "process_argv", "runs_baton"]

@@ -1,0 +1,839 @@
+"""Focused tests for ``/proc`` ancestor PID walking, PID liveness, and passive env-leak repair."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from coordinator_pane import Pane
+from portula import hooks, process
+from portula.cli import main as cli_main
+from portula.config import load_config
+from portula.coord import build_baton_env_vars
+from portula.store import BatonStore
+
+_STRIP = ("PORTULA_", "CLAUDE_", "CODEX_", "AGY_", "ANTIGRAVITY_")
+
+
+def clean_env(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(_STRIP)}
+    env.update(extra)
+    return env
+
+
+def run_cli(
+    argv: list[str],
+    *,
+    cwd: Path,
+    stdin_text: str = "",
+    **env: str,
+) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = cli_main(
+        argv,
+        stdin=io.StringIO(stdin_text),
+        stdout=out,
+        stderr=err,
+        env=clean_env(**env),
+        cwd=cwd,
+    )
+    return code, out.getvalue(), err.getvalue()
+
+
+def fire_hook(
+    event: str,
+    payload: MappingLike,
+    *,
+    cwd: Path,
+    host: str | None = None,
+    now: str | None = None,
+    **env: str,
+) -> dict[str, object]:
+    argv = ["hook", event]
+    if host is not None:
+        argv.extend(["--host", host])
+    if now is not None:
+        argv.extend(["--now", now])
+    code, out, err = run_cli(argv, cwd=cwd, stdin_text=json.dumps(payload), **env)
+    assert (code, err) == (0, "")
+    parsed = json.loads(out)
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+MappingLike = dict[str, object]
+
+
+def store_for(repo: Path) -> BatonStore:
+    return BatonStore(load_config(start_dir=repo).roots)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    path = tmp_path / "repo"
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    return path
+
+
+class FakeProc:
+    """Synthetic ``/proc`` tree helper for deterministic ancestor and liveness tests."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def add(
+        self,
+        pid: int,
+        ppid: int,
+        *,
+        state: str = "S",
+        comm: str = "agent",
+        argv: tuple[str, ...] = (),
+        pgrp: int | None = None,
+    ) -> Path:
+        entry = self.root / str(pid)
+        entry.mkdir(parents=True, exist_ok=True)
+        grp = pid if pgrp is None else pgrp
+        (entry / "stat").write_text(
+            f"{pid} ({comm}) {state} {ppid} {grp} {grp} 0\n",
+            encoding="utf-8",
+        )
+        if argv:
+            (entry / "cmdline").write_bytes(b"\0".join(a.encode("utf-8") for a in argv) + b"\0")
+        return entry
+
+
+# ---------------------------------------------------------------------------
+# 1. Process helpers: ancestor_pids() and is_pid_alive()
+# ---------------------------------------------------------------------------
+
+
+def test_ancestor_pids_and_is_pid_alive_on_real_proc() -> None:
+    own_pid = os.getpid()
+    ppid = os.getppid()
+    assert process.is_pid_alive(own_pid) is True
+    assert process.is_pid_alive(ppid) is True
+
+    ancs = process.ancestor_pids()
+    assert ancs[0] == ppid
+    assert all(pid > 1 for pid in ancs)
+
+
+def test_is_pid_alive_handles_live_zombie_dead_missing_malformed_and_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeProc(tmp_path / "proc")
+    monkeypatch.setattr(process, "_PROC", fake.root)
+
+    fake.add(100, 1, state="S", comm="claude")
+    fake.add(101, 100, state="R", comm="weird (nested)\ncmd name")
+    fake.add(102, 100, state="Z", comm="defunct")
+    fake.add(103, 100, state="X", comm="dead-upper")
+    fake.add(104, 100, state="x", comm="dead-lower")
+
+    malformed = fake.root / "105"
+    malformed.mkdir()
+    (malformed / "stat").write_text("not a valid proc stat line\n", encoding="utf-8")
+
+    empty = fake.root / "106"
+    empty.mkdir()
+    (empty / "stat").write_text("", encoding="utf-8")
+
+    assert process.is_pid_alive(100) is True
+    assert process.is_pid_alive(101) is True
+    assert process.is_pid_alive(102) is False
+    assert process.is_pid_alive(103) is False
+    assert process.is_pid_alive(104) is False
+    assert process.is_pid_alive(105) is False
+    assert process.is_pid_alive(106) is False
+    assert process.is_pid_alive(999999) is False
+
+    for bad_pid in (0, -1, -99, True, False):
+        assert process.is_pid_alive(bad_pid) is False  # type: ignore[arg-type]
+
+    if os.geteuid() != 0:
+        unreadable = fake.add(107, 100, state="S")
+        stat_file = unreadable / "stat"
+        stat_file.chmod(0o000)
+        try:
+            assert process.is_pid_alive(107) is False
+        finally:
+            stat_file.chmod(0o644)
+
+    monkeypatch.setattr(process, "_PROC", tmp_path / "missing-proc")
+    assert process.is_pid_alive(100) is False
+
+
+def test_ancestor_pids_stops_on_init_cycles_missing_unreadable_and_max_depth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeProc(tmp_path / "proc")
+    monkeypatch.setattr(process, "_PROC", fake.root)
+
+    # Normal chain: 400 -> 300 -> 200 -> 100 -> 1
+    fake.add(1, 0)
+    fake.add(100, 1)
+    fake.add(200, 100, comm="cmd (with) spaces")
+    fake.add(300, 200)
+    fake.add(400, 300)
+
+    monkeypatch.setattr(process.os, "getppid", lambda: 400)
+    assert process.ancestor_pids() == [400, 300, 200, 100]
+    assert process.ancestor_pids(start_pid=300) == [300, 200, 100]
+    assert process.ancestor_pids(start_pid=400, max_depth=2) == [400, 300]
+    assert process.ancestor_pids(start_pid=400, max_depth=0) == []
+    assert process.ancestor_pids(start_pid=1) == []
+    assert process.ancestor_pids(start_pid=0) == []
+
+    # Self-cycle: 500 -> 500
+    fake.add(500, 500)
+    assert process.ancestor_pids(start_pid=500) == [500]
+
+    # Multi-node cycle: 602 -> 601 -> 602
+    fake.add(601, 602)
+    fake.add(602, 601)
+    assert process.ancestor_pids(start_pid=602) == [602, 601]
+
+    # Broken mid-chain: 702 -> 701 -> 700 (700 missing)
+    fake.add(701, 700)
+    fake.add(702, 701)
+    assert process.ancestor_pids(start_pid=702) == [702, 701]
+
+    # Unreadable / missing /proc root fails closed to []
+    monkeypatch.setattr(process, "_PROC", tmp_path / "no-proc")
+    assert process.ancestor_pids() == []
+
+
+# ---------------------------------------------------------------------------
+# 2. Passive PORTULA_* env-inheritance leak repair & provenance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("child_host", ["codex", "claude", "agy"])
+def test_passive_env_inheritance_repairs_duplicate_project_coordinator_into_leaf_worker(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_host: str
+) -> None:
+    fake = FakeProc(tmp_path / "proc")
+    fake.add(1, 0)
+    fake.add(100, 1, comm="tmux")
+    fake.add(200, 100, comm="claude")
+    fake.add(250, 200, comm="bash")
+    fake.add(300, 250, comm=child_host)
+    monkeypatch.setattr(process, "_PROC", fake.root)
+
+    store = store_for(repo)
+    baton, _ = store.start_baton(
+        name="portfolio",
+        host="claude",
+        start_dir=repo,
+        session_id="front-door",
+        status="active",
+        now="2026-12-29T09:00:00Z",
+    )
+    baton_env = build_baton_env_vars(baton, state_root=store.roots.state_root)
+
+    # Portfolio delegates project-coordinator A (pid=200) under baton:portfolio.
+    proj_env = {
+        **baton_env,
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_PROJECT": "alpha",
+        "PORTULA_LABEL": "alpha: ship core epic",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 200)
+    out_a = fire_hook(
+        "session-start",
+        {"session_id": "proj-a", "cwd": str(repo)},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T09:01:00Z",
+        **proj_env,
+    )
+    assert out_a["hookSpecificOutput"]["additionalContext"] == "portula: role=project-coordinator"  # type: ignore[index]
+    node_a = store.get_org_node("claude:proj-a")
+    assert node_a is not None
+    assert (
+        node_a["parent_node_id"],
+        node_a["role"],
+        node_a["project"],
+        node_a["label"],
+        node_a["pid"],
+    ) == ("baton:portfolio", "project-coordinator", "alpha", "alpha: ship core epic", 200)
+
+    # Update A's project in org_nodes before spawning B, verifying B inherits A's current project
+    # rather than re-applying A's stale launch PORTULA_PROJECT.
+    code, _, err = run_cli(
+        ["org", "update", "claude:proj-a", "--project", "alpha-v2", "--now", "2026-12-29T09:01:30Z"],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+
+    # Verify structured provenance directly before firing the CLI hook.
+    monkeypatch.setattr(os, "getppid", lambda: 300)
+    resolution = hooks.resolve_delegated_lineage(
+        store,
+        host=child_host,
+        session_id="nested-1",
+        delegated_role="project-coordinator",
+        env=clean_env(**proj_env),
+    )
+    assert resolution.inherited_env_leak is True
+    assert resolution.proc_ancestor_node_id == "claude:proj-a"
+    assert resolution.env_claimed_parent_id == "baton:portfolio"
+    assert resolution.env_claimed_role == "project-coordinator"
+    assert resolution.role == "leaf-worker"
+    assert resolution.parent_node_id == "claude:proj-a"
+    assert resolution.label is None
+    assert resolution.project is None
+
+    # A spawns nested CLI subprocess B (pid=300 via shell pid=250) passively inheriting proj_env!
+    env_file = tmp_path / f"{child_host}.env"
+    sid_key = "conversationId" if child_host == "agy" else (
+        "thread_id" if child_host == "codex" else "session_id"
+    )
+    out_b = fire_hook(
+        "session-start",
+        {sid_key: "nested-1", "cwd": str(repo)},
+        cwd=repo,
+        host=child_host,
+        now="2026-12-29T09:02:00Z",
+        CLAUDE_ENV_FILE=str(env_file),
+        **proj_env,
+    )
+
+    if child_host == "agy":
+        assert out_b == {
+            "injectSteps": [{"systemMessage": {"systemMessage": "portula: role=leaf-worker"}}],
+        }
+        pre_out = fire_hook(
+            "pre-invocation",
+            {
+                "conversationId": "nested-1",
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(tmp_path / "agy-art"),
+            },
+            cwd=repo,
+            host="agy",
+            **proj_env,
+        )
+        assert pre_out["injectSteps"][0]["systemMessage"]["systemMessage"] == (  # type: ignore[index]
+            "portula: role=leaf-worker"
+        )
+    else:
+        assert out_b["hookSpecificOutput"]["additionalContext"] == "portula: role=leaf-worker"  # type: ignore[index]
+        assert env_file.read_text(encoding="utf-8") == (
+            "export PORTULA_SESSION_ID=nested-1\nexport PORTULA_ROLE=leaf-worker\n"
+        )
+
+    # Verify sessions table consistency.
+    sess_b = store.get_session(host=child_host, session_id="nested-1")
+    assert sess_b is not None
+    assert (sess_b["role"], sess_b["status"], sess_b["baton_holder"]) == (
+        "leaf-worker",
+        "active",
+        False,
+    )
+
+    # Verify org_nodes hierarchy: attached under claude:proj-a (NOT baton:portfolio), cleared label,
+    # inherited claude:proj-a's current project ("alpha-v2"), role overridden to leaf-worker.
+    child_node_id = f"{child_host}:nested-1"
+    node_b = store.get_org_node(child_node_id)
+    assert node_b is not None
+    assert (
+        node_b["parent_node_id"],
+        node_b["baton"],
+        node_b["role"],
+        node_b["project"],
+        node_b["label"],
+        node_b["pid"],
+    ) == ("claude:proj-a", "portfolio", "leaf-worker", "alpha-v2", None, 300)
+
+    # Recursive completion of claude:proj-a closes nested-1 as part of its subtree!
+    code, done_out, err = run_cli(
+        ["org", "done", "claude:proj-a", "--recursive", "--json", "--now", "2026-12-29T09:03:00Z"],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    done_payload = json.loads(done_out)
+    assert set(done_payload["updated_node_ids"]) == {"claude:proj-a", child_node_id}
+
+
+def test_valid_explicit_child_export_and_multihop_proc_chain(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeProc(tmp_path / "proc")
+    # 1 -> 100 -> 200 (proj) -> 250 (sh) -> 300 (epic) -> 350 (sh) -> 375 (python) -> 400 (worker)
+    # Also sibling 201 -> 100 (second independent project-coordinator, NOT under 200!)
+    fake.add(1, 0)
+    fake.add(100, 1)
+    fake.add(200, 100)
+    fake.add(201, 100)
+    fake.add(250, 200)
+    fake.add(300, 250)
+    fake.add(350, 300)
+    fake.add(375, 350)
+    fake.add(400, 375)
+    fake.add(450, 300)
+    monkeypatch.setattr(process, "_PROC", fake.root)
+
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio",
+        host="claude",
+        start_dir=repo,
+        session_id="front-door",
+        status="active",
+        now="2026-12-29T10:00:00Z",
+    )
+
+    # 1. Start proj-1 (pid=200)
+    proj1_env = {
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_PROJECT": "alpha",
+        "PORTULA_LABEL": "alpha: charter",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 200)
+    fire_hook("session-start", {"session_id": "proj-1"}, cwd=repo, host="claude", **proj1_env)
+
+    # 2. Sibling OS process (pid=201 -> 100, NOT under 200) starts proj-2 legitimately under baton:portfolio!
+    proj2_env = {
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_PROJECT": "beta",
+        "PORTULA_LABEL": "beta: charter",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 201)
+    fire_hook("session-start", {"session_id": "proj-2"}, cwd=repo, host="claude", **proj2_env)
+    proj2 = store.get_org_node("claude:proj-2")
+    assert proj2 is not None
+    assert (proj2["parent_node_id"], proj2["role"], proj2["project"], proj2["label"]) == (
+        "baton:portfolio",
+        "project-coordinator",
+        "beta",
+        "beta: charter",
+    )
+
+    # 3. Valid explicit child export under proj-1 (pid=300 -> 250 -> 200): PORTULA_PARENT_NODE == A.node_id!
+    epic_env = {
+        "PORTULA_ROLE": "epic-coordinator",
+        "PORTULA_PARENT_NODE": "claude:proj-1",
+        "PORTULA_LABEL": "Epic #40",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 300)
+    res_epic = hooks.resolve_delegated_lineage(
+        store,
+        host="claude",
+        session_id="epic-40",
+        delegated_role="epic-coordinator",
+        env=clean_env(**epic_env),
+    )
+    assert res_epic.inherited_env_leak is False
+    assert res_epic.proc_ancestor_node_id == "claude:proj-1"
+    assert res_epic.env_claimed_parent_id == "claude:proj-1"
+    assert res_epic.env_claimed_role == "epic-coordinator"
+
+    env_file = tmp_path / "epic.env"
+    out_epic = fire_hook(
+        "session-start",
+        {"session_id": "epic-40"},
+        cwd=repo,
+        host="claude",
+        CLAUDE_ENV_FILE=str(env_file),
+        **epic_env,
+    )
+    assert out_epic["hookSpecificOutput"]["additionalContext"] == "portula: role=epic-coordinator"  # type: ignore[index]
+    assert "export PORTULA_ROLE=epic-coordinator\n" in env_file.read_text(encoding="utf-8")
+    epic_node = store.get_org_node("claude:epic-40")
+    assert epic_node is not None
+    assert (epic_node["parent_node_id"], epic_node["role"], epic_node["project"], epic_node["label"]) == (
+        "claude:proj-1",
+        "epic-coordinator",
+        "alpha",
+        "Epic #40",
+    )
+
+    # 4. Valid same-role sub-epic export (PORTULA_PARENT_NODE == claude:epic-40, PORTULA_ROLE == epic-coordinator):
+    sub_epic_env = {
+        "PORTULA_ROLE": "epic-coordinator",
+        "PORTULA_PARENT_NODE": "claude:epic-40",
+        "PORTULA_LABEL": "Sub-epic #40a",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 450)
+    out_sub = fire_hook("session-start", {"session_id": "sub-epic-40a"}, cwd=repo, host="claude", **sub_epic_env)
+    assert out_sub["hookSpecificOutput"]["additionalContext"] == "portula: role=epic-coordinator"  # type: ignore[index]
+    sub_node = store.get_org_node("claude:sub-epic-40a")
+    assert sub_node is not None
+    assert (sub_node["parent_node_id"], sub_node["role"], sub_node["label"]) == (
+        "claude:epic-40",
+        "epic-coordinator",
+        "Sub-epic #40a",
+    )
+
+    # 5. Multi-hop passive leak (pid=400 -> 375 -> 350 -> 300 -> 250 -> 200) inherits epic_env:
+    # nearest tracked live ancestor is claude:epic-40 (pid=300), NOT claude:proj-1 (pid=200)!
+    monkeypatch.setattr(os, "getppid", lambda: 400)
+    out_leaf = fire_hook("session-start", {"thread_id": "worker-43"}, cwd=repo, host="codex", **epic_env)
+    assert out_leaf["hookSpecificOutput"]["additionalContext"] == "portula: role=leaf-worker"  # type: ignore[index]
+    leaf_node = store.get_org_node("codex:worker-43")
+    assert leaf_node is not None
+    assert (
+        leaf_node["parent_node_id"],
+        leaf_node["role"],
+        leaf_node["project"],
+        leaf_node["label"],
+    ) == ("claude:epic-40", "leaf-worker", "alpha", None)
+
+
+def test_shared_pid_native_helper_and_dead_or_done_ancestors_do_not_break_leak_detection(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeProc(tmp_path / "proc")
+    fake.add(1, 0)
+    fake.add(100, 1)
+    fake.add(200, 100)
+    fake.add(300, 200)
+    fake.add(400, 300)
+    monkeypatch.setattr(process, "_PROC", fake.root)
+
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio",
+        host="claude",
+        start_dir=repo,
+        session_id="root",
+        status="active",
+        now="2026-12-29T11:00:00Z",
+    )
+
+    proj_env = {
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_PROJECT": "portula",
+        "PORTULA_LABEL": "portula: epic 40",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 200)
+    fire_hook(
+        "session-start",
+        {"session_id": "proj-1"},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T11:01:00Z",
+        **proj_env,
+    )
+    # In-process native helper inside claude:proj-1 shares PID 200 and has a later updated_at.
+    fire_hook(
+        "session-start",
+        {"session_id": "proj-1", "agent_id": "explore-1", "agent_type": "Explore"},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T11:02:00Z",
+        **proj_env,
+    )
+
+    # An older finished node at pid=300 (status='done') and an active node with a zombie PID (350, state='Z')
+    # must both be ignored as non-live.
+    fake.add(350, 300, state="S")
+    fake.add(400, 350)
+    monkeypatch.setattr(os, "getppid", lambda: 300)
+    fire_hook(
+        "session-start",
+        {"session_id": "old-epic"},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T11:02:30Z",
+        PORTULA_ROLE="epic-coordinator",
+        PORTULA_PARENT_NODE="claude:proj-1",
+    )
+    code, _, err = run_cli(["org", "done", "claude:old-epic", "--now", "2026-12-29T11:02:45Z"], cwd=repo)
+    assert (code, err) == (0, "")
+
+    monkeypatch.setattr(os, "getppid", lambda: 350)
+    fire_hook(
+        "session-start",
+        {"session_id": "zombie-proj"},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T11:02:50Z",
+        **proj_env,
+    )
+    # Mark pid 350 as a zombie ('Z') in /proc: is_pid_alive(350) is False, so it must be skipped!
+    fake.add(350, 300, state="Z")
+
+    # Nested CLI spawned at pid=400 (-> 350 zombie -> 300 done -> 200 active proj-1 + explore-1) passively
+    # inheriting proj_env must match claude:proj-1 (not zombie-proj, not old-epic, and not explore-1)!
+    monkeypatch.setattr(os, "getppid", lambda: 400)
+    out = fire_hook(
+        "session-start",
+        {"thread_id": "nested-codex"},
+        cwd=repo,
+        host="codex",
+        now="2026-12-29T11:03:00Z",
+        **proj_env,
+    )
+    assert out["hookSpecificOutput"]["additionalContext"] == "portula: role=leaf-worker"  # type: ignore[index]
+    nested = store.get_org_node("codex:nested-codex")
+    assert nested is not None
+    assert (nested["parent_node_id"], nested["role"], nested["project"], nested["label"]) == (
+        "claude:proj-1",
+        "leaf-worker",
+        "portula",
+        None,
+    )
+
+
+def test_real_subprocess_tree_repairs_passive_env_leak_across_nested_hosts(
+    repo: Path, tmp_path: Path
+) -> None:
+    store = store_for(repo)
+    baton, _ = store.start_baton(
+        name="portfolio",
+        host="claude",
+        start_dir=repo,
+        session_id="root",
+        status="active",
+    )
+    baton_env = build_baton_env_vars(baton, state_root=store.roots.state_root)
+    proj_env = {
+        **baton_env,
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_PROJECT": "portula",
+        "PORTULA_LABEL": "portula: real proc test",
+    }
+
+    pane = Pane(tmp_path)
+    # Run inside a real nested host process tree:
+    # _coord-run -> claude (root) -> claude (proj-real) -> sh -> codex (worker-real)
+    proj_step = pane.agent(
+        "claude",
+        Pane.portula("hook", "session-start", "--host", "claude", stdin={"session_id": "proj-real"}),
+        pane.agent(
+            "codex",
+            Pane.portula("hook", "session-start", "--host", "codex", stdin={"thread_id": "worker-real"}),
+            wrapper=["sh", "-c", '"$@"; exit $?', "sh"],
+        ),
+    )
+    ((proj_code, proj_out, proj_err),) = pane.run(proj_env, proj_step, cwd=repo)
+    assert (proj_code, proj_err) == (0, "")
+    first_hook, second_agent = json.loads(proj_out)
+    assert json.loads(first_hook[1])["hookSpecificOutput"]["additionalContext"] == (
+        "portula: role=project-coordinator"
+    )
+    (worker_hook,) = json.loads(second_agent[1])
+    assert json.loads(worker_hook[1])["hookSpecificOutput"]["additionalContext"] == (
+        "portula: role=leaf-worker"
+    )
+
+    proj_node = store.get_org_node("claude:proj-real")
+    worker_node = store.get_org_node("codex:worker-real")
+    assert proj_node is not None and worker_node is not None
+    assert proj_node["parent_node_id"] == "baton:portfolio"
+    assert (
+        worker_node["parent_node_id"],
+        worker_node["role"],
+        worker_node["project"],
+        worker_node["label"],
+    ) == ("claude:proj-real", "leaf-worker", "portula", None)
+    assert store.get_session(host="codex", session_id="worker-real")["role"] == "leaf-worker"  # type: ignore[index]
+
+
+# ---------------------------------------------------------------------------
+# 3. Helper org-node inherited-env protection & CLI reconcile PID preservation
+# ---------------------------------------------------------------------------
+
+
+def test_helper_org_node_never_reparents_to_baton_under_inherited_parent_env(
+    repo: Path,
+) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio",
+        host="claude",
+        start_dir=repo,
+        session_id="root",
+        status="active",
+        now="2026-12-29T12:00:00Z",
+    )
+
+    # Native Claude project subagent under baton:portfolio, and a native worker reparented under it.
+    fire_hook(
+        "session-start",
+        {"session_id": "root", "agent_id": "proj-a"},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T12:01:00Z",
+    )
+    code, _, err = run_cli(
+        [
+            "org",
+            "update",
+            "claude:root:proj-a",
+            "--role",
+            "project-coordinator",
+            "--project",
+            "alpha",
+            "--label",
+            "alpha: charter",
+        ],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+
+    fire_hook(
+        "session-start",
+        {"session_id": "root", "agent_id": "worker-b", "agent_type": "reviewer"},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T12:02:00Z",
+    )
+    code, _, err = run_cli(
+        [
+            "org",
+            "update",
+            "claude:root:worker-b",
+            "--parent",
+            "claude:root:proj-a",
+            "--role",
+            "reviewer",
+            "--label",
+            "Review #43",
+        ],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+
+    # Re-firing worker-b with proj-a's inherited PORTULA_PARENT_NODE=baton:portfolio must NOT
+    # reparent worker-b back up to baton:portfolio!
+    fire_hook(
+        "session-start",
+        {"session_id": "root", "agent_id": "worker-b", "agent_type": "Explore"},
+        cwd=repo,
+        host="claude",
+        now="2026-12-29T12:03:00Z",
+        PORTULA_PARENT_NODE="baton:portfolio",
+        PORTULA_ROLE="project-coordinator",
+        PORTULA_PROJECT="alpha",
+        PORTULA_LABEL="alpha: charter",
+    )
+    worker = store.get_org_node("claude:root:worker-b")
+    assert worker is not None
+    assert (worker["parent_node_id"], worker["role"], worker["project"], worker["label"]) == (
+        "claude:root:proj-a",
+        "reviewer",
+        "alpha",
+        "Review #43",
+    )
+
+
+def test_cli_org_register_and_org_update_preserve_hook_discovered_pid(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeProc(tmp_path / "proc")
+    fake.add(1, 0)
+    fake.add(100, 1)
+    fake.add(2222, 100)
+    fake.add(3333, 2222)
+    monkeypatch.setattr(process, "_PROC", fake.root)
+
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio",
+        host="claude",
+        start_dir=repo,
+        session_id="root",
+        status="active",
+        now="2026-12-29T13:00:00Z",
+    )
+
+    proj_env = {
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_PROJECT": "portula",
+        "PORTULA_LABEL": "initial hook label",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 2222)
+    fire_hook("session-start", {"session_id": "proj-pid"}, cwd=repo, host="claude", **proj_env)
+    assert store.get_org_node("claude:proj-pid")["pid"] == 2222  # type: ignore[index]
+
+    # 1. `portula org register` reconcile without `--pid` preserves pid=2222 even as source becomes 'cli'.
+    code, _, err = run_cli(
+        [
+            "org",
+            "register",
+            "--id",
+            "claude:proj-pid",
+            "--role",
+            "project-coordinator",
+            "--parent",
+            "baton:portfolio",
+            "--label",
+            "CLI reconciled label",
+        ],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    after_reg = store.get_org_node("claude:proj-pid")
+    assert after_reg is not None
+    assert (after_reg["source"], after_reg["pid"], after_reg["label"]) == (
+        "cli",
+        2222,
+        "CLI reconciled label",
+    )
+
+    # 2. `portula org update` (moving to status='waiting') preserves pid=2222.
+    code, _, err = run_cli(
+        ["org", "update", "claude:proj-pid", "--status", "waiting", "--label", "Waiting for worker"],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    after_upd = store.get_org_node("claude:proj-pid")
+    assert after_upd is not None
+    assert (after_upd["status"], after_upd["pid"], after_upd["label"]) == (
+        "waiting",
+        2222,
+        "Waiting for worker",
+    )
+
+    # 3. Because pid=2222 was preserved across CLI reconciles and status='waiting' is live,
+    # a nested CLI subprocess (pid=3333 -> 2222) still repairs passive env inheritance!
+    monkeypatch.setattr(os, "getppid", lambda: 3333)
+    out = fire_hook("session-start", {"thread_id": "child-after-cli"}, cwd=repo, host="codex", **proj_env)
+    assert out["hookSpecificOutput"]["additionalContext"] == "portula: role=leaf-worker"  # type: ignore[index]
+    child = store.get_org_node("codex:child-after-cli")
+    assert child is not None
+    assert (child["parent_node_id"], child["role"], child["project"], child["label"]) == (
+        "claude:proj-pid",
+        "leaf-worker",
+        "portula",
+        None,
+    )
+
+    # 4. Explicit `--pid` on `org register` and `store.update_org_node` updates pid when requested,
+    # while subsequent updates without `pid` preserve it and baton nodes refuse `pid` updates.
+    code, _, err = run_cli(
+        [
+            "org",
+            "register",
+            "--id",
+            "claude:proj-pid",
+            "--role",
+            "project-coordinator",
+            "--parent",
+            "baton:portfolio",
+            "--pid",
+            "4444",
+        ],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    assert store.get_org_node("claude:proj-pid")["pid"] == 4444  # type: ignore[index]
+    assert store.update_org_node("claude:proj-pid", pid=5555)["pid"] == 5555
+    assert store.update_org_node("claude:proj-pid", label="Still 5555")["pid"] == 5555

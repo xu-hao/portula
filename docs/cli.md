@@ -251,6 +251,7 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   `--session-id`, `--parent` (`PORTULA_PARENT_NODE`, else `baton:<name>` when
   managed), and `--baton` from the environment. `--project` defaults to `PORTULA_PROJECT`;
   with neither, an existing project is preserved, otherwise the parent's project is inherited.
+  Reconciling an existing node without `--pid` preserves any hook-discovered `pid`.
   Invalid project flags or environment values fail the command without changing the node.
 - `portula org update NODE_ID [--status STATUS] [--label TEXT] [--parent NODE_ID | --clear-parent] [--role ROLE] [--baton NAME] [--project PROJECT | --clear-project] [--json]` and
   `portula org done NODE_ID [--failed] [--label TEXT] [--recursive] [--json]` — update attributes on
@@ -264,8 +265,9 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   and reporting `recursive` and `updated_node_ids` in `portula-org-node-v1`.
   `org update --project` assigns a project, while `--clear-project` clears it; combining
   them is an error. Reparenting a node with no project inherits its new parent's project
-  unless that update explicitly sets or clears the project. Existing assignments survive
-  reparenting. Both JSON formats include each node's nullable `project`;
+  unless that update explicitly sets or clears the project. Existing assignments and
+  hook-discovered `pid` values survive updates and reparenting. Both JSON formats include
+  each node's nullable `project`;
   `portula-org-v1` also includes the requested project filter (or `null`).
 - `portula tui [--baton NAME] [--refresh-interval SECONDS]` — browse the org
   chart and the batons in an [interactive view](#interactive-view-portula-tui)
@@ -659,8 +661,23 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     (linking it to `PORTULA_PARENT_NODE` when set, or to `baton:<PORTULA_BATON_NAME>`
     when inherited from an open baton, with `PORTULA_LABEL` as its label and
     `PORTULA_PROJECT` as its project, otherwise inheriting the parent's project). Invalid
-    project environment values are ignored so the hook can still record the node. A
-    recorded delegated role is never promoted, and cannot hand off or release a
+    project environment values are ignored so the hook can still record the node.
+    Before registering the session, the hook also walks `/proc/<pid>/stat` ancestors
+    (stopping cleanly at PID 1, cycles, missing or unreadable entries, zombie or dead
+    process states, or depth 64) against live (`active` or `waiting`) non-`baton`
+    `org_nodes` with a recorded `pid`:
+    - When `PORTULA_PARENT_NODE` names the nearest live tracked ancestor itself, the child
+      keeps that parent along with its requested `PORTULA_ROLE`, `PORTULA_LABEL`, and
+      `PORTULA_PROJECT` (or inherits the ancestor's project).
+    - When the child's claimed parent (`PORTULA_PARENT_NODE` or open
+      `baton:<PORTULA_BATON_NAME>`) and `PORTULA_ROLE` passively match that live non-`baton`
+      ancestor's own `(parent_node_id, role)` instead of naming the ancestor, the hook
+      repairs the leaked environment automatically: it attaches the child under the
+      ancestor, overrides its effective role to `leaf-worker` across `org_nodes`,
+      `sessions`, the hook context output (and Antigravity `pre-invocation`), and
+      `CLAUDE_ENV_FILE`, clears the inherited parent `PORTULA_LABEL`, and inherits the
+      ancestor's current `project`.
+    A recorded delegated role is never promoted, and cannot hand off or release a
     baton. `portfolio-coordinator` is never delegated. A session that a coordinator starts
     inherits that coordinator's own `PORTULA_ROLE`, so to delegate the same role (an epic
     coordinator under an epic baton), also set `PORTULA_LABEL`, `PORTULA_PARENT_NODE`, or `PORTULA_PROJECT`.
@@ -687,7 +704,9 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     For native Claude projects, worker hooks identify only the root session
     and worker agent. Use `portula org update <worker_node_id> --parent <project_node_id>`
     and verify the link with `portula org --json` before recursive cleanup.
-    Repeat hooks without explicit overrides preserve that link.
+    Repeat hooks without explicit overrides (including when the worker passively inherits
+    the parent's own `PORTULA_PARENT_NODE`) preserve that link without reparenting the
+    worker back up to the baton.
     See the native helper examples in the [baton protocol](baton-protocol.md).
     Untracked helper payloads never create a missing store or record nodes.
 

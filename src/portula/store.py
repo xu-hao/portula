@@ -2003,6 +2003,7 @@ class BatonStore:
         baton: str | None = None,
         project: str | None = None,
         clear_project: bool = False,
+        pid: int | None = None,
         now: str | None = None,
     ) -> dict[str, object]:
         """Update attributes of an existing ``org_nodes`` row."""
@@ -2019,6 +2020,7 @@ class BatonStore:
             and baton is None
             and project is None
             and not clear_project
+            and pid is None
         ):
             raise PortulaError(
                 "org update: specify at least one of --status, --label, --parent, "
@@ -2044,6 +2046,7 @@ class BatonStore:
             else None
         )
         norm_project = normalize_project(project, field="--project") if project is not None else None
+        norm_pid = normalize_pid(pid, field="--pid") if pid is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
@@ -2067,6 +2070,10 @@ class BatonStore:
                 if norm_baton is not None and norm_baton != existing["baton"]:
                     raise PortulaError(
                         f"org update: cannot change --baton of coordinator baton node {norm_id!r}"
+                    )
+                if norm_pid is not None:
+                    raise PortulaError(
+                        f"org update: cannot change --pid of coordinator baton node {norm_id!r}"
                     )
 
             if clear_parent:
@@ -2119,6 +2126,7 @@ class BatonStore:
                     baton = ?,
                     project = ?,
                     role = ?,
+                    pid = COALESCE(?, pid),
                     label = ?,
                     status = ?,
                     updated_at = later_timestamp(updated_at, ?),
@@ -2130,6 +2138,7 @@ class BatonStore:
                     next_baton,
                     next_project,
                     next_role,
+                    norm_pid,
                     next_label,
                     next_status,
                     timestamp,

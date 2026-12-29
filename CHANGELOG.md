@@ -52,6 +52,20 @@
 
 ### Fixed
 
+- `portula hook session-start` now walks `/proc/<pid>/stat` ancestors against live
+  (`active` or `waiting`) non-`baton` `org_nodes` to detect and repair passively inherited
+  `PORTULA_*` environments when a delegated session spawns a nested CLI subprocess without
+  fresh delegation variables: attaches the child under the nearest live `/proc` ancestor
+  instead of duplicating a sibling coordinator, overrides its effective role to
+  `leaf-worker` across `org_nodes`, `sessions`, hook context output (including Antigravity
+  `pre-invocation`), and `CLAUDE_ENV_FILE`, clears the inherited parent `PORTULA_LABEL`,
+  inherits the ancestor's current `project`, and exposes structured leak provenance
+  (`DelegatedLineageResolution`). Explicit child delegations (`PORTULA_PARENT_NODE` naming
+  the ancestor) preserve their requested role, label, and project; native helper hooks
+  never reparent back up to a baton under an inherited ancestor `PORTULA_PARENT_NODE`;
+  `portula org register` (without `--pid`) and `portula org update` preserve existing
+  hook-discovered `pid` values; and `portula.process` adds `ancestor_pids()` and
+  `is_pid_alive()` (excluding zombie and dead `/proc` states) (#43).
 - Isolated coordinator tmux servers now keep only Portula's prefix bindings
   and disable status-bar right-click and wheel bindings. Attaching refreshes
   those bindings on existing servers. `portula coord` and `portula attach`
