@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import suppress
+from html import escape as escape_html
 import uuid
 
 from .coord import _HOST_SESSION_ENV_VARS
@@ -20,6 +21,7 @@ from .validation import (
     normalize_org_format,
     normalize_org_status,
     normalize_pid,
+    normalize_project,
     normalize_role,
     parse_iso_datetime,
     utc_now,
@@ -82,6 +84,7 @@ def build_org_view(
     store: BatonStore,
     *,
     baton: str | None = None,
+    project: str | None = None,
     include_all: bool = False,
     now: str | None = None,
     snapshot: BatonSnapshot | None = None,
@@ -91,6 +94,7 @@ def build_org_view(
     With *snapshot*, the store is not read again: several views then share one moment.
     """
     norm_baton = normalize_baton_name(baton, field="--baton") if baton is not None else None
+    norm_project = normalize_project(project, field="--project") if project is not None else None
     ref_dt = parse_iso_datetime(utc_now(now))
     snap = snapshot if snapshot is not None else store.snapshot()
     batons_by_name = {str(b["name"]): b for b in snap.coordinator_batons}
@@ -178,18 +182,21 @@ def build_org_view(
     else:
         scoped = set(enriched)
 
-    # Stage 2: active/waiting filtering (keeping ancestors needed to connect live descendants).
-    if include_all:
+    # Stage 2: project and lifecycle filtering. Ancestors provide context only
+    # for matching live nodes (or matching historical nodes with --all).
+    if include_all and norm_project is None:
         kept = set(scoped)
     else:
         kept = set()
         for nid in scoped:
             node = enriched[nid]
+            if norm_project is not None and node.get("project") != norm_project:
+                continue
             is_live = node["status"] in ("active", "waiting") or node.get("baton_status") in (
                 "pending_launch",
                 "active",
             )
-            if not is_live:
+            if not include_all and not is_live:
                 continue
             cur_id: str | None = nid
             while cur_id is not None and cur_id in scoped and cur_id not in kept:
@@ -229,6 +236,7 @@ def build_org_view(
         "state_root": str(store.roots.state_root),
         "include_all": include_all,
         "baton": norm_baton,
+        "project": norm_project,
         "counts": counts,
         "nodes": flat_nodes,
         "roots": roots,
@@ -262,6 +270,8 @@ def render_org_tree(view: Mapping[str, object]) -> str:
     def visit(node: Mapping[str, object], prefix: str, connector: str) -> None:
         glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
         bits = [f"{prefix}{connector}{glyph} {node['node_id']}", f"role={node['role']}"]
+        if node.get("project") is not None:
+            bits.append(f"project={node['project']}")
         if node.get("host"):
             bits.append(f"host={node['host']}")
         if node.get("generation") is not None:
@@ -355,6 +365,10 @@ def render_org_mobile(view: Mapping[str, object], *, width: int = DEFAULT_MOBILE
         line2 = f"{body_prefix}{_truncate(meta, avail2)}" if avail2 >= 8 else _truncate(meta, max_cols)
         lines.append(_truncate(line2, max_cols))
 
+        if node.get("project") is not None:
+            project_line = f"project={node['project']}"
+            lines.append(body_prefix + _truncate(project_line, max_cols - len(body_prefix)))
+
         if node.get("label"):
             clean_lbl = _clean_single_line(node["label"]).replace('"', "'")
             avail3 = max_cols - len(body_prefix)
@@ -400,6 +414,8 @@ def render_org_markdown(view: Mapping[str, object]) -> str:
         glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
         nid = _escape_markdown_inline(str(node["node_id"]))
         parts = [f"`{node['role']}`"]
+        if node.get("project") is not None:
+            parts.append(_escape_markdown_inline(escape_html(f"project={node['project']}", quote=False)))
         if node.get("host"):
             parts.append(f"host `{node['host']}`")
         if node.get("generation") is not None:
@@ -463,6 +479,8 @@ def render_org_mermaid(view: Mapping[str, object]) -> str:
         aliases[nid] = alias
 
         meta_bits = [str(node["role"])]
+        if node.get("project") is not None:
+            meta_bits.append(f"project={node['project']}")
         if node.get("host"):
             meta_bits.append(str(node["host"]))
         if node.get("generation") is not None:
@@ -534,6 +552,7 @@ def org_register(
     node_id: str | None = None,
     parent_node_id: str | None = None,
     baton: str | None = None,
+    project: str | None = None,
     host: str | None = None,
     session_id: str | None = None,
     agent_id: str | None = None,
@@ -591,6 +610,13 @@ def org_register(
         with suppress(PortulaError):
             eff_baton = normalize_baton_name(env.get("PORTULA_BATON_NAME"))
 
+    if project is not None:
+        eff_project = normalize_project(project, field="--project")
+    elif "PORTULA_PROJECT" in env:
+        eff_project = normalize_project(env["PORTULA_PROJECT"], field="PORTULA_PROJECT")
+    else:
+        eff_project = None
+
     node = store.upsert_org_node(
         node_id=eff_id,
         role=norm_role,
@@ -598,6 +624,8 @@ def org_register(
         parent_node_id=eff_parent,
         inherit_parent_baton=baton is None,
         baton=eff_baton,
+        project=eff_project,
+        inherit_parent_project=True,
         host=eff_host,
         session_id=eff_sid,
         agent_id=norm_agent_id,
@@ -623,6 +651,8 @@ def org_update(
     clear_parent: bool = False,
     role: str | None = None,
     baton: str | None = None,
+    project: str | None = None,
+    clear_project: bool = False,
     now: str | None = None,
 ) -> dict[str, object]:
     """Update an existing org node and return ``portula-org-node-v1``."""
@@ -634,6 +664,8 @@ def org_update(
         clear_parent=clear_parent,
         role=role,
         baton=baton,
+        project=project,
+        clear_project=clear_project,
         now=now,
     )
     return {
@@ -693,6 +725,8 @@ def format_org_node_result_text(result: Mapping[str, object]) -> str:
         bits.append(f"parent={node['parent_node_id']}")
     if node.get("baton"):
         bits.append(f"baton={node['baton']}")
+    if node.get("project") is not None:
+        bits.append(f"project={node['project']}")
     if node.get("host"):
         bits.append(f"host={node['host']}")
     if node.get("label"):

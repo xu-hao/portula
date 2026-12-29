@@ -25,6 +25,7 @@ from .validation import (
     normalize_identifier,
     normalize_label,
     normalize_node_id,
+    normalize_project,
     normalize_role,
 )
 
@@ -205,14 +206,15 @@ def _explicit_delegated_role(store: BatonStore, env: Mapping[str, str]) -> str |
 
     Every process below a coordinator inherits the coordinator's own ``PORTULA_ROLE``, which may be
     one that is also delegated. It counts as delegated only if it differs from the baton's role, or
-    if a parent node or a label was given with it: the pane never exports those.
+    if a parent node, label or project was given with it: the pane never exports those.
     """
     try:
         role = normalize_role(env.get("PORTULA_ROLE"), allowed=DELEGATED_ROLES)
     except PortulaError:
         return None
     if env.get("PORTULA_COORD_MANAGED") != "1" or any(
-        (env.get(key) or "").strip() for key in ("PORTULA_PARENT_NODE", "PORTULA_LABEL")
+        (env.get(key) or "").strip()
+        for key in ("PORTULA_PARENT_NODE", "PORTULA_LABEL", "PORTULA_PROJECT")
     ):
         return role
     baton_role: str | None = None
@@ -521,23 +523,31 @@ def _record_helper_org_node(
 
     explicit_role = _explicit_delegated_role(store, env)
     raw_label = (env.get("PORTULA_LABEL") or "").strip()
+    project: str | None = None
+    if env.get("PORTULA_PROJECT") is not None:
+        with contextlib.suppress(PortulaError):
+            project = normalize_project(env["PORTULA_PROJECT"], field="PORTULA_PROJECT")
     # A delegated CLI keeps its launch environment even after org update moves
     # it. Only a deeper node in its current subtree can be a worker override.
     keep_assignment = False
     if parent_row is not None and parent_row["source"] != "baton":
         if env_parent == parent_row["node_id"]:
-            # The worker confirms the payload parent and supplies its own role and label.
+            # The worker confirms the payload parent and supplies its own assignment.
             env_parent = None
         elif env_parent is not None and not _is_strict_descendant(
             rows, env_parent, str(parent_row["node_id"])
         ):
             env_parent = None
-            explicit_role, raw_label = None, ""
-        elif explicit_role == parent_row["role"] and raw_label in ("", parent_row["label"]):
-            explicit_role, raw_label = None, ""
+            explicit_role, raw_label, project = None, "", None
+        elif (
+            explicit_role == parent_row["role"]
+            and raw_label in ("", parent_row["label"])
+            and project in (None, parent_row["project"])
+        ):
+            explicit_role, raw_label, project = None, "", None
 
         # A repeated agent_type is an initial default, not a new assignment.
-        keep_assignment = explicit_role is None and not raw_label
+        keep_assignment = explicit_role is None and not raw_label and project is None
 
     elif host == "claude" and parent_row is not None and env_parent is None:
         # Claude reports the root session but no parent agent ID. A previously
@@ -546,7 +556,7 @@ def _record_helper_org_node(
         assigned_id = existing["parent_node_id"] if existing is not None else None
         assigned = rows.get(assigned_id) if isinstance(assigned_id, str) else None
         if assigned is not None and assigned["source"] != "baton":
-            keep_assignment = explicit_role is None and not raw_label
+            keep_assignment = explicit_role is None and not raw_label and project is None
 
     if env_parent and env_parent != node_id and env_parent in rows:
         keep_assignment = False
@@ -594,6 +604,8 @@ def _record_helper_org_node(
             parent_node_id=parent_id,
             inherit_parent_baton=True,
             baton=parent_baton,
+            project=project,
+            inherit_parent_project=True,
             host=host,
             session_id=child_sid,
             agent_id=agent_id,
@@ -640,6 +652,11 @@ def _record_delegated_org_node(
         with contextlib.suppress(PortulaError):
             label = normalize_label(raw_label, field="PORTULA_LABEL")
 
+    project: str | None = None
+    if env.get("PORTULA_PROJECT") is not None:
+        with contextlib.suppress(PortulaError):
+            project = normalize_project(env["PORTULA_PROJECT"], field="PORTULA_PROJECT")
+
     ppid = os.getppid()
     pid = ppid if ppid > 1 else None
 
@@ -651,6 +668,8 @@ def _record_delegated_org_node(
             parent_node_id=parent_id,
             inherit_parent_baton=True,
             baton=baton_name,
+            project=project,
+            inherit_parent_project=True,
             host=host,
             session_id=session_id,
             pid=pid,

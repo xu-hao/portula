@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Added
+
+- Add a nullable `project` field to org nodes, with an in-place, row-preserving store
+  migration. `portula org register --project` and `PORTULA_PROJECT` assign membership;
+  otherwise registration preserves an existing assignment or inherits from the parent.
+  Delegated and native-helper hooks infer the project and ignore invalid environment
+  values. Reparenting an unassigned node inherits its new parent's project; use
+  `org update --project` or `--clear-project` to set or clear an assignment (#41).
+- Add `portula org [tree] --project` filtering with connecting ancestors, combinable
+  with `--baton` and `--all`. All org text renderers and mutation confirmations display
+  assigned projects, mobile output respects `--width`, and both org JSON formats expose
+  the nullable node field. The hierarchy JSON also records the requested project filter (#41).
+
+### Fixed
+
+- Strip a caller's `PORTULA_PROJECT` when starting a coordinator pane, alongside the
+  delegated parent and label, so the coordinator does not inherit a task's project (#41).
+
 ## 0.5.0 (2026-12-28)
 
 ### Upgrade

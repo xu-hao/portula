@@ -211,8 +211,10 @@ def test_the_session_a_baton_names_is_the_coordinator_when_resumed_by_hand(repo:
     assert context(resumed) == "portula: role=portfolio-coordinator"
 
 
-@pytest.mark.parametrize("marks", [{}, {"PORTULA_LABEL": "Epic #3"}, {"PORTULA_PARENT_NODE": "baton:ops"}],
-                         ids=["inherited", "label", "parent"])
+@pytest.mark.parametrize(
+    "marks", [{}, {"PORTULA_LABEL": "Epic #3"}, {"PORTULA_PARENT_NODE": "baton:ops"}, {"PORTULA_PROJECT": "portula"}],
+    ids=["inherited", "label", "parent", "project"],
+)
 @pytest.mark.parametrize("without", [(), ("PORTULA_BATON_ROLE",)], ids=["full", "no-baton-role"])
 def test_a_child_with_its_coordinators_own_role_is_delegated_only_if_it_was_given_a_task(
     repo: Path, marks: dict[str, str], without: tuple[str, ...]
@@ -235,6 +237,102 @@ def test_a_child_with_its_coordinators_own_role_is_delegated_only_if_it_was_give
             )
             assert code == 1, err
     assert store_for(repo).get_baton("ops")["status"] == "active"
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "agy"])
+@pytest.mark.parametrize("project", [None, "docs", "", "bad value", "p" * 129, "a\u200bb"])
+def test_delegated_hook_infers_project_and_fails_open_to_parent(repo: Path, host: str, project: str | None) -> None:
+    code, _, err = run(
+        ["org", "register", "--id", "parent", "--role", "project-coordinator", "--project", "portula"], cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    env = {"PORTULA_ROLE": "leaf-worker", "PORTULA_PARENT_NODE": "parent"}
+    if project is not None:
+        env["PORTULA_PROJECT"] = project
+    payload = {("conversationId" if host == "agy" else "session_id"): "worker"}
+    hook("session-start", payload, cwd=repo, host=host, **env)
+    node = store_for(repo).get_org_node(f"{host}:worker")
+    assert node is not None and node["project"] == ("docs" if project == "docs" else "portula")
+    assert store_for(repo).get_session(host=host, session_id="worker")["baton_holder"] is False
+
+
+@pytest.mark.parametrize("host", ["claude", "agy"])
+@pytest.mark.parametrize("project", [None, "docs", "", "bad value", "p" * 129, "a\u200bb"])
+def test_helper_hook_infers_project_and_fails_open_to_parent(repo: Path, host: str, project: str | None) -> None:
+    parent = f"{host}:parent"
+    code, _, err = run(
+        ["org", "register", "--id", parent, "--role", "project-coordinator", "--host", host,
+         "--session-id", "parent", "--project", "portula"], cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    if host == "claude":
+        payload = {"session_id": "parent", "agent_id": "worker"}
+        worker = "claude:parent:worker"
+    else:
+        payload = {"conversationId": "worker", "parentConversationId": "parent"}
+        worker = "agy:worker"
+    env = {"PORTULA_PARENT_NODE": parent}
+    if project is not None:
+        env["PORTULA_PROJECT"] = project
+    hook("session-start", payload, cwd=repo, host=host, **env)
+    node = store_for(repo).get_org_node(worker)
+    assert node is not None and node["project"] == ("docs" if project == "docs" else "portula")
+
+
+@pytest.mark.parametrize("host", ["claude", "agy"])
+def test_helper_project_marker_overrides_assignment_but_inherited_project_preserves_edits(repo: Path, host: str) -> None:
+    start_baton(repo, host="codex", session_id="holder")
+    parent = f"{host}:parent"
+    parent_env = {
+        "PORTULA_ROLE": "project-coordinator", "PORTULA_PARENT_NODE": "baton:ops",
+        "PORTULA_LABEL": "Project task", "PORTULA_PROJECT": "portula",
+    }
+    key = "conversationId" if host == "agy" else "session_id"
+    hook("session-start", {key: "parent"}, cwd=repo, host=host, **parent_env)
+    if host == "claude":
+        payload = {"session_id": "parent", "agent_id": "worker", "agent_type": "leaf-worker"}
+        worker = "claude:parent:worker"
+    else:
+        payload = {"conversationId": "worker", "parentConversationId": "parent", "agent_type": "leaf-worker"}
+        worker = "agy:worker"
+    hook("session-start", payload, cwd=repo, host=host, **parent_env)
+    assert store_for(repo).get_org_node(worker)["project"] == "portula"
+    code, _, err = run(["org", "register", "--id", "epic", "--role", "epic-coordinator", "--parent", parent], cwd=repo)
+    assert (code, err) == (0, "")
+    code, _, err = run(
+        ["org", "update", worker, "--parent", "epic", "--role", "reviewer", "--project", "refined"], cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    for inherited in (parent_env, {k: v for k, v in parent_env.items() if k != "PORTULA_PARENT_NODE"}):
+        hook("session-start", payload, cwd=repo, host=host, **inherited)
+        node = store_for(repo).get_org_node(worker)
+        assert (node["parent_node_id"], node["role"], node["project"]) == ("epic", "reviewer", "refined")
+
+    # A project supplied for the worker itself is an explicit assignment marker.
+    hook("session-start", payload, cwd=repo, host=host, PORTULA_PROJECT="worker-project")
+    node = store_for(repo).get_org_node(worker)
+    assert (node["parent_node_id"], node["role"], node["project"]) == (parent, "leaf-worker", "worker-project")
+
+
+def test_project_environment_alone_never_makes_an_ordinary_session_delegated(repo: Path) -> None:
+    assert hook("session-start", {"session_id": "ordinary"}, cwd=repo, host="claude", PORTULA_PROJECT="portula") == {}
+    assert not store_for(repo).roots.state_root.exists()
+
+
+def test_claude_helper_project_marker_updates_baton_root_assignment(repo: Path) -> None:
+    start_baton(repo, session_id="root")
+    code, _, err = run(
+        ["org", "register", "--id", "epic", "--role", "epic-coordinator", "--parent", "baton:ops", "--project", "old"],
+        cwd=repo,
+    )
+    assert (code, err) == (0, "")
+    payload = {"session_id": "root", "agent_id": "worker"}
+    hook("session-start", payload, cwd=repo, host="claude")
+    code, _, err = run(["org", "update", "claude:root:worker", "--parent", "epic"], cwd=repo)
+    assert (code, err) == (0, "")
+    hook("session-start", payload, cwd=repo, host="claude", PORTULA_PROJECT="docs")
+    node = store_for(repo).get_org_node("claude:root:worker")
+    assert (node["parent_node_id"], node["project"]) == ("baton:ops", "docs")
 
 
 def test_a_delegated_session_stays_delegated_when_a_baton_takes_its_role(repo: Path) -> None:
