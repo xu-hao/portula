@@ -15,6 +15,7 @@ import pytest
 from portula.cli import main as cli_main
 from portula.config import load_config
 from portula.coord import build_baton_env_vars
+from portula.org import build_org_view
 from portula.store import BatonStore
 from test_coord_handoff import fake_tmux_bin, init_git_repo  # noqa: F401 (autouse fake_tmux_bin)
 
@@ -2150,3 +2151,316 @@ def test_stable_project_ordering_normalizes_iso8601_and_same_project_siblings(re
         "w:later",
         "root:beta",
     ]
+
+
+def test_deep_hidden_finished_chain_of_1150_nodes_never_raises_recursion_error(repo: Path) -> None:
+    run_json(
+        [
+            "org", "register", "--role", "portfolio-coordinator", "--id", "active:root",
+            "--project", "project-live", "--host", "claude", "--label", "Active root",
+            "--now", "2026-12-28T12:00:00Z",
+        ],
+        cwd=repo,
+    )
+    store = store_for(repo)
+    with store.write_transaction() as conn:
+        rows = [
+            (
+                f"hist:{idx:04d}",
+                f"hist:{idx - 1:04d}" if idx > 0 else None,
+                None,
+                None if idx % 2 == 0 else "project-old",
+                "leaf-worker",
+                "codex",
+                None,
+                None,
+                None,
+                f"finished step {idx}",
+                "done",
+                "cli",
+                "2026-12-28T10:00:00Z",
+                "2026-12-28T10:00:00Z",
+                "2026-12-28T10:00:00Z",
+            )
+            for idx in range(1150)
+        ]
+        conn.executemany(
+            """
+            INSERT INTO org_nodes (
+                node_id, parent_node_id, baton, project, role, host, session_id,
+                agent_id, pid, label, status, source, created_at, updated_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+    # Hidden history (`include_all=False`) returns active:root cleanly via both build_org_view and CLI.
+    live_view = build_org_view(store, include_all=False, now="2026-12-28T12:30:00Z")
+    assert [n["node_id"] for n in live_view["nodes"]] == ["active:root"]  # type: ignore[index]
+    live = run_json(["org", "--now", "2026-12-28T12:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in live["nodes"]] == ["active:root"]  # type: ignore[index]
+
+    # Full history (`include_all=True`) and every text/diagram renderer handle 1,150-level depth iteratively.
+    full = build_org_view(store, include_all=True, now="2026-12-28T12:30:00Z")
+    assert full["counts"] == {
+        "total": 1151,
+        "active": 1,
+        "waiting": 0,
+        "done": 1150,
+        "failed": 0,
+        "released": 0,
+    }
+    assert full["nodes"][0]["node_id"] == "hist:0000"  # type: ignore[index]
+    assert full["nodes"][1149] == {  # type: ignore[index]
+        **full["nodes"][1149],  # type: ignore[index]
+        "node_id": "hist:1149",
+        "depth": 1149,
+    }
+    assert full["nodes"][1150]["node_id"] == "active:root"  # type: ignore[index]
+
+    for fmt in ("tree", "mobile", "markdown", "mermaid"):
+        code, rendered, err = run_cli(
+            ["org", "--all", "--format", fmt, "--now", "2026-12-28T12:30:00Z"],
+            cwd=repo,
+        )
+        assert (code, err) == (0, "")
+        assert "active:root" in rendered and "hist:0000" in rendered
+        if fmt != "mobile":
+            assert "hist:1149" in rendered
+
+
+def test_project_ordering_tie_breaking_on_equal_origin_and_created_at(repo: Path) -> None:
+    run_json(
+        ["coord", "--name", "portfolio", "--host", "claude", "--no-attach", "--now", "2026-12-28T09:00:00Z"],
+        cwd=repo,
+    )
+    # Two distinct projects born at the exact same timestamp break ties by project name `p`.
+    # Within the same project `p` introduced under an unassigned parent, ties break by
+    # `(project_origin[p], p, created_at, node_id)`.
+    for nid, proj, created in (
+        ("node:z-beta", "project-beta", "2026-12-28T10:00:00Z"),
+        ("node:z-alpha-late", "project-alpha", "2026-12-28T10:05:00Z"),
+        ("node:m-alpha-tie", "project-alpha", "2026-12-28T10:02:00Z"),
+        ("node:b-alpha-tie", "project-alpha", "2026-12-28T10:02:00Z"),
+        ("node:y-alpha-origin", "project-alpha", "2026-12-28T10:00:00Z"),
+    ):
+        run_json(
+            [
+                "org", "register", "--role", "project-coordinator", "--id", nid,
+                "--parent", "baton:portfolio", "--project", proj,
+                "--now", created,
+            ],
+            cwd=repo,
+        )
+    # Same-project children under `node:y-alpha-origin` with identical `created_at` break ties by `node_id`.
+    for wid in ("worker:z-tie", "worker:a-tie"):
+        run_json(
+            [
+                "org", "register", "--role", "leaf-worker", "--id", wid,
+                "--parent", "node:y-alpha-origin", "--project", "project-alpha",
+                "--now", "2026-12-28T10:03:00Z",
+            ],
+            cwd=repo,
+        )
+
+    view = run_json(["org", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in view["nodes"]] == [  # type: ignore[index]
+        "baton:portfolio",
+        "node:y-alpha-origin",
+        "worker:a-tie",
+        "worker:z-tie",
+        "node:b-alpha-tie",
+        "node:m-alpha-tie",
+        "node:z-alpha-late",
+        "node:z-beta",
+    ]
+
+
+def test_multi_level_nested_project_boundaries_ordering_and_filtering(repo: Path) -> None:
+    # Earlier finished predecessor gives project-c the earliest origin (09:50Z),
+    # project-a starts at 10:00Z, project-b at 10:05Z, project-d at 10:06Z.
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "pred:c-old",
+            "--project", "project-c", "--status", "done",
+            "--now", "2026-12-28T09:50:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "root:a",
+            "--project", "project-a", "--now", "2026-12-28T10:00:00Z",
+        ],
+        cwd=repo,
+    )
+    # Children under `root:a` (`project-a`):
+    # - `child:a-same` continues `project-a` (keyed by own created_at 10:03Z)
+    # - `child:b` crosses boundary into `project-b` (origin 10:05Z)
+    # - `child:c` crosses boundary into `project-c` (anchored to 09:50Z despite 10:15Z created_at!)
+    run_json(
+        [
+            "org", "register", "--role", "epic-coordinator", "--id", "child:b",
+            "--parent", "root:a", "--project", "project-b", "--now", "2026-12-28T10:05:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "child:a-same",
+            "--parent", "root:a", "--project", "project-a", "--now", "2026-12-28T10:03:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "epic-coordinator", "--id", "child:c",
+            "--parent", "root:a", "--project", "project-c", "--now", "2026-12-28T10:15:00Z",
+        ],
+        cwd=repo,
+    )
+    # Grandchildren under `child:b` (`project-b`):
+    # - `grand:d` crosses into `project-d` (origin 10:06Z)
+    # - `grand:b-same` continues `project-b` (own created_at 10:08Z)
+    # - `grand:a-reentry` crosses back into `project-a` (anchored to project-a origin 10:00Z despite 10:20Z!)
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "grand:d",
+            "--parent", "child:b", "--project", "project-d", "--now", "2026-12-28T10:06:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "grand:b-same",
+            "--parent", "child:b", "--project", "project-b", "--now", "2026-12-28T10:08:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "grand:a-reentry",
+            "--parent", "child:b", "--project", "project-a", "--now", "2026-12-28T10:20:00Z",
+        ],
+        cwd=repo,
+    )
+
+    live = run_json(["org", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in live["nodes"]] == [  # type: ignore[index]
+        "root:a",
+        "child:c",
+        "child:a-same",
+        "child:b",
+        "grand:a-reentry",
+        "grand:d",
+        "grand:b-same",
+    ]
+
+    # Filtering by `project-a` retains `child:b` (`project-b`) as connecting ancestor for `grand:a-reentry`,
+    # while excluding `child:c`, `grand:d`, and `grand:b-same`.
+    only_a = run_json(["org", "--project", "project-a", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in only_a["nodes"]] == [  # type: ignore[index]
+        "root:a",
+        "child:a-same",
+        "child:b",
+        "grand:a-reentry",
+    ]
+
+    # Filtering by `project-b` retains `root:a` as connecting ancestor for `child:b`/`grand:b-same`,
+    # while excluding `grand:a-reentry` and `grand:d`.
+    only_b = run_json(["org", "--project", "project-b", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in only_b["nodes"]] == [  # type: ignore[index]
+        "root:a",
+        "child:b",
+        "grand:b-same",
+    ]
+
+
+def test_build_org_view_handles_malformed_parent_cycles_and_attached_children(repo: Path) -> None:
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "cycle:a",
+            "--project", "project-alpha", "--now", "2026-12-28T10:02:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "project-coordinator", "--id", "cycle:b",
+            "--project", "project-beta", "--now", "2026-12-28T10:01:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "leaf-worker", "--id", "child:of-a",
+            "--parent", "cycle:a", "--project", "project-alpha", "--now", "2026-12-28T10:03:00Z",
+        ],
+        cwd=repo,
+    )
+    run_json(
+        [
+            "org", "register", "--role", "epic-coordinator", "--id", "cycle:self",
+            "--now", "2026-12-28T10:04:00Z",
+        ],
+        cwd=repo,
+    )
+    # Inject a 2-node parent cycle (`cycle:a -> cycle:b -> cycle:a`) and a self-cycle (`cycle:self -> cycle:self`).
+    conn = sqlite3.connect(store_for(repo).db_path)
+    conn.execute("UPDATE org_nodes SET parent_node_id = 'cycle:b' WHERE node_id = 'cycle:a'")
+    conn.execute("UPDATE org_nodes SET parent_node_id = 'cycle:a' WHERE node_id = 'cycle:b'")
+    conn.execute("UPDATE org_nodes SET parent_node_id = 'cycle:self' WHERE node_id = 'cycle:self'")
+    conn.commit()
+    conn.close()
+
+    view = run_json(["org", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [(n["node_id"], n["depth"]) for n in view["nodes"]] == [  # type: ignore[index]
+        ("cycle:b", 0),
+        ("cycle:a", 0),
+        ("child:of-a", 1),
+        ("cycle:self", 0),
+    ]
+    for fmt in ("tree", "mobile", "markdown", "mermaid"):
+        code, rendered, err = run_cli(["org", "--format", fmt, "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+        assert (code, err) == (0, "")
+        assert "child:of-a" in rendered
+
+
+def test_build_org_view_normalizes_naive_timestamps_mixed_with_offsets_and_z(repo: Path) -> None:
+    for nid, proj, ts in (
+        ("n:offset-plus2", "proj-1", "2026-12-28T12:00:00+02:00"),  # 10:00:00 UTC
+        ("n:naive-t", "proj-2", "2026-12-28T10:04:00Z"),             # overwritten with naive below
+        ("n:offset-zero", "proj-3", "2026-12-28T10:02:00+00:00"),    # 10:02:00 UTC
+        ("n:naive-space", "proj-4", "2026-12-28T10:04:00Z"),         # overwritten with naive space below
+        ("n:utc-z", "proj-5", "2026-12-28T10:04:00Z"),               # 10:04:00 UTC
+    ):
+        run_json(
+            [
+                "org", "register", "--role", "project-coordinator", "--id", nid,
+                "--project", proj, "--now", ts,
+            ],
+            cwd=repo,
+        )
+    # Write naive ISO-8601 timestamps directly into SQLite (as legacy/manual rows might store).
+    conn = sqlite3.connect(store_for(repo).db_path)
+    conn.execute("UPDATE org_nodes SET created_at = '2026-12-28T10:01:00' WHERE node_id = 'n:naive-t'")
+    conn.execute("UPDATE org_nodes SET created_at = '2026-12-28 10:03:00' WHERE node_id = 'n:naive-space'")
+    conn.commit()
+    conn.close()
+
+    view = run_json(["org", "--now", "2026-12-28T10:30:00Z"], cwd=repo)
+    assert [n["node_id"] for n in view["nodes"]] == [  # type: ignore[index]
+        "n:offset-plus2",
+        "n:naive-t",
+        "n:offset-zero",
+        "n:naive-space",
+        "n:utc-z",
+    ]
+    ages = {n["node_id"]: n["age_seconds"] for n in view["nodes"]}  # type: ignore[index]
+    assert ages == {
+        "n:offset-plus2": 1800,
+        "n:naive-t": 1740,
+        "n:offset-zero": 1680,
+        "n:naive-space": 1620,
+        "n:utc-z": 1560,
+    }

@@ -16,16 +16,17 @@
   the nullable node field. The hierarchy JSON also records the requested project filter (#41).
 - `portula coord` strips a caller's `PORTULA_PROJECT`, alongside the delegated parent and
   label, so a new coordinator does not inherit a task's project (#41).
-- Overhaul `portula tui` org table layout with a dedicated `PROJECT` column, compact
-  UUID `NODE` display, and tighter `BATON`/`GEN` widths so `PROJECT` and `LABEL`
-  receive the primary horizontal width budget from 80 columns upward; add an interactive
-  `p` project filter picker (reflected in the subject line, `m` chat preview `--project`,
-  and `?` keys help) and show full `node_id`, `project`, `baton`, `generation`, `pid`,
-  and lineage in the detail pane and `Enter` modal (#42).
+- Overhaul `portula tui` org table layout with a dedicated `PROJECT` column, depth-aware
+  compact `NODE` display across nested tree levels, and tighter metadata columns so
+  `PROJECT`, `LABEL`, and `NODE` identifiers remain readable from 80 columns upward;
+  add an interactive `p` project filter picker rebuilt from the live snapshot (reflected
+  in the subject line, `m` chat preview `--project`, and `?` keys help) and show full
+  `node_id`, `project`, `baton`, `generation`, `pid`, `parent`, and lineage in a
+  scrollable detail pane and `Enter` modal (#42).
 - Keep projects pinned to their earliest recorded `created_at` across host switches and
   continuations in both `portula org` and `portula tui` (including `done` and `released`
-  predecessors, and unlabelled `project=None` continuations anchored via their oldest
-  descendant), normalizing ISO-8601 timestamps as UTC instants (#42).
+  predecessors, and unlabelled `project=None` continuations anchored via depth-safe
+  iterative subtree traversal), normalizing ISO-8601 timestamps as UTC instants (#42).
 
 ### Changed
 

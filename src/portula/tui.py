@@ -15,6 +15,7 @@ from . import frame
 from .coord import tmux_session_name, tmux_session_states, tmux_socket_name
 from .org import (
     MOBILE_ROLE_SHORT,
+    _parse_stored_timestamp,
     build_org_view,
     format_age,
     render_org_mermaid,
@@ -45,6 +46,7 @@ _NONE = "—"
 _COMPACT_TABLE_WIDTH = 80
 # The column of each table that takes the width the others leave over: LABEL, and FOLDER.
 _ORG_ROLE_COL = 2
+_ORG_NODE_COL = 6
 _ORG_FLEXIBLE = 7
 _BATON_FLEXIBLE = 7
 _DETAIL_LINES = 8
@@ -57,14 +59,14 @@ _LONG_HEX_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{16,}(?![0-9a-fA-F])")
 # Label, width in an 80-column terminal, and whether the column holds right-aligned amounts.
 # With one cell of padding on each side of every column, each table is 80 cells wide.
 _ORG_COLUMNS = (
-    ("STATE", 7, False),
+    ("STATE", 6, False),
     ("PROJECT", 11, False),
-    ("ROLE", 8, False),
-    ("HOST", 5, False),
+    ("ROLE", 4, False),
+    ("HOST", 4, False),
     ("BATON", 5, False),
     ("GEN", 3, True),
-    ("NODE", 9, False),
-    ("LABEL", 11, False),
+    ("NODE", 13, False),
+    ("LABEL", 13, False),
     ("AGE", 3, False),
 )
 _BATON_COLUMNS = (
@@ -82,22 +84,25 @@ _BATON_COLUMNS = (
 # Spare width goes to these columns in turn, each up to the given width; LABEL or FOLDER
 # takes whatever is left.
 _ORG_GROWTH = (
+    (3, 5),
+    (1, 16),
+    (6, 19),
+    (7, 21),
+    (2, 8),
     (3, 6),
     (0, 8),
-    (1, 16),
-    (7, 20),
     (2, 11),
-    (6, 16),
+    (6, 23),
     (7, 28),
     (1, 20),
     (2, 15),
     (8, 4),
     (4, 10),
-    (6, 24),
+    (6, 27),
     (7, 40),
     (2, 22),
     (4, 14),
-    (6, 30),
+    (6, 32),
 )
 _BATON_GROWTH = (
     (4, 6), (9, 4), (6, 6), (2, 15), (0, 14), (1, 16), (3, 12), (7, 30), (2, 22), (1, 24), (3, 16),
@@ -210,7 +215,9 @@ def _tail(text: str, width: int) -> str:
 
 def _age(created_at: object, captured_at: str) -> str:
     try:
-        seconds = (parse_iso_datetime(captured_at) - parse_iso_datetime(created_at)).total_seconds()
+        seconds = (
+            parse_iso_datetime(captured_at) - _parse_stored_timestamp(created_at)
+        ).total_seconds()
     except PortulaError:
         return _NONE
     return format_age(int(seconds))
@@ -221,6 +228,80 @@ def _compact_node_id(node_id: object) -> str:
     text = str(node_id)
     text = _UUID_RE.sub(lambda match: f"{match.group(0)[:8]}…", text)
     return _LONG_HEX_RE.sub(lambda match: f"{match.group(0)[:8]}…", text)
+
+
+def _compact_tree_prefix(tree: str, max_len: int) -> str:
+    """Compress 3-cell tree indentation (`│  `, `├─ `) to 1-cell stems + 2-cell connector."""
+    if not tree or max_len <= 0:
+        return ""
+    parts: list[str] = []
+    for pos in range(0, len(tree), 3):
+        chunk = tree[pos : pos + 3]
+        if chunk == "│  ":
+            parts.append("│")
+        elif chunk == "   ":
+            parts.append(" ")
+        elif chunk in ("├─ ", "└─ "):
+            parts.append(chunk[:2])
+        else:
+            parts.append(chunk.rstrip())
+    compact = "".join(parts)
+    if len(compact) <= max_len:
+        return compact
+    if max_len <= 2:
+        return compact[-max_len:]
+    return "…" + compact[-(max_len - 1) :]
+
+
+def _fit_node_id(node_id: object, budget: int) -> str:
+    """Fit a compacted node identifier into *budget* cells without hiding distinguishing tokens."""
+    compact = _compact_node_id(node_id)
+    if budget <= 0 or len(compact) <= budget:
+        return compact
+
+    parts = compact.split(":")
+    if len(parts) == 3 and parts[0] in HOSTS:
+        host_p, sess_p, agent_p = parts
+        sess_short = f"{sess_p[:4]}…" if len(sess_p) > 5 else sess_p
+        agent_short = f"{agent_p[:6]}…" if len(agent_p) > 7 else agent_p
+        for cand in (
+            f"{host_p}:{sess_short}:{agent_p}",
+            f"{sess_short}:{agent_p}",
+            f"{sess_short}:{agent_short}",
+            f":{agent_p}",
+        ):
+            if len(cand) <= budget:
+                return cand
+        return f":{agent_p}"
+
+    if len(parts) == 2 and parts[0] in HOSTS:
+        host_p, rest = parts
+        if budget - (len(host_p) + 1) >= 6:
+            return compact
+        return rest
+
+    if compact.startswith("baton:"):
+        bname = compact[6:]
+        short_baton = f"b:{bname}"
+        if len(short_baton) <= budget:
+            return short_baton
+        if len(bname) <= budget:
+            return bname
+
+    return compact
+
+
+def _node_cell_text(node: Mapping[str, object], width: int) -> str:
+    """Format an org row's tree branch and identifier to remain legible within *width* cells."""
+    full_tree = str(node["tree"])
+    compact_id = _compact_node_id(node["node_id"])
+    full = f"{full_tree}{compact_id}"
+    if len(full) <= width:
+        return full
+    max_prefix = max(2, width - 7)
+    prefix = _compact_tree_prefix(full_tree, max_prefix)
+    budget = max(1, width - len(prefix))
+    return f"{prefix}{_fit_node_id(node['node_id'], budget)}"
 
 
 def _attach_command(name: object) -> str:
@@ -401,7 +482,12 @@ def _node_lineage(
     return ancestors, children
 
 
-def node_detail(node: Mapping[str, object] | None, snapshot: Mapping[str, object]) -> str:
+def node_detail(
+    node: Mapping[str, object] | None,
+    snapshot: Mapping[str, object],
+    *,
+    compact_lineage: bool = True,
+) -> str:
     """The detail pane's lines for one org node."""
     if node is None:
         return "no org node selected\nstart a coordinator with: portula coord"
@@ -410,24 +496,36 @@ def node_detail(node: Mapping[str, object] | None, snapshot: Mapping[str, object
     baton = _backing_baton(node, snap)
     generation = baton["generation"] if baton is not None else node.get("generation")
     ancestors, children = _node_lineage(node, snap)
+    fmt_ancestor = _compact_node_id if compact_lineage else str
     lineage = (
-        " → ".join(str(other["node_id"]) for other in reversed(ancestors))
+        " → ".join(fmt_ancestor(other["node_id"]) for other in reversed(ancestors))
         if ancestors
+        else _NONE
+    )
+    raw_agent = node.get("agent_id")
+    shown_agent = (
+        (_compact_node_id(raw_agent) if compact_lineage else _single_line(raw_agent))
+        if raw_agent
         else _NONE
     )
     lines = [
         f"id {node['node_id']} · source {node['source']}",
         f"role {node['role']} · status {node['status']} · finished {_when(node.get('finished_at'))}",
-        f"project {_shown(node.get('project'))} · parent {_shown(node.get('parent_node_id'))}"
-        f" · baton {_shown(node.get('baton'))} · gen {_shown(generation)}",
-        f"lineage {lineage} · children {len(children)}",
+        f"project {_shown(node.get('project'))} · baton {_shown(node.get('baton'))}"
+        f" · gen {_shown(generation)} · pid {_shown(node.get('pid'))}",
         f"host {_shown(node.get('host'))} · session {_shown(node.get('session_id'))}"
-        f" · agent {_shown(node.get('agent_id'))} · pid {_shown(node.get('pid'))}",
+        f" · agent {shown_agent}",
     ]
     if baton is not None and baton["status"] != "released":
         lines.append(f"attach {_attach_command(baton['name'])}")
-    lines.append(f"label {_shown(node.get('label'))}")
-    lines.append(f"created {_when(node['created_at'])} · updated {_when(node['updated_at'])}")
+    lines.extend(
+        [
+            f"label {_shown(node.get('label'))}",
+            f"created {_when(node['created_at'])} · updated {_when(node['updated_at'])}",
+            f"parent {_shown(node.get('parent_node_id'))} · children {len(children)}",
+            f"lineage {lineage}",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -520,7 +618,7 @@ def node_modal(node_id: str, snapshot: Mapping[str, object]) -> str:
 
     ancestors, children = _node_lineage(node, snap)
 
-    lines = [node_detail(node, snapshot), "", "Ancestors, top first"]
+    lines = [node_detail(node, snapshot, compact_lineage=False), "", "Ancestors, top first"]
     lines += [brief(other) for other in reversed(ancestors)] or ["  (none: this is a top-level node)"]
     lines += ["", f"Children ({len(children)})"]
     lines += [brief(other) for other in children] or ["  (none)"]
@@ -718,6 +816,8 @@ def build_app(
         BINDINGS = [
             Binding("enter", "select_cursor", "details"),
             Binding("tab", "app.view", "switch view", show=False),
+            Binding("left_square_bracket", "app.detail_up", "scroll detail up", show=False),
+            Binding("right_square_bracket", "app.detail_down", "scroll detail down", show=False),
             *DataTable.BINDINGS[1:],
         ]
         resize_callback: Callable[[], None] | None = None
@@ -731,7 +831,10 @@ def build_app(
         CSS = frame.CSS + f"""
         #org {{ height: 1fr; }}
         #batons {{ height: 1fr; display: none; }}
-        #detail {{ height: {_DETAIL_LINES}; min-height: {_DETAIL_LINES}; max-height: {_DETAIL_LINES}; }}
+        #detail-scroll {{ height: {_DETAIL_LINES}; min-height: {_DETAIL_LINES};
+                          max-height: {_DETAIL_LINES}; overflow-y: auto;
+                          background: #ffffff; color: #111111; }}
+        #detail {{ height: auto; }}
         #status {{ height: auto; max-height: 2; }}
         """
         ENABLE_COMMAND_PALETTE = False
@@ -763,6 +866,7 @@ def build_app(
             self._org_view: dict[str, object] | None = None
             self._org_rows: dict[str, dict[str, object]] = {}
             self._baton_rows: dict[str, dict[str, object]] = {}
+            self._detail_target: tuple[str, str | None] = ("org", None)
             self._subjects = {"org": "PORTULA │ ORG │ loading", "batons": "PORTULA │ BATONS │ loading"}
             self._message = "reading …"
             self._read_error: str | None = None
@@ -776,7 +880,8 @@ def build_app(
                 yield RunTable(id="org", cursor_type="row")
                 yield RunTable(id="batons", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="rule")
-                yield Static("reading the store …", markup=False, classes="detail", id="detail")
+                with VerticalScroll(id="detail-scroll", can_focus=False):
+                    yield Static("reading the store …", markup=False, classes="detail", id="detail")
                 yield Static(self._message, markup=False, classes="status", id="status")
             yield Footer()
 
@@ -933,9 +1038,9 @@ def build_app(
             self._known_batons.update(
                 str(n["baton"]) for n in snap.org_nodes if n.get("baton") is not None
             )
-            self._known_projects.update(
+            self._known_projects = {
                 str(n["project"]) for n in snap.org_nodes if n.get("project") is not None
-            )
+            }
             problem = ""
             try:
                 view = build_org_view(
@@ -965,6 +1070,7 @@ def build_app(
                 org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes), _ORG_FLEXIBLE
             )
             full_roles = org_widths[_ORG_ROLE_COL] >= _FULL_ROLE_WIDTH
+            node_col_width = org_widths[_ORG_NODE_COL]
             self._reconcile(
                 org_table,
                 org_widths,
@@ -976,7 +1082,7 @@ def build_app(
                         _cell(_shown(node.get("host"))),
                         _cell(_shown(node.get("baton"))),
                         _number_cell(_shown(node.get("generation"))),
-                        _cell(f"{node['tree']}{_compact_node_id(node['node_id'])}"),
+                        _cell(_node_cell_text(node, node_col_width)),
                         _cell(_shown(node.get("label"))),
                         _cell(node["age"]),
                     )
@@ -1069,19 +1175,33 @@ def build_app(
                 return
             if self._view == "org":
                 node = self._selected_node()
+                target: tuple[str, str | None] = (
+                    "org",
+                    str(node["node_id"]) if node is not None else None,
+                )
                 rule = f"── {node['role']} · {node['node_id']}" if node else "── no org node selected"
                 detail = node_detail(node, snapshot)
             else:
                 row = self._selected_baton()
+                target = ("batons", str(row["name"]) if row is not None else None)
                 rule = f"── baton {row['name']}" if row else "── no baton selected"
                 detail = baton_detail(row, snapshot)
             self.query_one("#rule", Static).update(rule)
             self.query_one("#detail", Static).update(detail)
+            if target != self._detail_target:
+                self._detail_target = target
+                self.query_one("#detail-scroll", VerticalScroll).scroll_home(animate=False)
             if isinstance(self.screen, Show) and self.screen.live is not None:
                 kind, key = self.screen.live
                 self.screen.update_body(
                     node_modal(key, snapshot) if kind == "node" else baton_modal(key, snapshot)
                 )
+
+        def action_detail_up(self) -> None:
+            self.query_one("#detail-scroll", VerticalScroll).scroll_up(animate=False)
+
+        def action_detail_down(self) -> None:
+            self.query_one("#detail-scroll", VerticalScroll).scroll_down(animate=False)
 
         def on_data_table_row_highlighted(self, _event: DataTable.RowHighlighted) -> None:
             if self.is_running:

@@ -129,6 +129,50 @@ def column(app, table_id: str, label: str) -> list[str]:
     return [table.get_row(row.key)[index].plain for row in table.ordered_rows]
 
 
+def screen_lines(app) -> list[str]:
+    comp = app.screen._compositor
+    return [strip.text for strip in comp.render_strips(comp.size)]
+
+
+def rendered_table_column(app, table_id: str, label: str) -> list[str]:
+    """Return the actual visible terminal cell slices rendered on screen for *label*."""
+    table = app.query_one(f"#{table_id}", DataTable)
+    lines = screen_lines(app)
+    x_offset = table.region.x - int(table.scroll_x)
+    col_start = x_offset
+    col_width = 0
+    for col in table.ordered_columns:
+        render_w = col.get_render_width(table)
+        if str(col.label) == label:
+            col_start += table.cell_padding
+            col_width = col.width
+            break
+        col_start += render_w
+    else:
+        raise KeyError(label)
+
+    header_h = table.header_height if table.show_header else 0
+    cells: list[str] = []
+    for row_idx in range(table.row_count):
+        screen_y = table.region.y + header_h + row_idx - int(table.scroll_y)
+        if table.region.y + header_h <= screen_y < table.region.y + table.region.height:
+            line = lines[screen_y]
+            cells.append(line[col_start : col_start + col_width].rstrip())
+    return cells
+
+
+def rendered_region_text(app, selector: str) -> str:
+    """Return the actual terminal text rendered inside *selector*'s on-screen viewport."""
+    widget = app.screen.query_one(selector)
+    reg = widget.region
+    lines = screen_lines(app)
+    clipped = [
+        lines[y][reg.x : reg.x + reg.width].rstrip()
+        for y in range(reg.y, min(len(lines), reg.y + reg.height))
+    ]
+    return "\n".join(clipped)
+
+
 def keys(app, table_id: str) -> list[str]:
     return [str(row.key.value) for row in app.query_one(f"#{table_id}", DataTable).ordered_rows]
 
@@ -204,7 +248,32 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         ]
         assert keys(app, "org") == [node_id for node_id, _role, _tree in TREE]
         assert column(app, "org", "PROJECT") == ["—"] * 7
-        assert column(app, "org", "NODE") == [f"{tree}{node_id}" for node_id, _role, tree in TREE]
+        assert [f"{r['tree']}{r['node_id']}" for r in tui.org_rows(app._org_view)] == [
+            f"{tree}{node_id}" for node_id, _role, tree in TREE
+        ]
+        expected_initial_nodes = (
+            [
+                "pf:all",
+                "└─ pj:portula",
+                "   └─ baton:ops",
+                "  ├─baton:ops-api",
+                "      └─ epic:19",
+                "         ├─ leaf:21",
+                "         └─ rev:21",
+            ]
+            if size[0] >= 100
+            else [
+                "pf:all",
+                "└─ pj:portula",
+                " └─baton:ops",
+                "  ├─b:ops-api",
+                "  └─epic:19",
+                "   ├─leaf:21",
+                "   └─rev:21",
+            ]
+        )
+        assert column(app, "org", "NODE") == expected_initial_nodes
+        assert rendered_table_column(app, "org", "NODE") == expected_initial_nodes
         assert column(app, "org", "STATE") == ["active"] * 6 + ["waiting"]
         assert column(app, "org", "HOST") == ["claude", "claude", "codex", "codex", "agy", "codex", "claude"]
         assert column(app, "org", "BATON") == ["—", "—", "ops", "ops-api", "ops", "ops", "ops"]
@@ -224,14 +293,16 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         assert "── portfolio-coordinator · baton:ops" == text(app, "#rule")
         assert "id baton:ops · source baton" in detail
         assert "role portfolio-coordinator · status active · finished —" in detail
-        assert "project — · parent pj:portula · baton ops · gen 2" in detail
-        assert "lineage pf:all → pj:portula · children 2" in detail
+        assert "project — · baton ops · gen 2 · pid —" in detail
+        assert "parent pj:portula · children 2" in detail
+        assert "lineage pf:all → pj:portula" in detail
         assert "attach portula attach --name ops" in detail
         await pilot.press("down", "down", "down")
         await pilot.pause()
         detail = text(app, "#detail")
         assert selected(app, "org") == "leaf:21"
-        assert "host codex · session codex-leaf-21 · agent — · pid 4242" in detail
+        assert "project — · baton ops · gen — · pid 4242" in detail
+        assert "host codex · session codex-leaf-21 · agent —" in detail
         assert "label Issue #21 TUI" in detail
         assert "created 2026-12-20T12:05:00Z · updated 2026-12-20T12:05:00Z" in detail
         assert "attach" not in detail
@@ -246,15 +317,29 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         store.finish_org_node("rev:21", now="2026-12-20T14:00:00Z")
         store.update_org_node("leaf:21", label="Issue #21 TUI and tests", status="waiting")
         await refresh(pilot)
-        assert column(app, "org", "NODE") == [
-            "pf:all",
-            "└─ pj:portula",
-            "   └─ baton:ops",
-            "      ├─ baton:ops-api",
-            "      ├─ epic:18",
-            "      └─ epic:19",
-            "         └─ leaf:21",
-        ]
+        expected_refreshed_nodes = (
+            [
+                "pf:all",
+                "└─ pj:portula",
+                "   └─ baton:ops",
+                "  ├─baton:ops-api",
+                "      ├─ epic:18",
+                "      └─ epic:19",
+                "         └─ leaf:21",
+            ]
+            if size[0] >= 100
+            else [
+                "pf:all",
+                "└─ pj:portula",
+                " └─baton:ops",
+                "  ├─b:ops-api",
+                "  ├─epic:18",
+                "  └─epic:19",
+                "   └─leaf:21",
+            ]
+        )
+        assert column(app, "org", "NODE") == expected_refreshed_nodes
+        assert rendered_table_column(app, "org", "NODE") == expected_refreshed_nodes
         assert selected(app, "org") == "leaf:21"
         assert all(table.get_row(key)[6] is cell for key, cell in kept.items())
         assert "label Issue #21 TUI and tests" in text(app, "#detail")
@@ -399,9 +484,13 @@ async def test_history_and_the_baton_role_and_host_filters(
         await pilot.pause()
         assert len(keys(app, "org")) == 7, "Esc keeps the current filter"
         await pick(pilot, "f", "review")
-        assert column(app, "org", "NODE") == [
-            "pf:all", "└─ pj:portula", "   └─ baton:ops", "      └─ epic:19", "         └─ rev:21",
-        ]
+        expected_reviewer_nodes = (
+            ["pf:all", "└─ pj:portula", "   └─ baton:ops", "      └─ epic:19", "         └─ rev:21"]
+            if size[0] >= 100
+            else ["pf:all", "└─ pj:portula", " └─baton:ops", "  └─epic:19", "   └─rev:21"]
+        )
+        assert column(app, "org", "NODE") == expected_reviewer_nodes
+        assert rendered_table_column(app, "org", "NODE") == expected_reviewer_nodes
         assert "all batons · all projects · reviewer · all hosts" in text(app, "#subject")
         assert "4 active · 1 waiting" in text(app, "#subject")
         await pick(pilot, "f", "all")
@@ -737,26 +826,41 @@ async def test_org_table_project_and_label_budget_and_compact_uuid_nodes(
     repo: Path, size: tuple[int, int]
 ) -> None:
     store = store_for(repo)
-    store.start_baton(
-        name="portfolio", host="claude", start_dir=repo, session_id="coord-1", status="active",
-        now="2026-12-20T12:00:00Z",
-    )
+    root_uuid = "claude:00112233-4455-6677-8899-aabbccddeeff"
     proj_id = "claude:a1b2c3d4-e5f6-7890-abcd-ef1234567890"
-    worker_id = f"{proj_id}:998877665544332211"
+    epic_id = "agy:22334455-6677-8899-aabb-ccddeeff0011"
+    worker_uuid = "codex:33445566-7788-99aa-bbcc-ddeeff001122"
+    subagent_id = f"{proj_id}:998877665544332211"
     other_id = "agy:e474ebfc-8b68-4180-8321-60de23d4e666"
+
     store.upsert_org_node(
-        node_id=proj_id, role="project-coordinator", parent_node_id="baton:portfolio",
+        node_id=root_uuid, role="portfolio-coordinator",
+        host="claude", session_id="00112233-4455-6677-8899-aabbccddeeff",
+        label="Portfolio root UUID", now="2026-12-20T12:00:00Z",
+    )
+    store.upsert_org_node(
+        node_id=proj_id, role="project-coordinator", parent_node_id=root_uuid,
         project="portula-core", host="claude", session_id="a1b2c3d4-e5f6-7890-abcd-ef1234567890",
         pid=5150, label="Overhaul TUI layout for PROJECT and LABEL", now="2026-12-20T12:01:00Z",
     )
     store.upsert_org_node(
-        node_id=worker_id, role="leaf-worker", parent_node_id=proj_id,
-        project="portula-core", host="claude", session_id="a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-        agent_id="998877665544332211", pid=5151, label="Ticket #42 TUI table widths",
-        now="2026-12-20T12:02:00Z",
+        node_id=epic_id, role="epic-coordinator", parent_node_id=proj_id,
+        project="portula-core", host="agy", session_id="22334455-6677-8899-aabb-ccddeeff0011",
+        pid=5151, label="Epic #40 org table visibility", now="2026-12-20T12:01:30Z",
     )
     store.upsert_org_node(
-        node_id=other_id, role="project-coordinator", parent_node_id="baton:portfolio",
+        node_id=worker_uuid, role="leaf-worker", parent_node_id=epic_id,
+        project="portula-core", host="codex", session_id="33445566-7788-99aa-bbcc-ddeeff001122",
+        pid=5152, label="Ticket #42 TUI table widths", now="2026-12-20T12:02:00Z",
+    )
+    store.upsert_org_node(
+        node_id=subagent_id, role="reviewer", parent_node_id=worker_uuid,
+        project="portula-core", host="claude", session_id="a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        agent_id="998877665544332211", pid=5153, label="Depth-4 subagent review",
+        now="2026-12-20T12:02:30Z",
+    )
+    store.upsert_org_node(
+        node_id=other_id, role="project-coordinator", parent_node_id=root_uuid,
         project="docs-site", host="agy", session_id="e474ebfc-8b68-4180-8321-60de23d4e666",
         pid=6262, label="Sphinx CLI reference updates", now="2026-12-20T12:03:00Z",
     )
@@ -773,34 +877,132 @@ async def test_org_table_project_and_label_budget_and_compact_uuid_nodes(
             assert widths["PROJECT"] >= 16 and widths["LABEL"] >= 20
         assert widths["PROJECT"] + widths["LABEL"] > widths["NODE"] + widths["BATON"] + widths["GEN"]
 
-        assert column(app, "org", "PROJECT") == ["—", "portula-core", "portula-core", "docs-site"]
-        assert column(app, "org", "NODE") == [
-            "baton:portfolio",
-            "├─ claude:a1b2c3d4…",
-            "│  └─ claude:a1b2c3d4…:99887766…",
-            "└─ agy:e474ebfc…",
-        ]
-        assert column(app, "org", "LABEL")[1] == "Overhaul TUI layout for PROJECT and LABEL"
+        # Assert actual rendered terminal cells on screen across depths 0..4 for UUID & subagent nodes.
+        rendered_projects = rendered_table_column(app, "org", "PROJECT")
+        rendered_nodes = rendered_table_column(app, "org", "NODE")
+        rendered_labels = rendered_table_column(app, "org", "LABEL")
+        assert len(rendered_nodes) == 6
+        assert rendered_projects[0] == "—"
+        assert all(cell.startswith("portula-co") for cell in rendered_projects[1:5])
+        assert rendered_projects[5] == "docs-site"
+        assert rendered_labels[1].startswith("Overhaul T")
+
+        for cell, expected_token in zip(
+            rendered_nodes,
+            ("00112", "a1b2", "22334", "33445", "998877", "e474e"),
+        ):
+            assert expected_token in cell, f"expected {expected_token!r} in rendered cell {cell!r} at {size}"
 
         # Selecting the compacted UUID node shows full metadata in detail pane and Enter modal.
         await pilot.press("down")
         await pilot.pause()
-        detail = text(app, "#detail")
+        detail_screen = rendered_region_text(app, "#detail")
         assert f"── project-coordinator · {proj_id}" == text(app, "#rule")
-        assert f"id {proj_id} · source cli" in detail
-        assert "project portula-core · parent baton:portfolio · baton portfolio · gen —" in detail
-        assert "lineage baton:portfolio · children 1" in detail
-        assert "pid 5150" in detail
+        assert f"id {proj_id} · source cli" in detail_screen
+        assert "project portula-core" in detail_screen
+        assert "pid 5150" in detail_screen
 
         await pilot.press("enter")
         await pilot.pause()
         assert text(app, "#show-title") == f"project-coordinator · {proj_id}"
         body = text(app, "#show-body")
         assert f"id {proj_id} · source cli" in body
-        assert "project portula-core · parent baton:portfolio · baton portfolio · gen —" in body
+        assert "project portula-core" in body and f"parent {root_uuid}" in body
         assert "pid 5150" in body
-        assert "baton:portfolio · portfolio-coordinator · active" in body
-        assert f"{worker_id} · leaf-worker · project=portula-core · active · Ticket #42 TUI table widths" in body
+        assert f"{root_uuid} · portfolio-coordinator · active · Portfolio root UUID" in body
+        assert f"{epic_id} · epic-coordinator · project=portula-core · active · Epic #40 org table visibility" in body
+        await pilot.press("escape")
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_rendered_short_human_ids_remain_visible_across_depths_zero_to_four(
+    store: BatonStore, size: tuple[int, int]
+) -> None:
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        rendered_nodes = rendered_table_column(app, "org", "NODE")
+        assert len(rendered_nodes) == 7
+        for cell, expected_id in zip(
+            rendered_nodes,
+            ("pf:all", "pj:portula", "baton:ops", "ops-api", "epic:19", "leaf:21", "rev:21"),
+        ):
+            assert expected_id in cell, f"expected {expected_id!r} in rendered cell {cell!r} at {size}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_detail_pane_renders_all_metadata_with_four_uuid_ancestors_without_clipping(
+    repo: Path, size: tuple[int, int]
+) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio", host="claude", start_dir=repo, session_id="coord-1", status="active",
+        now="2026-12-20T12:00:00Z",
+    )
+    anc1 = "claude:11111111-1111-1111-1111-111111111111"
+    anc2 = "agy:22222222-2222-2222-2222-222222222222"
+    anc3 = "codex:33333333-3333-3333-3333-333333333333"
+    leaf_id = "claude:44444444-4444-4444-4444-444444444444"
+    store.upsert_org_node(
+        node_id=anc1, role="project-coordinator", parent_node_id="baton:portfolio",
+        project="portula-core", host="claude", session_id="11111111-1111-1111-1111-111111111111",
+        now="2026-12-20T12:01:00Z",
+    )
+    store.upsert_org_node(
+        node_id=anc2, role="epic-coordinator", parent_node_id=anc1,
+        project="portula-core", host="agy", session_id="22222222-2222-2222-2222-222222222222",
+        now="2026-12-20T12:02:00Z",
+    )
+    store.upsert_org_node(
+        node_id=anc3, role="epic-coordinator", parent_node_id=anc2,
+        project="portula-core", host="codex", session_id="33333333-3333-3333-3333-333333333333",
+        now="2026-12-20T12:03:00Z",
+    )
+    store.upsert_org_node(
+        node_id=leaf_id, role="leaf-worker", parent_node_id=anc3,
+        project="portula-core", host="claude", session_id="44444444-4444-4444-4444-444444444444",
+        pid=9876, label="Four-ancestor detail visibility", now="2026-12-20T12:04:00Z",
+    )
+
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        await pilot.press("down", "down", "down", "down")
+        await pilot.pause()
+        assert selected(app, "org") == leaf_id
+
+        # Check the actual rendered terminal viewport of the detail pane (not Static.content).
+        visible_detail = rendered_region_text(app, "#detail-scroll")
+        assert f"id {leaf_id} · source cli" in visible_detail
+        assert "project portula-core · baton portfolio · gen — · pid 9876" in visible_detail
+        assert "label Four-ancestor detail visibility" in visible_detail
+        assert "created 2026-12-20T12:04:00Z · updated 2026-12-20T12:04:00Z" in visible_detail
+        assert f"parent {anc3} · children 0" in visible_detail
+        assert "lineage baton:portfolio →" in visible_detail and "33333333…" in visible_detail
+
+        # Even if a very long label wraps across multiple lines, scrolling #detail-scroll reaches the bottom lines.
+        store.update_org_node(
+            leaf_id,
+            label=" ".join(["very-long-detail-segment"] * 10),
+            now="2026-12-20T12:06:00Z",
+        )
+        await refresh(pilot)
+        detail_scroll = app.query_one("#detail-scroll")
+        detail_scroll.scroll_end(animate=False)
+        await pilot.pause()
+        scrolled_detail = rendered_region_text(app, "#detail-scroll")
+        assert "created 2026-12-20T12:04:00Z · updated 2026-12-20T12:06:00Z" in scrolled_detail
+        assert "lineage baton:portfolio →" in scrolled_detail
+
+        # Enter modal remains clear and lists full uncompacted ancestor UUIDs.
+        await pilot.press("enter")
+        await pilot.pause()
+        modal_body = text(app, "#show-body")
+        for full_anc in ("baton:portfolio", anc1, anc2, anc3):
+            assert full_anc in modal_body
         await pilot.press("escape")
         await pilot.pause()
 
@@ -960,3 +1162,234 @@ async def test_tui_preserves_stable_project_ordering_across_host_switch_and_cont
             "worker:legacy-1",
             beta_id,
         ]
+
+
+@pytest.mark.asyncio
+async def test_p_picker_empty_state_combined_baton_host_filters_and_chat_shell_quoting(
+    repo: Path,
+) -> None:
+    store = store_for(repo)
+    store.start_baton(
+        name="ops", host="claude", start_dir=repo, session_id="ops-1", status="active",
+        now="2026-12-20T12:00:00Z",
+    )
+    store.start_baton(
+        name="ops-api", host="claude", start_dir=repo, parent_name="ops", status="active",
+        now="2026-12-20T12:00:30Z",
+    )
+    store.start_baton(
+        name="web", host="codex", start_dir=repo, session_id="web-1", status="active",
+        now="2026-12-20T12:00:45Z",
+    )
+    store.upsert_org_node(
+        node_id="unassigned:1", role="leaf-worker", parent_node_id="baton:ops",
+        host="codex", label="No project yet", now="2026-12-20T12:01:00Z",
+    )
+
+    def org(*options: str) -> str:
+        out = io.StringIO()
+        assert cli_main(["org", *options, "--now", NOW], stdout=out, stderr=io.StringIO(), cwd=repo) == 0
+        return out.getvalue()
+
+    app = build(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await loaded(pilot)
+
+        # (b) Empty project picker when no non-null projects exist.
+        await pilot.press("p")
+        await pilot.pause()
+        assert text(app, "#filter-title") == "Project filter"
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)] == [
+            "All projects",
+        ]
+        assert options.highlighted == 0
+        for ch in "missing":
+            await pilot.press(ch)
+        await pilot.pause()
+        assert options.highlighted is None
+        await pilot.press("enter")  # no match highlighted -> stays open, changes nothing
+        await pilot.pause()
+        assert app.screen.query("#filter-picker")
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.screen.query("#filter-picker")
+        assert keys(app, "org") == ["baton:ops", "baton:ops-api", "unassigned:1", "baton:web"]
+
+        # Populate multi-baton, multi-project, multi-host nodes plus a special-character project via CLI.
+        special_proj = "team'alpha;$beta\"v2"
+        assert run_cli(
+            [
+                "org", "register", "--role", "project-coordinator", "--id", "pj:api-alpha",
+                "--parent", "baton:ops-api", "--project", "project-alpha", "--host", "claude",
+                "--now", "2026-12-20T12:02:00Z",
+            ],
+            cwd=repo,
+        )[0] == 0
+        assert run_cli(
+            [
+                "org", "register", "--role", "leaf-worker", "--id", "leaf:api-codex",
+                "--parent", "pj:api-alpha", "--project", "project-alpha", "--host", "codex",
+                "--now", "2026-12-20T12:02:10Z",
+            ],
+            cwd=repo,
+        )[0] == 0
+        assert run_cli(
+            [
+                "org", "register", "--role", "leaf-worker", "--id", "leaf:api-agy",
+                "--parent", "pj:api-alpha", "--project", "project-alpha", "--host", "agy",
+                "--now", "2026-12-20T12:02:20Z",
+            ],
+            cwd=repo,
+        )[0] == 0
+        assert run_cli(
+            [
+                "org", "register", "--role", "leaf-worker", "--id", "leaf:ops-codex",
+                "--parent", "baton:ops", "--project", "project-alpha", "--host", "codex",
+                "--now", "2026-12-20T12:02:30Z",
+            ],
+            cwd=repo,
+        )[0] == 0
+        assert run_cli(
+            [
+                "org", "register", "--role", "leaf-worker", "--id", "leaf:web-codex",
+                "--parent", "baton:web", "--project", "project-alpha", "--host", "codex",
+                "--now", "2026-12-20T12:02:40Z",
+            ],
+            cwd=repo,
+        )[0] == 0
+        assert run_cli(
+            [
+                "org", "register", "--role", "leaf-worker", "--id", "leaf:special",
+                "--parent", "baton:ops-api", "--project", special_proj, "--host", "codex",
+                "--now", "2026-12-20T12:03:00Z",
+            ],
+            cwd=repo,
+        )[0] == 0
+        await refresh(pilot)
+
+        # (a) Combine baton (`b`), project (`p`), and host (`o`) filters simultaneously.
+        await pick(pilot, "b", "ops-api")
+        await pick(pilot, "p", "project-alpha")
+        await pick(pilot, "o", "codex")
+        assert keys(app, "org") == ["baton:ops-api", "pj:api-alpha", "leaf:api-codex"]
+        assert "ops-api · project-alpha · all roles · codex" in text(app, "#subject")
+
+        # (c) Special characters in project are shell-quoted in `m` chat preview.
+        await pick(pilot, "o", "all")
+        await pick(pilot, "p", "team'alpha")
+        assert keys(app, "org") == ["baton:ops-api", "leaf:special"]
+        await pilot.press("m")
+        await pilot.pause()
+        import shlex
+        quoted_proj = shlex.quote(special_proj)
+        preview = text(app, "#show-body")
+        assert preview == (
+            f"portula org --format mobile --baton ops-api --project {quoted_proj}\n\n"
+            f"{org('--format', 'mobile', '--baton', 'ops-api', '--project', special_proj)}\n"
+            f"portula org --format mermaid --baton ops-api --project {quoted_proj}\n\n"
+            f"{org('--format', 'mermaid', '--baton', 'ops-api', '--project', special_proj)}"
+        )
+        cmd_line = preview.splitlines()[0]
+        assert shlex.split(cmd_line) == [
+            "portula", "org", "--format", "mobile", "--baton", "ops-api", "--project", special_proj,
+        ]
+        await pilot.press("escape")
+        await pilot.pause()
+
+    # Public chat_preview helper also shell-quotes project values containing spaces and quotes.
+    spaced_preview = tui.chat_preview(
+        {
+            "baton": "ops",
+            "project": "alpha 'v2' $prod",
+            "include_all": False,
+            "nodes": [],
+            "roots": [],
+        }
+    )
+    assert "portula org --format mobile --baton ops --project 'alpha '\"'\"'v2'\"'\"' $prod'" in spaced_preview
+
+
+@pytest.mark.asyncio
+async def test_p_picker_drops_renamed_or_cleared_projects_on_refresh(repo: Path) -> None:
+    store = store_for(repo)
+    store.upsert_org_node(
+        node_id="pj:1", role="project-coordinator", project="ephemeral-alpha",
+        host="claude", now="2026-12-20T12:00:00Z",
+    )
+    store.upsert_org_node(
+        node_id="pj:2", role="project-coordinator", project="ephemeral-beta",
+        host="codex", now="2026-12-20T12:01:00Z",
+    )
+
+    app = build(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await loaded(pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)] == [
+            "All projects", "ephemeral-alpha", "ephemeral-beta",
+        ]
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Rename pj:1's project and clear pj:2's project; stale names must vanish after refresh.
+        store.update_org_node("pj:1", project="durable-alpha", now="2026-12-20T12:05:00Z")
+        store.update_org_node("pj:2", clear_project=True, now="2026-12-20T12:05:30Z")
+        await refresh(pilot)
+
+        await pilot.press("p")
+        await pilot.pause()
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)] == [
+            "All projects", "durable-alpha",
+        ]
+        await pilot.press("escape")
+
+
+@pytest.mark.asyncio
+async def test_tui_loads_deep_hidden_finished_history_without_recursion_error(repo: Path) -> None:
+    store = store_for(repo)
+    store.upsert_org_node(
+        node_id="active:root", role="portfolio-coordinator", project="live-proj",
+        host="claude", label="Live root", now="2026-12-20T12:00:00Z",
+    )
+    with store.write_transaction() as conn:
+        rows = [
+            (
+                f"hist:{idx:04d}",
+                f"hist:{idx - 1:04d}" if idx > 0 else None,
+                None,
+                "old-proj",
+                "leaf-worker",
+                "codex",
+                None,
+                None,
+                None,
+                f"step {idx}",
+                "done",
+                "cli",
+                "2026-12-20T10:00:00Z",
+                "2026-12-20T10:00:00Z",
+                "2026-12-20T10:00:00Z",
+            )
+            for idx in range(1150)
+        ]
+        conn.executemany(
+            """
+            INSERT INTO org_nodes (
+                node_id, parent_node_id, baton, project, role, host, session_id,
+                agent_id, pid, label, status, source, created_at, updated_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+    app = build(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["active:root"]
+        await pilot.press("h")
+        await pilot.pause()
+        assert len(keys(app, "org")) == 1151
