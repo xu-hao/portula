@@ -18,12 +18,17 @@ reference, see [CLI, state, and hooks](cli.md); for single-holder baton safety, 
    identities and explicit causal links (`cause_seq`) between triggering and cascaded
    events.
 2. **Write-time structural conformance grading:** classify every committed transition in
-   the same atomic SQLite write transaction against the allowed transition relation
-   $T \subseteq S \times S$, mapping violations in $(S \times S) \setminus T$ to one of
-   9 canonical anomaly codes.
-3. **$O(1)$ per-query operational snapshots:** keep `org_nodes` as a materialized
-   current-state table so `portula org` and `portula tui` read $N$ current rows instead
-   of replaying $E$ historical events ($E \gg N$ over a long-lived store).
+   the same atomic SQLite write transaction against the allowed transition rules, mapping
+   disallowed transitions to one of 9 canonical anomaly codes.
+3. **Materialized current-state table for hierarchy queries:** keep `org_nodes` as a
+   materialized current-state table so `portula org` reads current `org_nodes`,
+   `sessions`, `coordinator_baton`, and `coordinator_handoffs` rows via
+   `read_snapshot_from_conn` without replaying the full `ledger_events` history to
+   reconstruct parent, role, or status state. Reading current rows still scales linearly
+   with row count (not constant time); `tui.read_snapshot` calls
+   `read_snapshot_with_events` (which also scans `ledger_events` history for violation
+   badges and event views), and `untouched=True` reads additionally copy
+   `portula.sqlite3` and its `-wal`/`-journal` sidecars before opening.
 4. **Zero mutation during read-only inspection:** `portula org events`,
    `portula org audit`, and `portula tui` leave the state directory, database file, and
    `-wal`/`-shm` sidecars byte-for-byte unchanged (0 bytes modified on disk, 0
@@ -33,10 +38,11 @@ reference, see [CLI, state, and hooks](cli.md); for single-holder baton safety, 
 
 - **Storage and write work for historical fidelity:** every `org_nodes` or baton write
   appends 1 row to `ledger_events` (2 rows on `baton.release`, which also appends a
-  linked `fiber.retire`, and $1 + k$ rows on `portula org done --recursive` retiring $k$
+  linked `fiber.retire`, and 1 row for the root plus 1 row per live descendant on
+  `portula org done --recursive`—for example, 3 rows when retiring a project with 2
   live descendants), plus a `policy_epochs` check per write transaction. Upgrading a
-  pre-ledger store with $N$ existing rows writes $N$ `genesis.backfill` rows atomically
-  on the first write. Plain `UPSERT` on `org_nodes` avoids those rows but permanently
+  pre-ledger store with 3 existing rows writes 3 `genesis.backfill` rows atomically on
+  the first write. Plain `UPSERT` on `org_nodes` avoids those rows but permanently
   overwrites prior roles, parents, timestamps, and handoff provenance.
 - **Permissive recording over fail-closed blocking:** `grade_transition` records
   structural anomalies as `conformance = 'violation'` instead of aborting the agent's
@@ -56,15 +62,15 @@ reference, see [CLI, state, and hooks](cli.md); for single-holder baton safety, 
 1. All commands share one local Linux store with working `flock` locks and a readable
    `/proc` filesystem in one PID namespace.
 2. Wall-clock timestamps (`recorded_at`) move forward in UTC; backward steps are clamped
-   to $0.0\text{ s}$ rather than reconstructed.
+   to 0.0 s rather than reconstructed.
 3. Agent hosts invoke `portula hook session-start` with truthful session identifiers and
    distinct subagent markers (`agent_id` on Claude Code, `parentConversationId` or
    `rootConversationId` on Antigravity) when launching tracked helpers.
 4. A nested subprocess that intends to claim a new delegated role sets
    `PORTULA_PARENT_NODE` (or changes `PORTULA_ROLE`) explicitly; leaving the parent's
    `PORTULA_*` variables untouched signals passive inheritance.
-5. Claims in `ledger_claims` measure binary task success ($y \in \{0, 1\}$, with $y = 1$
-   only for terminal status `done` and $0$ for `failed` or `released`) and either carry
+5. Claims in `ledger_claims` measure binary task success (1 only for terminal status
+   `done`, and 0 for `failed` or `released`) and either carry
    `detail_json["baton_generation"]` or are recorded strictly after any prior baton
    handoff timestamp.
 6. Append-only `ledger_events` growth remains within local disk capacity; portula
@@ -118,12 +124,16 @@ Every formal term below maps directly to a column, table, or function in
 - **Four-tier hierarchy ($0 \dots 3$) and allowed edges ($E_{\text{allow}}$):**
   `ROLE_TIERS` assigns an integer layer from 0 (top) to 3 (leaf) to each role, and
   `role_tier(role, fiber_kind="probe")` always returns 3. Out of $4 \times 4 = 16$
-  ordered pairs $(u, v) \in \{0, 1, 2, 3\}^2$, only 4 parent-to-child edges are in
-  `ALLOWED_LAYER_EDGES`:
+  ordered pairs $(u, v) \in \{0, 1, 2, 3\}^2$—where $u$ is the parent tier and $v$ is the
+  child tier—only 4 parent-to-child edges are in `ALLOWED_LAYER_EDGES`:
 
 $$
 E_{\text{allow}} = \{(0, 1),\; (1, 2),\; (1, 3),\; (2, 3)\}
 $$
+
+  For example, $(u, v) = (1, 3)$ (`project-coordinator` $\to$ `leaf-worker`) is in
+  $E_{\text{allow}}$ (`allowed`), whereas $(0, 3)$ (`portfolio-coordinator` $\to$
+  `leaf-worker`) is not in $E_{\text{allow}}$ (`layer_skip_fork`).
 
 | Role | Tier | Allowed child tiers |
 | --- | --- | --- |
@@ -135,12 +145,15 @@ $$
 | `probe` (`fiber_kind`) | 3 | none |
 
 - **Transition relation $T \subseteq S \times S$ and residual $(S \times S) \setminus T$:**
-  let $S$ be the set of org-node and baton states (status, role, tier, parent, and
-  provenance). A transition $(s_{\text{prev}}, s_{\text{next}}) \in T$ receives
-  `conformance = 'allowed'` (`residual_kind = NULL`, `anomaly_code = NULL`). Any
-  transition in the complement $(S \times S) \setminus T$ receives
-  `conformance = 'violation'`, `residual_kind = 'structure'`, and one of the 9 strings
-  in `ANOMALY_CODES`.
+  let $S$ be the set of valid org-node and baton states (status, role, tier, parent, and
+  provenance), and let $T \subseteq S \times S$ be the subset of ordered state pairs
+  $(s_{\text{prev}}, s_{\text{next}})$ permitted by portula's transition rules. A
+  transition $(s_{\text{prev}}, s_{\text{next}}) \in T$ receives `conformance = 'allowed'`
+  (`residual_kind = NULL`, `anomaly_code = NULL`)—for example, retiring an active
+  `leaf-worker` (`active -> done`). Any transition in the complement
+  $(S \times S) \setminus T$ receives `conformance = 'violation'`,
+  `residual_kind = 'structure'`, and one of the 9 strings in `ANOMALY_CODES`—for
+  example, setting a `done` worker back to `active` (`terminal_resurrection`).
 
 ## Derivations from the smallest cases
 
@@ -318,7 +331,8 @@ three orthogonal residual families, all computed read-only from one atomic snaps
 
 #### Structure residuals
 
-Over $N_{\text{events}}$ scoped events with $N_{\text{violation}}$ violations:
+Let $N_{\text{events}}$ be the number of scoped events in `ledger_events` and
+$N_{\text{violation}}$ be the number of those events with `conformance = 'violation'`:
 
 $$
 \text{violation\_rate} =
@@ -328,19 +342,27 @@ $$
 \end{cases}
 $$
 
+For example, in a scope with $N_{\text{events}} = 4$ events and
+$N_{\text{violation}} = 1$ violation, $\text{violation\_rate} = 1 / 4 = 0.25$ (and
+when $N_{\text{events}} = 0$, $\text{violation\_rate} = 0.0$).
+
 Alongside `by_anomaly_code`, `build_org_audit` checks every scoped `active` or `waiting`
 node with a positive integer `pid` via `process.is_pid_alive(pid)` and reports dead or
 zombie processes under `stale_dead_pid` without mutating `org_nodes` or appending events.
 
 #### Cost residuals and unfiltered predecessor replay
 
-For consecutive events $e_{i-1}, e_i$ on the same `fiber_id` at UTC instants
-$t_{i-1}, t_i$, `compute_step_wall_seconds` records:
+For consecutive events $e_{i-1}, e_i$ on the same `fiber_id` at UTC timestamps
+$t_{i-1}, t_i$, let $\Delta t_i$ be the elapsed wall-clock seconds recorded by
+`compute_step_wall_seconds`:
 
 $$
 \Delta t_i = \max(0.0,\; t_i - t_{i-1})
 $$
 
+For example, advancing from `10:00:00Z` to `10:01:00Z` gives
+$\Delta t_1 = \max(0.0, 60.0) = 60.0\text{ s}$, whereas a 5 s clock step-back from
+`10:00:10Z` to `10:00:05Z` clamps to $\Delta t_1 = \max(0.0, -5.0) = 0.0\text{ s}$.
 The initial event on a fiber (and every `genesis.backfill` event) has
 $\Delta t_0 = \text{None}$.
 
@@ -370,8 +392,9 @@ on both hosts). Unfiltered replay keeps the exact pre-handoff host, role, and ti
 across a `baton.override` (`ovr`) that moves from `claude` tier 0 (50.0 s) to
 `codex` tier 1 (20.0 s).
 
-Handoff pressure is reported across all scoped `coordinator_handoffs` rows (which include
-`start`, `manual`, `low-credit`, and `attach-override`):
+Let $H_{\text{total}}$ be the total number of scoped `coordinator_handoffs` rows (which
+include `start`, `manual`, `low-credit`, and `attach-override`) and $H_{\text{low-credit}}$
+be the count with `trigger = 'low-credit'`:
 
 $$
 \text{low\_credit\_rate} =
@@ -380,6 +403,9 @@ $$
 0.0 & \text{if } H_{\text{total}} = 0.
 \end{cases}
 $$
+
+For example, 1 `low-credit` handoff out of 3 total handoffs gives
+$\text{low\_credit\_rate} = 1 / 3 = 0.3333$.
 
 | Scope | Active (s) | Waiting (s) | By host (active s) | Low-credit handoffs | Low-credit rate |
 | --- | --- | --- | --- | --- | --- |
@@ -400,8 +426,19 @@ tier 1 = 20.0 s).
 When a fiber retires with terminal status
 $s_{\text{actual}} \in \{\text{"done"}, \text{"failed"}, \text{"released"}\}$,
 `_score_claims_on_retire_in_tx` scores every unscored `ledger_claims` row for that
-`fiber_id` in the same SQLite transaction (`score_claim_outcome`). For claim $j$ with
-predicted success probability $p_j = p_{\text{success},j} \in [0, 1]$:
+`fiber_id` in the same SQLite transaction (`score_claim_outcome`). Each claim $j$
+carries a predicted success probability $p_j = p_{\text{success},j} \in [0, 1]$ recorded
+at registration, and produces four per-claim quantities:
+
+- $y_j$: realized binary outcome (`1` if $s_{\text{actual}} = \text{"done"}$, `0` for
+  `"failed"` or `"released"`).
+- $r_j = y_j - p_j$: signed residual (actual outcome minus predicted probability).
+- $e_j = \lvert r_j \rvert$: absolute calibration error for claim $j$.
+- $\mathbb{I}[\text{cond}]$: indicator function, equal to `1` when `cond` is true and
+  `0` when false.
+- $f_j = \mathbb{I}[(p_j \ge 0.5) \ne (y_j = 1)]$: flip indicator (`1` when the
+  predicted binary side $p_j \ge 0.5$ disagrees with the realized outcome $y_j = 1$,
+  else `0`).
 
 $$
 y_j =
@@ -417,11 +454,16 @@ e_j = \lvert r_j \rvert,
 f_j = \mathbb{I}\!\left[(p_j \ge 0.5) \ne (y_j = 1)\right]
 $$
 
-Over $m > 0$ scored claims in scope (`cal = None`, `bias = None`, `flips = 0`,
-`flip_rate = 0.0` when $m = 0$):
+Over $m > 0$ scored claims in scope, `build_org_audit` aggregates:
+
+- `cal`: mean absolute calibration error across the $m$ claims;
+- `bias` ($\overline{r}$): mean signed residual ($\overline{r} < 0$ indicates
+  overconfidence, $\overline{r} > 0$ indicates underconfidence);
+- `flips` and `flip_rate`: total flip count and fraction of scored claims that flipped
+  (`cal = None`, `bias = None`, `flips = 0`, `flip_rate = 0.0` when $m = 0$).
 
 $$
-\text{cal} = \frac{1}{m}\sum_{j=1}^m \lvert r_j \rvert,
+\text{cal} = \frac{1}{m}\sum_{j=1}^m e_j,
 \qquad
 \text{bias} = \overline{r} = \frac{1}{m}\sum_{j=1}^m r_j,
 \qquad
@@ -430,10 +472,19 @@ $$
 \text{flip\_rate} = \frac{\text{flips}}{m}
 $$
 
-Here $\overline{r} < 0$ indicates **overconfidence** (predicted probabilities exceeded
-realized success), while $\overline{r} > 0$ indicates **underconfidence**. Because the
-decision threshold is $p_j \ge 0.5$, a boundary claim at $p_j = 0.50$ predicts success
-and flips ($f_j = 1$) if the fiber fails or is released.
+**Worked 2-claim substitution ($m = 2$):**
+
+1. *Positive non-flip case (`clm-done`):* $p_1 = 0.80 \ge 0.5$ (predicts success) and
+   $s_{\text{actual}} = \text{"done"}$ ($y_1 = 1$), so $r_1 = 1 - 0.80 = +0.20$,
+   $e_1 = \lvert +0.20 \rvert = 0.20$, and
+   $f_1 = \mathbb{I}[\text{True} \ne \text{True}] = 0$.
+2. *Boundary flip case (`clm-edge`):* because the decision threshold is $p_j \ge 0.5$, a
+   boundary claim at $p_2 = 0.50$ predicts success; if $s_{\text{actual}} = \text{"failed"}$
+   ($y_2 = 0$), then $r_2 = 0 - 0.50 = -0.50$, $e_2 = \lvert -0.50 \rvert = 0.50$, and
+   $f_2 = \mathbb{I}[\text{True} \ne \text{False}] = 1$.
+3. *Aggregate ($m = 2$):* $\text{cal} = (0.20 + 0.50) / 2 = 0.3500$,
+   $\text{bias} = (+0.20 - 0.50) / 2 = -0.1500$ (overconfident), $\text{flips} = 0 + 1 = 1$,
+   and $\text{flip\_rate} = 1 / 2 = 0.5000$.
 
 Because one persistent baton fiber spans multiple handoff generations before release,
 `store.register_claim` stamps `detail_json["baton_generation"]` on open `source = 'baton'`

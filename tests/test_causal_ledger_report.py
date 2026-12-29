@@ -320,11 +320,25 @@ def test_every_proc_case_in_report_is_checked() -> None:
     assert [row[0] for row in table("Case")] == PROC_CASES
 
 
+def _parse_anc_pid_desc(desc: str) -> tuple[int, str, bool]:
+    """Parse ``'<pid> (state S|state Z|self)'`` from the /proc table."""
+    pid_str, _, rest = desc.partition(" ")
+    pid = int(pid_str)
+    if rest == "(self)":
+        return pid, "S", True
+    if rest == "(state S)":
+        return pid, "S", False
+    if rest == "(state Z)":
+        return pid, "Z", False
+    raise AssertionError(f"unexpected ancestor PID description: {desc!r}")
+
+
 @pytest.mark.parametrize("row", table("Case"), ids=lambda r: r[0])
 def test_proc_lineage_and_env_leak_table(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: list[str]
 ) -> None:
-    case, _anc_pid_desc, _claimed_p, _claimed_r, exp_leak, exp_role, exp_parent, exp_proj, exp_label = row
+    case, anc_pid_desc, claimed_p, claimed_r, exp_leak, exp_role, exp_parent, exp_proj, exp_label = row
+    anc_pid, anc_state, is_self = _parse_anc_pid_desc(anc_pid_desc)
 
     fake = FakeProc(tmp_path / "proc")
     fake.add(1, 0)
@@ -342,10 +356,9 @@ def test_proc_lineage_and_env_leak_table(
     )
     baton_env = build_baton_env_vars(baton, state_root=store.roots.state_root)
 
-    anc_state = "Z" if case == "Zombie ancestor (state Z) skipped" else "S"
-    fake.add(200, 100, state=anc_state, comm="claude", argv=("claude",))
-    fake.add(205, 200, state="S", comm="sh", argv=("sh", "-c", "portula hook session-start"))
-    fake.add(300, 200, state="S", comm="codex", argv=("codex",))
+    fake.add(anc_pid, 100, state=anc_state, comm="claude", argv=("claude",))
+    fake.add(205, anc_pid, state="S", comm="sh", argv=("sh", "-c", "portula hook session-start"))
+    fake.add(300, anc_pid, state="S", comm="codex", argv=("codex",))
 
     anc_parent = None if case == "Unmanaged PORTULA_BATON_NAME, parentless ancestor" else "baton:portfolio"
     store.upsert_org_node(
@@ -357,53 +370,49 @@ def test_proc_lineage_and_env_leak_table(
         project="billing-api",
         host="claude",
         session_id="proj-billing",
-        pid=200,
+        pid=anc_pid,
         label="billing-api: ship usage billing",
         now="2026-12-29T09:01:00Z",
     )
 
-    base_env = {
-        **baton_env,
-        "PORTULA_ROLE": "project-coordinator",
-        "PORTULA_PARENT_NODE": "baton:portfolio",
-        "PORTULA_PROJECT": "billing-api",
-        "PORTULA_LABEL": "billing-api: ship usage billing",
-    }
+    monkeypatch.setattr(os, "getppid", (lambda: 205) if is_self else (lambda: 300))
 
-    if case == "Passive env leak (inherited)":
-        monkeypatch.setattr(os, "getppid", lambda: 300)
-        child_host, child_sid, env = "codex", "child-1", base_env
-    elif case == "Passive env leak + distinct project":
-        monkeypatch.setattr(os, "getppid", lambda: 300)
-        child_host, child_sid = "codex", "child-2"
-        env = {**base_env, "PORTULA_PROJECT": "sdk"}
-    elif case == "Explicit child naming ancestor":
-        monkeypatch.setattr(os, "getppid", lambda: 300)
-        child_host, child_sid = "codex", "child-3"
-        env = {
-            **baton_env,
-            "PORTULA_ROLE": "epic-coordinator",
-            "PORTULA_PARENT_NODE": "claude:proj-billing",
-            "PORTULA_LABEL": "Epic 1",
-        }
-    elif case == "Same-PID /clear via sh wrapper":
-        monkeypatch.setattr(os, "getppid", lambda: 205)
-        child_host, child_sid, env = "claude", "proj-billing-clear", base_env
-    elif case == "Zombie ancestor (state Z) skipped":
-        monkeypatch.setattr(os, "getppid", lambda: 300)
-        child_host, child_sid, env = "codex", "child-z", base_env
-    elif case == "Unmanaged PORTULA_BATON_NAME, parentless ancestor":
-        monkeypatch.setattr(os, "getppid", lambda: 300)
+    if claimed_p == "none":
         child_host, child_sid = "codex", "child-unmanaged"
         env = {
             "PORTULA_STATE_DIR": str(store.roots.state_root),
             "PORTULA_BATON_NAME": "portfolio",
-            "PORTULA_ROLE": "project-coordinator",
+            "PORTULA_ROLE": claimed_r,
+            "PORTULA_PROJECT": "billing-api",
+            "PORTULA_LABEL": "billing-api: ship usage billing",
+        }
+    elif is_self:
+        child_host, child_sid = "claude", "proj-billing-clear"
+        env = {
+            **baton_env,
+            "PORTULA_ROLE": claimed_r,
+            "PORTULA_PARENT_NODE": claimed_p,
             "PORTULA_PROJECT": "billing-api",
             "PORTULA_LABEL": "billing-api: ship usage billing",
         }
     else:
-        raise AssertionError(f"unhandled case: {case}")
+        child_host = "codex"
+        child_sid = {
+            "Passive env leak (inherited)": "child-1",
+            "Passive env leak + distinct project": "child-2",
+            "Explicit child naming ancestor": "child-3",
+            "Zombie ancestor (state Z) skipped": "child-z",
+        }[case]
+        env = {
+            **baton_env,
+            "PORTULA_ROLE": claimed_r,
+            "PORTULA_PARENT_NODE": claimed_p,
+            "PORTULA_PROJECT": "sdk" if case == "Passive env leak + distinct project" else "billing-api",
+            "PORTULA_LABEL": "Epic 1" if case == "Explicit child naming ancestor" else "billing-api: ship usage billing",
+        }
+
+    assert env.get("PORTULA_PARENT_NODE", "none") == claimed_p
+    assert env["PORTULA_ROLE"] == claimed_r
 
     payload = {"thread_id": child_sid} if child_host == "codex" else {"session_id": child_sid}
     out = fire_hook("session-start", payload, cwd=repo, host=child_host, now="2026-12-29T09:02:00Z", **env)
@@ -495,7 +504,7 @@ TRANSITION_KWARGS: dict[str, dict[str, object]] = {
     "CLI moves parent A -> B": dict(
         event_type="fiber.reparent", fiber_kind="delegated", source="cli",
         from_status="active", to_status="active", from_role="leaf-worker", to_role="leaf-worker",
-        from_parent_node_id="proj:billing", to_parent_node_id="proj:sdk",
+        from_parent_node_id="proj:a", to_parent_node_id="proj:b",
         parent_exists=True, parent_status="active", parent_role="project-coordinator", parent_fiber_kind="delegated",
     ),
     "Force-new active baton": dict(
@@ -521,15 +530,39 @@ TRANSITION_KWARGS: dict[str, dict[str, object]] = {
 }
 
 
+def _expected_transition_edge(kwargs: dict[str, object]) -> str:
+    """Derive the ``Parent -> child`` column value directly from ``grade_transition`` inputs."""
+    if kwargs.get("hook_lock_timeout"):
+        return "contended store"
+    event_type = kwargs["event_type"]
+    if event_type == "genesis.backfill":
+        return "pre-upgrade row"
+    if event_type in ("baton.start", "baton.override", "fiber.status"):
+        return f"{kwargs['from_status']} -> {kwargs['to_status']}"
+    if event_type == "fiber.reparent":
+        from_parent = kwargs.get("from_parent_node_id")
+        if from_parent is None:
+            return f"none -> {kwargs['parent_role']}"
+        return f"{from_parent} -> {kwargs['to_parent_node_id']}"
+    if kwargs.get("parent_status") in ("done", "failed", "released"):
+        return f"{kwargs['parent_status']} parent -> {kwargs['to_role']}"
+    if kwargs.get("pending_native_role"):
+        return f"{kwargs['parent_role']} -> general-purpose"
+    if kwargs.get("inherited_env_leak"):
+        return f"{kwargs['parent_role']} -> {kwargs['to_role']} (repaired)"
+    return f"{kwargs['parent_role']} -> {kwargs['to_role']}"
+
+
 def test_conformance_transition_table_covers_all_nine_anomalies() -> None:
     rows = table("Transition")
     assert [row[0] for row in rows] == list(TRANSITION_KWARGS)
     seen_anomalies: set[str] = set()
     for row in rows:
-        label, event_type, source, _edge, exp_conf, exp_code = row
+        label, event_type, source, edge, exp_conf, exp_code = row
         kwargs = TRANSITION_KWARGS[label]
         assert kwargs["event_type"] == event_type
         assert kwargs["source"] == source
+        assert edge == _expected_transition_edge(kwargs), f"edge mismatch for {label!r}"
         grade = ledger.grade_transition(**kwargs)  # type: ignore[arg-type]
         assert grade.conformance == exp_conf
         assert (grade.anomaly_code or "—") == exp_code
@@ -707,10 +740,21 @@ def test_calibration_per_claim_and_aggregate_tables(repo: Path) -> None:
 
     # Per-claim table verification via score_claim_outcome.
     claim_rows = table("Claim")
-    expected_claims = ["clm-done", "clm-fail", "clm-edge", "clm-gen1", "clm-gen2", "clm-gen3"]
-    assert [r[0].split(" ")[0] for r in claim_rows] == expected_claims
+    expected_claims = {
+        "clm-done": (0.80, "done"),
+        "clm-fail": (0.70, "failed"),
+        "clm-edge": (0.50, "failed"),
+        "clm-gen1": (0.80, "released"),
+        "clm-gen2": (0.40, "released"),
+        "clm-gen3": (0.90, "released"),
+    }
+    assert [r[0].split(" ")[0] for r in claim_rows] == list(expected_claims)
     for row in claim_rows:
-        _name, p_str, actual_status, exp_y, exp_r, exp_abs, exp_flip = row
+        claim_desc, p_str, actual_status, exp_y, exp_r, exp_abs, exp_flip = row
+        claim_id = claim_desc.split(" ")[0]
+        exp_p, exp_actual = expected_claims[claim_id]
+        assert float(p_str) == pytest.approx(exp_p)
+        assert actual_status == exp_actual
         scored = ledger.score_claim_outcome(p_success=float(p_str), actual_status=actual_status)
         assert str(scored["actual_success"]) == exp_y
         assert f"{float(scored['residual']):+.2f}" == exp_r
@@ -1046,11 +1090,12 @@ def test_worked_scenarios_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     )
 
     assert [row[0] for row in rows] == list(results)
-    for scen, exp_def, exp_all, exp_ev, exp_viol, _inv in rows:
+    for scen, exp_def, exp_all, exp_ev, exp_viol, inv in rows:
         got = results[scen]
         assert (str(got[0]), str(got[1]), str(got[2]), str(got[3])) == (
             exp_def, exp_all, exp_ev, exp_viol,
         ), f"mismatch for scenario {scen!r}"
+        assert inv, f"missing key invariant for scenario {scen!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -1163,4 +1208,71 @@ def test_prose_invariants_immutability_policy_epochs_and_dead_pid_audit(
     assert helper_after is not None
     assert helper_after["role"] == "epic-coordinator"
     assert helper_after["label"] == "CLI refined"
+
+
+def test_prose_first_use_worked_examples_and_structure(tmp_path: Path) -> None:
+    """Bind prose numeric invariants, first-use worked examples, and first-principles ordering."""
+    text = REPORT.read_text(encoding="utf-8")
+
+    # 1. Objective/tradeoffs/assumptions must not claim O(1) and must precede all dollar math.
+    assert "O(1)" not in text
+    obj_section, _, rest = text.partition("\n## Vocabulary, storage model, and inline numbers")
+    assert obj_section and rest
+    assert "$" not in obj_section, "Objective/tradeoffs/assumptions must use plain language without math notation"
+
+    # 2. 4 allowed edges out of 4 x 4 = 16 ordered pairs in E_allow, and probe tier = 3.
+    assert len(ledger.ALLOWED_LAYER_EDGES) == 4
+    assert len({0, 1, 2, 3}) ** 2 == 16
+    assert hooks.PROBE_AGENT_TYPES == frozenset({"research", "explore", "plan"})
+    assert ledger.role_tier("leaf-worker", fiber_kind="probe") == 3
+
+    # 3. Concrete first-use worked examples in prose:
+    # - 1 + k rows on recursive done (k = 2 -> 3 events), 2 rows on baton.release
+    r_k = _init_repo(tmp_path / "r_k")
+    s_k = store_for(r_k, state_dir=tmp_path / "st_k")
+    s_k.start_baton(name="ops", host="claude", start_dir=r_k, status="active", now="2026-12-29T10:00:00Z")
+    s_k.upsert_org_node(node_id="proj:a", role="project-coordinator", parent_node_id="baton:ops", now="2026-12-29T10:00:01Z")
+    s_k.upsert_org_node(node_id="e:1", role="epic-coordinator", parent_node_id="proj:a", now="2026-12-29T10:00:02Z")
+    s_k.upsert_org_node(node_id="w:1", role="leaf-worker", parent_node_id="e:1", now="2026-12-29T10:00:03Z")
+    before_done = len(s_k.list_ledger_events())
+    s_k.finish_org_node("proj:a", recursive=True, now="2026-12-29T10:00:04Z")
+    assert len(s_k.list_ledger_events()) - before_done == 1 + 2
+    before_rel = len(s_k.list_ledger_events())
+    s_k.release_baton(name="ops", now="2026-12-29T10:00:05Z")
+    rel_events = s_k.list_ledger_events()[before_rel:]
+    assert [e["event_type"] for e in rel_events] == ["baton.release", "fiber.retire"]
+    assert rel_events[1]["cause_seq"] == rel_events[0]["seq"]
+
+    # - violation_rate first-use example: N_events = 4, N_violation = 1 -> 0.25 (and 0.0 when 0)
+    r_v = _init_repo(tmp_path / "r_v")
+    s_v = store_for(r_v, state_dir=tmp_path / "st_v")
+    assert org.build_org_audit(s_v)["structure_residuals"]["violation_rate"] == 0.0  # type: ignore[index]
+    s_v.start_baton(name="v", host="claude", start_dir=r_v, status="active", now="2026-12-29T10:00:00Z")
+    s_v.upsert_org_node(node_id="p:1", role="project-coordinator", parent_node_id="baton:v", now="2026-12-29T10:00:01Z")
+    s_v.upsert_org_node(node_id="e:1", role="epic-coordinator", parent_node_id="p:1", now="2026-12-29T10:00:02Z")
+    s_v.upsert_org_node(node_id="w:skip", role="leaf-worker", parent_node_id="baton:v", now="2026-12-29T10:00:03Z")
+    sr_v = org.build_org_audit(s_v)["structure_residuals"]
+    assert isinstance(sr_v, dict)
+    assert sr_v["total_events"] == 4 and sr_v["violation_events"] == 1
+    assert sr_v["violation_rate"] == pytest.approx(0.25)
+    assert "0.25" in text
+
+    # - Calibration first-use worked example (m = 2: clm-done p=0.80->done, clm-edge p=0.50->failed):
+    #   cal = 0.3500, bias = -0.1500, flips = 1, flip_rate = 0.5000
+    r_c = _init_repo(tmp_path / "r_c")
+    s_c = store_for(r_c, state_dir=tmp_path / "st_c")
+    for nid, p, failed in (("w:c1", 0.80, False), ("w:c2", 0.50, True)):
+        s_c.upsert_org_node(node_id=nid, role="leaf-worker", project="demo", host="claude", now="2026-12-29T10:00:00Z")
+        s_c.register_claim(node_id=nid, p_success=p, now="2026-12-29T10:00:01Z")
+        s_c.finish_org_node(nid, failed=failed, now="2026-12-29T10:00:05Z")
+    cal_c = org.build_org_audit(s_c, project="demo")["calibration_residuals"]
+    assert isinstance(cal_c, dict)
+    assert cal_c["scored_claims"] == 2
+    assert float(cal_c["cal"]) == pytest.approx(0.3500)  # type: ignore[arg-type]
+    assert float(cal_c["bias"]) == pytest.approx(-0.1500)  # type: ignore[arg-type]
+    assert cal_c["flips"] == 1
+    assert float(cal_c["flip_rate"]) == pytest.approx(0.5000)  # type: ignore[arg-type]
+    for marker in ("0.3500", "-0.1500", "0.5000"):
+        assert marker in text, f"calibration first-use worked example missing {marker!r} in report"
+
 
