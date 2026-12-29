@@ -523,6 +523,7 @@ def test_canned_tmux_status_detach_reattach_handoff_switch_and_clean_exit(
 
     # Attach on a real pty from inside an outer tmux (TMUX set), then detach with Ctrl+] d.
     h.env["TMUX"] = "/tmp/outer-tmux-socket,1,0"
+    h.env["TMUX_PANE"] = str(codex["pane"])
     client = PtyClient(h, "attach", "--name", ws)
     try:
         wait_for(lambda: h.tmux("list-clients").stdout.strip(), what="client attach")
@@ -1017,6 +1018,156 @@ os.replace(tmp, {str(result)!r})
     assert seen == [{"TMUX": False, "TMUX_PANE": False}]
 
 
+def run_pane_command(
+    h: TmuxHarness, tmp_path: Path, session: str, argv: list[str], *, terminal: str
+) -> tuple[int, str]:
+    """Run a CLI command in a real pane and catch any attempt to start an attach client."""
+    assert TMUX is not None
+    attempt = tmp_path / "attach-attempt"
+    shim = tmp_path / "shim"
+    write_executable(
+        shim / "tmux",
+        f"""
+import os, sys
+from pathlib import Path
+if "attach-session" in sys.argv:
+    Path({str(attempt)!r}).touch()
+    sys.exit(86)
+os.execv({TMUX!r}, ["tmux", *sys.argv[1:]])
+""",
+    )
+    ready = tmp_path / "start-command"
+    result = tmp_path / "pane-result.json"
+    runner = tmp_path / "pane-command"
+    write_executable(
+        runner,
+        f"""
+import json, os, pty, subprocess, sys, time
+from pathlib import Path
+env = os.environ.copy()
+env["PATH"] = {str(shim)!r} + os.pathsep + env["PATH"]
+assert env["TMUX"] and env["TMUX_PANE"]
+terminal = {terminal!r}
+stdin = None
+stdout = subprocess.PIPE
+if terminal == "tty":
+    assert os.isatty(0)
+    env.pop("TMUX")
+    env.pop("TMUX_PANE")
+else:
+    stdin = subprocess.PIPE
+    if terminal == "subpty":
+        master, slave = pty.openpty()
+        stdout = slave
+        socket_path, pid, session_id = env["TMUX"].rsplit(",", 2)
+        alias = Path({str(tmp_path / "socket-alias")!r})
+        alias.symlink_to(socket_path)
+        env["TMUX"] = f"{{alias}},{{pid}},{{session_id}}"
+while not Path({str(ready)!r}).exists():
+    time.sleep(0.02)
+try:
+    proc = subprocess.run(
+        [sys.executable, "-m", "portula", *{argv!r}],
+        env=env, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=10,
+    )
+finally:
+    if terminal == "subpty":
+        os.close(slave)
+        os.close(master)
+tmp = Path({str(result.with_suffix(".tmp"))!r})
+tmp.write_text(json.dumps([proc.returncode, proc.stderr]), encoding="utf-8")
+tmp.replace({str(result)!r})
+""",
+    )
+    created = h.tmux(
+        "split-window", "-d", "-t", f"={session}:", "-c", str(h.repo), "--", str(runner)
+    )
+    assert created.returncode == 0, created.stderr
+
+    def geometry() -> str:
+        proc = h.tmux(
+            "list-windows", "-t", f"={session}", "-F", "#{window_id} #{window_height}"
+        )
+        assert proc.returncode == 0 and proc.stdout.strip(), proc.stderr
+        return proc.stdout
+
+    clients = h.tmux("list-clients", "-F", "#{client_tty} #{session_name}")
+    assert clients.returncode == 0, clients.stderr
+    before = geometry()
+    ready.touch()
+    wait_for(result.exists, what=f"{argv[0]} to finish inside {session}")
+    code, error = json.loads(result.read_text(encoding="utf-8"))
+    assert not attempt.exists(), f"{argv[0]} attempted attach-session: {error}"
+    assert h.tmux("list-clients", "-F", "#{client_tty} #{session_name}").stdout == clients.stdout
+    assert geometry() == before
+    return code, error
+
+
+@requires_tmux
+@pytest.mark.parametrize("terminal", ["tty", "pipes", "subpty"])
+@pytest.mark.parametrize("action", ["coord", "attach"])
+def test_refuses_attaching_a_session_to_itself(
+    harness: TmuxHarness, tmp_path: Path, action: str, terminal: str
+) -> None:
+    h = harness
+    code, _, err = h.cli("coord", "--host", "codex", "--no-attach")
+    assert code == 0, err
+    h.wait_for_launch("codex")
+
+    code, err = run_pane_command(h, tmp_path, "portula-portfolio", [action], terminal=terminal)
+    assert code == 1, err
+    assert f"{action}: " in err and "baton 'portfolio'" in err and "'portula-portfolio'" in err
+
+
+@requires_tmux
+@pytest.mark.parametrize("argv", [["coord", "--no-attach"], ["attach", "--print-command"]])
+def test_can_request_an_attach_plan_inside_its_session(
+    harness: TmuxHarness, tmp_path: Path, argv: list[str]
+) -> None:
+    h = harness
+    code, _, err = h.cli("coord", "--host", "codex", "--no-attach")
+    assert code == 0, err
+    h.wait_for_launch("codex")
+
+    code, err = run_pane_command(h, tmp_path, "portula-portfolio", argv, terminal="pipes")
+    assert code == 0, err
+
+
+@requires_tmux
+@pytest.mark.parametrize("chain", [("b",), ("b", "c")])
+def test_refuses_attachment_that_would_close_a_session_cycle(
+    harness: TmuxHarness, tmp_path: Path, chain: tuple[str, ...]
+) -> None:
+    h = harness
+    for name, host in zip(("a", *chain), ("codex", "agy", "claude"), strict=False):
+        code, _, err = h.cli("coord", "--name", name, "--host", host, "--no-attach")
+        assert code == 0, err
+        h.wait_for_launch(host)
+
+    origin = "a"
+    for name in chain:
+        created = h.tmux(
+            "split-window", "-d", "-t", f"=portula-{origin}:", "-c", str(h.repo),
+            "-P", "-F", "#{pane_tty}", "--",
+            sys.executable, "-m", "portula", "attach", "--name", name,
+        )
+        assert created.returncode == 0, created.stderr
+        tty = created.stdout.strip()
+        wait_for(
+            lambda: f"{tty}\tportula-{name}" in h.tmux(
+                "list-clients", "-F", "#{client_tty}\t#{session_name}"
+            ).stdout.splitlines(),
+            what=f"a pane in portula-{origin} to attach to portula-{name}",
+        )
+        origin = name
+
+    code, err = run_pane_command(
+        h, tmp_path, f"portula-{origin}", ["attach", "--name", "a"], terminal="pipes"
+    )
+    assert code == 1, err
+    assert "attach: " in err and "baton 'a'" in err and "'portula-a'" in err and "cycle" in err
+
+
 @requires_tmux
 def test_stale_env_snapshots_of_an_absent_session_are_swept_on_the_next_start(
     harness: TmuxHarness, tmp_path: Path
@@ -1073,10 +1224,6 @@ def test_generated_config_options_are_in_effect_on_the_isolated_server(
     assert option("-sv", "escape-time") == "10"
     assert option("-gwv", "allow-passthrough") == "on"
     assert option("-gv", "prefix") == "C-]"
-    bindings = [line.split() for line in h.tmux("list-keys", "-T", "prefix").stdout.splitlines()]
-    bound_keys = {words[words.index("prefix") + 1] for words in bindings}
-    assert {"C-]", "d"} <= bound_keys
-    assert "C-b" not in bound_keys
 
     # `extended-keys-format` was added in tmux 3.5; 3.4 skips it through `-q`, so there only the
     # generated file can show it. A tmux that knows the option must also report it live.
@@ -1085,6 +1232,71 @@ def test_generated_config_options_are_in_effect_on_the_isolated_server(
     live = h.tmux("show-options", "-sv", "extended-keys-format")
     if live.returncode == 0 and live.stdout.strip():
         assert live.stdout.strip() == "csi-u"
+
+
+@requires_tmux
+def test_only_documented_prefix_keys_are_bound(harness: TmuxHarness) -> None:
+    h = harness
+    code, _, err = h.cli("coord", "--host", "codex", "--no-attach")
+    assert code == 0, err
+    version = h.tmux("display-message", "-p", "#{version}").stdout
+    match = re.match(r"(\d+)\.(\d+)", version)
+    assert match is not None, version
+    expected = {"C-]": "send-prefix", "d": "detach-client"}
+    if tuple(map(int, match.groups())) >= (3, 3):
+        expected["o"] = "display-popup"
+
+    bindings = h.tmux("list-keys", "-T", "prefix")
+    assert bindings.returncode == 0, bindings.stderr
+    keys = {}
+    for line in bindings.stdout.splitlines():
+        words = shlex.split(line)
+        key, command = words[words.index("prefix") + 1:][:2]
+        keys[key] = command
+    assert keys == expected
+
+
+@requires_tmux
+def test_prefix_c_cannot_open_a_window_in_an_attached_client(harness: TmuxHarness) -> None:
+    h = harness
+    client = PtyClient(h, "coord", "--host", "codex")
+    try:
+        client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
+        before = h.tmux("list-windows", "-t", "=portula-portfolio", "-F", "#{window_id}")
+        assert before.returncode == 0 and len(before.stdout.splitlines()) == 1, before.stderr
+        client.send(b"\x1d")
+        wait_for(
+            lambda: h.tmux("list-clients", "-F", "#{client_key_table}").stdout.strip() == "prefix",
+            what="the attached client to enter the prefix table",
+        )
+        client.send(b"c")
+        wait_for(
+            lambda: h.tmux("list-clients", "-F", "#{client_key_table}").stdout.strip() == "root",
+            what="the attached client to process the prefix binding",
+        )
+        after = h.tmux("list-windows", "-t", "=portula-portfolio", "-F", "#{window_id}")
+        assert (after.returncode, after.stdout) == (0, before.stdout)
+        assert h.tmux("detach-client", "-s", "=portula-portfolio").returncode == 0
+        assert client.wait() == 0
+    finally:
+        client.kill()
+
+
+@requires_tmux
+def test_status_bar_mouse_bindings_leave_pane_mouse_support_intact(harness: TmuxHarness) -> None:
+    h = harness
+    code, _, err = h.cli("coord", "--host", "codex", "--no-attach")
+    assert code == 0, err
+    assert h.tmux("show-options", "-gv", "mouse").stdout.strip() == "on"
+    for key in ("WheelUpPane", "MouseDown1Pane"):
+        assert h.tmux("list-keys", "-T", "root", key).returncode == 0, key
+    bindings = h.tmux("list-keys", "-T", "root")
+    assert bindings.returncode == 0, bindings.stderr
+    keys = {line.split(" root ", 1)[1].split()[0] for line in bindings.stdout.splitlines()}
+    assert keys.isdisjoint({
+        "MouseDown3Status", "MouseDown3StatusLeft", "M-MouseDown3Status",
+        "M-MouseDown3StatusLeft", "WheelUpStatus", "WheelDownStatus",
+    })
 
 
 def use_state_folder(h: TmuxHarness, name: str) -> None:
@@ -1164,11 +1376,14 @@ def test_attaching_gives_a_server_that_already_runs_the_org_key(harness: TmuxHar
     # As 0.2.0 configured it.
     h.tmux("unbind-key", "-T", "prefix", "o")
     h.tmux("set-option", "-g", "status-right", " detach: Ctrl+] d ")
+    added = h.tmux("bind-key", "-T", "prefix", "c", "new-window")
+    assert added.returncode == 0, added.stderr
     features = h.tmux("show-options", "-s", "terminal-features").stdout
     client = PtyClient(h, "attach", "--name", "billing")
     try:
         client.wait_for_output("org: Ctrl+] o · detach: Ctrl+] d".encode())
         assert "display-popup" in h.tmux("list-keys", "-T", "prefix", "o").stdout
+        assert h.tmux("list-keys", "-T", "prefix", "c").stdout == ""
         assert h.tmux("show-options", "-s", "terminal-features").stdout == features
         assert_popup_closed(h, client)
     finally:
