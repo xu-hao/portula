@@ -556,12 +556,17 @@ tmux server, never your own:
   with an error naming the file; retry it once the other call has finished.
   Attaching to a session that is already running does not take the lock.
 - **Keys**. The prefix table contains only `Ctrl+] d` to detach, `Ctrl+] Ctrl+]`
-  to send a literal `Ctrl+]`, and, on tmux 3.3 or later, `Ctrl+] o` to open
-  [`portula tui`](#interactive-view-portula-tui) over the coordinator. Press
-  `q` to close it. Without Textual the popup shows `portula org` until you
-  press Enter. Pane mouse support stays enabled. Status-bar right-click and
-  wheel bindings are disabled. Attaching reloads these bindings on a server
-  started by an earlier Portula version.
+  to send a literal `Ctrl+]`, `Ctrl+] o` to toggle
+  [`portula tui`](#interactive-view-portula-tui) in a right-hand split pane (~45%
+  width) while keeping focus in the coordinator chat pane, and `Ctrl+] Left`,
+  `Ctrl+] Right`, and `Ctrl+] ;` to move focus between the panes (mouse clicks
+  also work). Press `q` inside the org pane (or `Ctrl+] o` from either pane) to
+  close it. Without Textual the split pane shows `portula org` until you press
+  Enter. The org pane stays open across `portula handoff` generation switches and
+  closes together with the session on permanent exit or release. Pane mouse
+  support stays enabled. Status-bar right-click and wheel bindings are disabled.
+  Attaching reloads these bindings on a server started by an earlier Portula
+  version.
 - **Nested attachment**. `portula coord` and `portula attach` work from another
   tmux session, including one on the same server. They refuse attachment from
   the destination session or from a session the destination already displays

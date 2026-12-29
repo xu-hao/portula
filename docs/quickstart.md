@@ -112,8 +112,9 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   (`portula org done <node_id> --recursive`).
 
 A top status bar shows `[portula coord] baton:<name> · <role> · <folder> · gen:<N> · <host>`.
-Press `Ctrl+] o` to look at the org chart over the coordinator (`q` closes it), and
-`Ctrl+] d` to detach. Run `portula attach` in any folder to return. `/exit` without a
+Press `Ctrl+] o` to toggle the live org chart in a right-hand split pane
+(`Ctrl+] Left` / `Ctrl+] Right` / `Ctrl+] ;` or mouse clicks switch focus; `q`
+closes it), and `Ctrl+] d` to detach. Run `portula attach` in any folder to return. `/exit` without a
 handoff closes the session and returns you to your shell; `portula attach` resumes
 the baton holder later, in the conversation it was in (see
 [CLI, state, and hooks](cli.md)).

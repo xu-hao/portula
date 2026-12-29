@@ -53,7 +53,9 @@ the baton across handoffs.
 5. **Release when the work is done:** run `portula handoff --release
    --reason "<summary>"` and exit; the pane closes instead of relaunching.
 6. **Answer org-chart requests:** an owner at the coordinator's own terminal can
-   press `Ctrl+] o` to open the live org chart over it (`q` closes it). When
+   press `Ctrl+] o` to toggle the live org chart in a right-hand split pane
+   (`Ctrl+] Left` / `Ctrl+] Right` / `Ctrl+] ;` or mouse clicks move focus; `q`
+   closes it). When
    an owner asks in chat (for example from Claude Mobile, where there is no
    interactive terminal or TUI viewport) to see the running coordinator and
    worker org chart, run `portula org --format mobile` (fenced as `text` so lines

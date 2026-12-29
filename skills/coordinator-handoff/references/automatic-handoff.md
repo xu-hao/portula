@@ -6,7 +6,8 @@ three live coordinators at once, start your coordinator terminal through
 `tmux`: it runs the coordinator TUI inside an isolated tmux server
 (`tmux -L portula-<hash>`) whose top status bar shows
 `[portula coord] baton:<name> · <role> · <folder> · gen:<N> · <host>`. `Ctrl+] o`
-opens the live org chart over the coordinator, and `Ctrl+] d` detaches. Running `claude`, `codex`, or `agy` directly continues to work with
+toggles the live org chart in a right-hand split pane (`Ctrl+] Left` /
+`Ctrl+] Right` / `Ctrl+] ;` or mouse clicks switch focus), and `Ctrl+] d` detaches. Running `claude`, `codex`, or `agy` directly continues to work with
 manual handoffs.
 
 ## Single-baton model and environment

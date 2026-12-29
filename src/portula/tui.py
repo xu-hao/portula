@@ -108,6 +108,22 @@ _ORG_GROWTH = (
 _BATON_GROWTH = (
     (4, 6), (9, 4), (6, 6), (2, 15), (0, 14), (1, 16), (3, 12), (7, 30), (2, 22), (1, 24), (3, 16),
 )
+# Below 80 columns (e.g. a right-hand split pane), shrink these columns in turn to these floors
+# so core columns (STATE..NODE) remain visible and unclipped.
+_ORG_SHRINK = (
+    (7, 6),
+    (1, 7),
+    (6, 10),
+    (4, 4),
+    (0, 6),
+)
+_BATON_SHRINK = (
+    (7, 5),
+    (2, 6),
+    (0, 6),
+    (1, 6),
+    (3, 5),
+)
 _FULL_ROLE_WIDTH = max(map(len, ROLES))
 
 _STATE_STYLES = {
@@ -127,9 +143,19 @@ def _column_widths(
     growth: Sequence[tuple[int, int]],
     viewport_width: int,
     flexible_column: int,
+    shrink: Sequence[tuple[int, int]] = (),
 ) -> list[int]:
-    """Every column's width: above 80 columns each one grows in turn, then the flexible one."""
+    """Every column's width: above 80 columns each grows in turn; below 80 each shrinks to its floor."""
     widths = [compact for _label, compact, _numeric in columns]
+    if viewport_width < _COMPACT_TABLE_WIDTH:
+        deficit = _COMPACT_TABLE_WIDTH - viewport_width
+        for index, floor in shrink:
+            step = min(deficit, max(0, widths[index] - floor))
+            widths[index] -= step
+            deficit -= step
+            if deficit <= 0:
+                break
+        return widths
     extra = max(0, viewport_width - _COMPACT_TABLE_WIDTH)
     for index, cap in growth:
         step = min(extra, max(0, cap - widths[index]))
@@ -749,9 +775,10 @@ def _fitted_widths(
     growth: Sequence[tuple[int, int]],
     row_count: int,
     flexible_column: int,
+    shrink: Sequence[tuple[int, int]] = (),
 ) -> list[int]:
     """Column widths for the table's size, with the flexible one fitted around a scrollbar."""
-    widths = _column_widths(columns, growth, table.size.width, flexible_column)
+    widths = _column_widths(columns, growth, table.size.width, flexible_column, shrink=shrink)
     header_height = table.header_height if table.show_header else 0
     if table.size.width >= _COMPACT_TABLE_WIDTH and row_count + header_height > table.size.height:
         fixed = sum(widths) - widths[flexible_column] + 2 * table.cell_padding * len(widths)
@@ -966,14 +993,14 @@ def build_app(
             yield Footer()
 
         def on_mount(self) -> None:
-            for name, columns, growth, flexible in (
-                ("org", _ORG_COLUMNS, _ORG_GROWTH, _ORG_FLEXIBLE),
-                ("batons", _BATON_COLUMNS, _BATON_GROWTH, _BATON_FLEXIBLE),
+            for name, columns, growth, flexible, shrink in (
+                ("org", _ORG_COLUMNS, _ORG_GROWTH, _ORG_FLEXIBLE, _ORG_SHRINK),
+                ("batons", _BATON_COLUMNS, _BATON_GROWTH, _BATON_FLEXIBLE, _BATON_SHRINK),
             ):
                 table = self.query_one(f"#{name}", RunTable)
                 table.resize_callback = self._render_resized_table
                 table.cell_padding = 1
-                widths = _column_widths(columns, growth, table.size.width, flexible)
+                widths = _column_widths(columns, growth, table.size.width, flexible, shrink=shrink)
                 for (label, _compact, numeric), width in zip(columns, widths):
                     table.add_column(_number_cell(label) if numeric else label, width=width)
             self.action_refresh()
@@ -1150,7 +1177,7 @@ def build_app(
             dead_pids = snapshot.get("dead_pids") or set()
             org_table = self.query_one("#org", DataTable)
             org_widths = _fitted_widths(
-                org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes), _ORG_FLEXIBLE
+                org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes), _ORG_FLEXIBLE, shrink=_ORG_SHRINK
             )
             full_roles = org_widths[_ORG_ROLE_COL] >= _FULL_ROLE_WIDTH
             node_col_width = org_widths[_ORG_NODE_COL]
@@ -1194,7 +1221,7 @@ def build_app(
             self._baton_rows = {str(row["name"]): row for row in batons}
             baton_table = self.query_one("#batons", DataTable)
             baton_widths = _fitted_widths(
-                baton_table, _BATON_COLUMNS, _BATON_GROWTH, len(batons), _BATON_FLEXIBLE
+                baton_table, _BATON_COLUMNS, _BATON_GROWTH, len(batons), _BATON_FLEXIBLE, shrink=_BATON_SHRINK
             )
             full_baton_roles = baton_widths[2] >= _FULL_ROLE_WIDTH
             self._reconcile(
