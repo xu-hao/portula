@@ -13,9 +13,8 @@ single chat and `coordinator-handoff` for low-credit baton transfers), packaged 
 plugin for all three hosts. Its CLI and hooks use the standard library only; the
 interactive `portula tui` view alone uses Textual. It needs Linux and `tmux`. `portula coord`
 requires agroute (`agr`) and howhard (`howhard`) on `PATH`. Portfolio dispatch
-uses their installed skills from a participating project's Git directory. Run
-`gardenia host setup` or follow the [quickstart](quickstart.md). The agrein workflow
-skills are optional.
+uses their installed skills from the project's Git directory. Run `gardenia host setup`
+or follow the [quickstart](quickstart.md). The agrein workflow skills are optional.
 Portula keeps its own SQLite store separate from all companions.
 
 ```{toctree}
@@ -24,7 +23,6 @@ Portula keeps its own SQLite store separate from all companions.
 quickstart
 cli
 baton-protocol
-semantic-projects
 contributing
 changelog
 ```

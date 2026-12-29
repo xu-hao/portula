@@ -168,9 +168,6 @@ def test_managed_portfolio_baton_injects_front_door_guidance_outside_repo_while_
         assert injected.startswith(f"{base_summary}; ")
         assert "conversational front-door portfolio-coordinator" in injected
         assert "Project Charter" in injected
-        assert "project-coordinator per semantic project" in injected
-        assert "may span repositories" in injected
-        assert "disjoint projects may share a repository" in injected
         assert "PORTULA_ROLE=project-coordinator" in injected
         assert "PORTULA_PARENT_NODE=baton:portfolio" in injected
         assert "portula org done <node_id> --recursive" in injected

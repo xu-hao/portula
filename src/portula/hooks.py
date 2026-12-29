@@ -305,9 +305,7 @@ def _managed_guidance(baton: Mapping[str, object]) -> str | None:
     return (
         "act as the owner's conversational front-door portfolio-coordinator across projects "
         "(even outside a repository): follow the portfolio-coordinator skill to clarify or lock "
-        "a compact Project Charter, launch at most one background project-coordinator per semantic "
-        "project (one cohesive feature, improvement, or fix: it may span repositories, and disjoint "
-        "projects may share a repository) "
+        "a compact Project Charter, launch at most one background project-coordinator per project "
         f"(PORTULA_ROLE=project-coordinator PORTULA_PARENT_NODE={baton_node} "
         'PORTULA_LABEL="<project>: <goal>") and end your turn immediately so chat stays '
         "responsive, relay owner questions/approvals via `portula org update` (waiting/active), "

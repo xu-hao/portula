@@ -49,7 +49,18 @@ at any time.
 
 A project is one cohesive feature, improvement, or fix, not a repository: it can span
 repositories, and one repository can host several disjoint projects at once. See
-[semantic projects](docs/semantic-projects.md).
+[Project Charter and relay patterns](skills/portfolio-coordinator/references/project-charter-and-relay.md).
+
+**Coordinators Coordinate (No Long Work Inline):** `portfolio-coordinator`,
+`project-coordinator`, and `epic-coordinator` keep coordination and communication
+fast and unblocked. They may do short, 1-turn coordination work inline:
+charter/scope intake, quick read-only checks, tracker/DAG upkeep, routing, Q&A
+relay, and org-chart hygiene. They must never do long or multi-turn work inline.
+All such work, including multi-file research, architecture/design specifications,
+technical reports, implementation, bug fixes, and reviews, must be delegated to
+background child coordinators (`project-coordinator` / `epic-coordinator`) or
+dedicated `leaf-worker` / `reviewer` sessions. Child coordinators follow the same
+rule and delegate execution so communication stays available.
 
 Pass `--host` or `--prompt` when you want to pin the starting host or seed an opening
 instruction, and switch hosts cleanly inside the coordinator with `portula handoff`:
@@ -87,7 +98,6 @@ import state from [portula 0.1.0](docs/cli.md#state-from-portula-010) or
 - [Quickstart](docs/quickstart.md)
 - [CLI, state, and hooks](docs/cli.md)
 - [How the baton protocol keeps one coordinator](docs/baton-protocol.md)
-- [Semantic projects: how work is split among project coordinators](docs/semantic-projects.md)
 - [Contributing](docs/contributing.md)
 - [Changelog](CHANGELOG.md)
 

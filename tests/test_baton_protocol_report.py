@@ -13,9 +13,9 @@ REPORT = Path(__file__).resolve().parents[1] / "docs" / "baton-protocol.md"
 PROJECT = "project-coordinator"
 
 
-def table(header: str, report: Path = REPORT) -> list[list[str]]:
+def table(header: str) -> list[list[str]]:
     """The rows below the table header that starts with *header*, without code marks."""
-    lines = iter(report.read_text(encoding="utf-8").splitlines())
+    lines = iter(REPORT.read_text(encoding="utf-8").splitlines())
     next(line for line in lines if line.startswith(f"| {header} |"))
     next(lines)
     rows = []

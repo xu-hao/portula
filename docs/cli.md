@@ -81,7 +81,18 @@ projects can run side by side in one repository, and one project can span severa
 with each worker routed and gated in the repository it edits.
 The `portfolio-coordinator` skill applies these rules; the store records no scope or
 repository for a project and does not enforce them. See
-[semantic projects](semantic-projects.md).
+[Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
+
+**Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):** skip
+`epic-coordinator` when a semantic project consists of a single flat epic or <= 5
+standalone/leaf tickets (no nested sub-epics); spawning a 1:1 middleman adds a routing and
+communication hop with zero decomposition benefit, so `project-coordinator` runs that flat
+DAG and dispatches `leaf-worker` and `reviewer` directly. Spawn `epic-coordinator`s when
+a semantic project spans >= 2 concurrent epics / sub-epics (or a large multi-wave epic with
+> 5 tickets / nested sub-epics), with each owning one epic's internal parent/child links,
+dependency DAG, and worker/review loop while `project-coordinator` coordinates across
+epics, cross-repo dependencies, and milestone readiness. As above, the skill applies this
+policy; the store does not enforce it.
 
 Most owners need one baton, the global `portfolio`, and let that coordinator delegate
 project and epic coordinators as ordinary agent sessions. Start another baton only for a

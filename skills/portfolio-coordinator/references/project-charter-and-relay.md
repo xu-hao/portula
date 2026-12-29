@@ -7,13 +7,22 @@ This reference pairs with [portfolio-coordinator](../SKILL.md) and
 
 ## 1. Clarify-or-go intake and Project Charter template
 
-Always run a fast read-only check of every repository the request touches
-(`README.md`, `AGENTS.md` / `CLAUDE.md`, `git status` / recent commits, open
-tracker issues and PRs) plus `portula org --json` before speaking.
+Start with a short, 1-turn read-only intake check of known repository/tracker
+context (`README.md`, `AGENTS.md` / `CLAUDE.md`, `git status` / recent commits,
+open issues/PRs) plus `portula org --json`. Reuse known facts; delegate any
+multi-file research or investigation requiring multiple turns to a background
+session and use its findings to finish intake.
 
 A project is one cohesive feature, improvement, or fix, not a repository. The
 rows below run in order against the same portfolio, with two repositories,
 `billing-api` and `sdk`.
+
+Live projects include active, waiting, and paused projects, and their scopes must
+be disjoint. A paused project retains ownership even though its session subtree
+is marked done. Before widening a charter, check every other live charter for
+overlap. Transfer scope and tickets by recording the narrowed donor charter
+before widening the recipient; for a merge, stop the superseded project and
+record the transfer. Merely pausing a project never frees its scope.
 
 | Owner prompt | Intake behavior |
 | --- | --- |
@@ -22,7 +31,7 @@ rows below run in order against the same portfolio, with two repositories,
 | Overlaps a running project (*"also add `Retry-After` jitter tests to `sdk`"*) | Same retry behavior, so do **not** spawn a second `project-coordinator`; amend `retry-headers`' charter in the portfolio registry and forward the addition to its running coordinator. |
 | Disjoint work in a busy repository (*"add cursor pagination to `sdk`'s list calls"*) | No shared ticket or behavior with `retry-headers`: launch a second coordinator, `sdk-pagination`, in `sdk`. Each ticket gets its own worktree. |
 | One change across repositories (*"carry a trace ID from `sdk` requests into `billing-api`'s logs"*) | One cohesive feature: launch a single `request-tracing` coordinator that owns the work in both repositories. |
-| Straddles two projects (*"resume a list cursor after a retried call"*) | Overlaps both `retry-headers` and `sdk-pagination`: ask the owner which one takes it, or whether to merge them. Launch nothing meanwhile. |
+| Straddles two projects (*"resume a list cursor after a retried call"*) | Overlaps both `retry-headers` and `sdk-pagination`: ask the owner to merge the projects or define disjoint scopes and ticket ownership. Stop the superseded project for a merge, or narrow the donor before widening the recipient; pausing alone does not resolve overlap. Launch and forward nothing meanwhile. |
 
 ### Compact Project Charter format
 
@@ -48,6 +57,29 @@ Project scope: <behavior and tickets this project owns> (confine all edits, work
 Repositories: <repo-dir>[, <repo-dir> …]
 Parent baton node: baton:<baton-name>
 Project node ID: <project_node_id> (if unknown, resolve with `portula org --json` before dispatch)
+
+### Coordinators Coordinate (No Long Work Inline)
+- portfolio-coordinator, project-coordinator, and epic-coordinator exist to keep coordination
+  and communication fast and unblocked. Only short, 1-turn coordination work stays inline:
+  charter/scope intake, quick read-only checks, tracker/DAG upkeep, routing, Q&A relay,
+  and org-chart hygiene. Never perform long or multi-turn work inline.
+- All long or multi-turn work MUST be delegated to background child coordinators
+  (project-coordinator / epic-coordinator) or dedicated leaf-worker / reviewer sessions.
+  This includes multi-file research, architecture/design specifications, technical reports,
+  implementation, bug fixes, and reviews. Child coordinators delegate execution too.
+- End the turn after dispatch. If nested delegation is unavailable, return a self-contained
+  brief to the parent for routed dispatch; do not take the long work inline.
+
+### Proportional epic-coordinator Rule (No 1:1 Pass-Through Wrapper)
+- **Skip `epic-coordinator`** when this project is a single flat epic or <= 5 standalone/leaf
+  tickets (no nested sub-epics): spawning a single 1:1 `epic-coordinator` middleman adds an
+  extra routing/communication hop with zero decomposition benefit, so run that flat DAG and
+  dispatch `leaf-worker` and `reviewer` directly.
+- **Spawn `epic-coordinator`s** when this project spans >= 2 concurrent epics / sub-epics
+  (or a large multi-wave epic with > 5 tickets / nested sub-epics): each `epic-coordinator`
+  owns one epic's internal parent/child links, dependency DAG, and worker/review loop while
+  `project-coordinator` coordinates across epics, cross-repo dependencies, and milestone
+  readiness.
 
 ### Tickets, worker routing and gates
 - One worktree per ticket. Assign the ticket before starting and name <project> in the claim
@@ -96,11 +128,13 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 - Live-approval gates: pause and escalate before any release, package upload, or live/production mutation.
 
 ### Operating Contract
-1. Drive autonomously from intake through implementation, verification, review, and landing until **Done when** is met.
+1. Coordinate autonomously until **Done when** is met: maintain tickets and dispatch
+   background sessions for research, design, implementation, verification, review, and
+   landing under each repository's rules. Apply the delegation rule above at every layer.
 2. Emit no periodic status noise. Return or wake `portfolio-coordinator` ONLY when:
    - an unsettled product/UX/policy ruling cannot be derived from the charter or repository;
    - an operation requires per-operation live owner approval;
-   - a bug or prerequisite falls inside another running project's scope, or otherwise
+   - a bug or prerequisite falls inside another live project's scope (active, waiting, or paused), or otherwise
      outside this charter (including an unlisted repository);
    - an unrecoverable external blocker halts progress; or
    - the Project Charter is complete (summarize landed PRs/commits and any follow-up notes).
@@ -196,7 +230,8 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
 
 `usage-billing`'s `project-coordinator` discovers that `sdk` strips an
 idempotency header that its billing calls need. Header handling on retries
-belongs to the running `retry-headers` project.
+belongs to the live `retry-headers` project, which may be active, waiting, or
+paused.
 
 1. Keep `usage-billing` inside its charter: it does not patch `sdk` (mark its
    node `waiting` with `--label "usage-billing: waiting on retry-headers"` if
@@ -205,11 +240,14 @@ belongs to the running `retry-headers` project.
 
    | Owner of the prerequisite | Action |
    | --- | --- |
-   | A running project (`retry-headers` here) | Send the reproduction and required contract to its existing `project-coordinator`. |
+   | An active or waiting project (`retry-headers` here) | Send the reproduction and required contract to its existing `project-coordinator`; preserve any pending owner-approval gate. |
+   | A paused project | Resume that same project from its saved charter and state, then relay the need; never launch a competing owner. Preserve any pending owner-approval gate. Ask the owner before resuming if the pause reflects an unsettled scope or priority decision. |
    | Nobody, and it is part of `usage-billing`'s feature | Amend that charter to add the `sdk` scope and repository, and tell its coordinator, which routes the `sdk` worker inside `sdk`. |
    | Nobody, and it is separate work | Launch one background `project-coordinator` with a focused charter. |
 
-   Ask the owner first only if the change carries an unsettled breaking or
+   Before widening or creating a charter, check all live charters, including
+   paused ones, for overlap; resolve any overlap using the intake rules. Ask the
+   owner first only if scope or priority is unsettled, including a breaking or
    policy choice.
 3. Record `usage-billing -> retry-headers` in the portfolio registry. When the
    fix lands, forward the commit/PR/version to `usage-billing`'s
@@ -241,7 +279,7 @@ portula org done <node_id> --recursive --label "usage-billing: stopped by owner"
 
 # Graceful pause ("Pause usage-billing"):
 # 1. Stop starting new items; let a running safe landing gate finish or detach external CI.
-# 2. Save resumable ticket comments + portfolio registry pointer.
+# 2. Save resumable ticket comments + portfolio registry pointer; retain charter ownership.
 # 3. Finish the active/waiting org subtree while keeping the paused charter resumable:
 portula org done <node_id> --recursive --label "usage-billing: paused (resumable)"
 ```

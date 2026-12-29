@@ -21,6 +21,40 @@ owner's single conversational front door across every project: keep one
 responsive chat prompt open while background `project-coordinator` sessions
 execute project work concurrently.
 
+## Coordinators Coordinate (No Long Work Inline)
+
+`portfolio-coordinator`, `project-coordinator`, and `epic-coordinator` exist to
+keep coordination and communication fast and unblocked. They may perform only
+short, 1-turn coordination work inline: charter/scope intake, quick read-only
+checks, tracker/DAG upkeep (the dependency graph between tickets), routing,
+Q&A relay, and org-chart hygiene. They must never do long or multi-turn work
+inline.
+
+**All long or multi-turn work MUST be delegated** to background child
+coordinators (`project-coordinator` / `epic-coordinator`) or dedicated
+`leaf-worker` / `reviewer` sessions. This includes multi-file research,
+architecture/design specifications, technical reports, implementation, bug
+fixes, and reviews. Child coordinators follow the same rule and delegate the
+execution. After dispatch, end the turn so coordination and communication stay
+available. If the host restricts nested delegation, return the self-contained
+brief to the parent for routed dispatch; do not absorb the work inline.
+
+## Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper)
+
+Use `epic-coordinator` only when it removes coordination load rather than adding
+a pass-through hop:
+
+- **Skip `epic-coordinator`** when a semantic project consists of **a single
+  flat epic or <= 5 standalone/leaf tickets** (no nested sub-epics): spawning a
+  single 1:1 `epic-coordinator` middleman adds an extra routing/communication
+  hop with zero decomposition benefit, so `project-coordinator` runs that flat
+  DAG and dispatches `leaf-worker` and `reviewer` directly.
+- **Spawn `epic-coordinator`s** when a semantic project spans **>= 2 concurrent
+  epics / sub-epics** (or a large multi-wave epic with **> 5 tickets** / nested
+  sub-epics): each `epic-coordinator` owns one epic's internal parent/child
+  links, dependency DAG, and worker/review loop while `project-coordinator`
+  coordinates across epics, cross-repo dependencies, and milestone readiness.
+
 ## What a project is
 
 A **project** is one semantically cohesive piece of work: a feature, improvement,
@@ -39,14 +73,22 @@ Two pieces of work **overlap** when they share a ticket or would change the same
 behavior or contract. Overlapping work belongs to one project; disjoint work can
 be separate projects, even in one repository. If you cannot tell, ask the owner
 whether to fold the request into the existing project or keep it separate.
+Live projects include active, waiting, and paused projects; their scopes must
+remain disjoint. Pausing retains ownership even though org cleanup marks the
+session subtree done. Widen a charter only after checking every other live
+charter for overlap. If scope moves, record the narrowed donor charter and ticket
+ownership before widening the recipient; a merge stops the superseded project
+and records the transfer. Pausing alone never frees scope.
 
 ## 1. Clarify-or-go Project Charter intake
 
-Before replying to a new project request, **silently skim every repository it
-touches and their live trackers and open pull requests first** (`README.md`,
-`AGENTS.md` or `CLAUDE.md` when present, recent commits, open issues/PRs, plus
-`portula org --json` and your portfolio registry) so you never re-ask facts the
-repositories already answer.
+Before replying to a new project request, make a **short, 1-turn read-only
+intake check** of the known repository/tracker context (`README.md`, `AGENTS.md`
+or `CLAUDE.md` when present, recent commits, open issues/PRs, plus
+`portula org --json` and your portfolio registry). Reuse known facts. If intake
+requires multi-file research or multiple turns, delegate that investigation to
+a background session and keep the owner's prompt free; use its findings to
+finish the charter.
 
 - **Broad or ambiguous request** (for example, *"let's work on `billing-api` —
   ship usage billing"*): ask only genuine unsettled product, scope, or policy
@@ -74,7 +116,9 @@ Enforce **at most one active `project-coordinator` per semantic project**:
      tickets.
    - **Overlaps a paused project:** resume that project.
    - **Overlaps two or more projects:** launch and forward nothing yet; ask the
-     owner which project takes it, or pause one and widen the other's charter.
+     owner to merge the projects or define disjoint scopes and ticket ownership.
+     Stop the superseded project for a merge, or narrow the donor before widening
+     the recipient. Merely pausing one project does not resolve the overlap.
    - **Disjoint:** launch a new coordinator, including in a repository where
      another project is already running when the owner starts a separate
      initiative or ticket there. Disjoint charter scopes, a separate worktree per
@@ -133,11 +177,32 @@ history, make every launch brief self-contained:
 - **Ticket ownership:** give each ticket its own worktree and assign it before
   starting; leave a ticket assigned to someone else alone. Several coordinators
   may act as the same tracker account, so name `<project>` in the claim comment.
-- **Autonomous execution:** drive `<project>` toward the charter's **Done when**
-  criteria autonomously—breaking down tickets/epics, running checks, reviewing,
-  and landing according to each repository's contributor rules (automatically
-  using the installed `agroute` and `howhard` skills for worker routing and
-  optional `agrein` workflow skills when available).
+- **Coordinators Coordinate (No Long Work Inline):** `portfolio-coordinator`,
+  `project-coordinator`, and `epic-coordinator` keep coordination and communication
+  fast and unblocked. Only short, 1-turn coordination work stays inline:
+  charter/scope intake, quick read-only checks, tracker/DAG upkeep, routing,
+  Q&A relay, and org-chart hygiene. Never do long or multi-turn work inline.
+  Delegate all such work, including multi-file research, architecture/design
+  specifications, technical reports, implementation, bug fixes, and reviews, to
+  background child coordinators (`project-coordinator` / `epic-coordinator`) or
+  dedicated `leaf-worker` / `reviewer` sessions. Child coordinators delegate
+  execution too; if nested delegation is unavailable, return the brief to the
+  parent for dispatch.
+- **Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):**
+  - Skip `epic-coordinator` when the project is a single flat epic or <= 5
+    standalone/leaf tickets (no nested sub-epics): run that flat DAG and
+    dispatch `leaf-worker` and `reviewer` directly instead of adding a 1:1
+    middleman hop.
+  - Spawn `epic-coordinator`s when the project spans >= 2 concurrent epics /
+    sub-epics (or a large multi-wave epic with > 5 tickets / nested sub-epics):
+    each owns one epic's internal parent/child links, dependency DAG, and
+    worker/review loop while `project-coordinator` coordinates across epics,
+    cross-repo dependencies, and milestone readiness.
+- **Autonomous coordination:** drive `<project>` toward the charter's **Done when**
+  criteria autonomously by maintaining tickets/epics and dispatching execution,
+  verification, review, and landing to background workers according to each
+  repository's contributor rules (using the installed `agroute` and `howhard`
+  skills for worker routing and optional `agrein` workflow skills when available).
 - **Route and gate where the worker edits:** give each worker one repository.
   `cd` into that `<repo-dir>` before `agr candidates` → `howhard` → `agr plan`,
   run that repository's gates there, and close the route and record its outcome
@@ -181,7 +246,7 @@ history, make every launch brief self-contained:
   to `portfolio-coordinator` **only** on:
   1. an unsettled product or policy decision not covered by the charter;
   2. an operation requiring explicit per-operation live owner approval;
-  3. a bug or prerequisite inside another running project's scope, or otherwise
+  3. a bug or prerequisite inside another live project's scope (active, waiting, or paused), or otherwise
      outside `<project>`'s charter (including an unlisted repository);
   4. an unrecoverable external blocker (missing credentials, service outage); or
   5. charter completion (with landed PR/commit summary and any residual notes).
@@ -201,17 +266,24 @@ history, make every launch brief self-contained:
      and forward/resume the `project-coordinator` in the background (`agr send`
      or a native subagent message), ending your turn immediately.
 - **Cross-project bugs & dependencies:** `<project-A>` does not take on an
-  unexpected prerequisite that another running project owns or that its own
+  unexpected prerequisite that another live project owns (active, waiting, or
+  paused) or that its own
   charter does not cover; it wakes you. Sharing a repository changes nothing.
   - **`<project-B>` owns it:** record the dependency edge (`<project-A>` waiting
     on `<project-B>`), send the need to `<project-B>`'s existing
-    `project-coordinator`, and resume `<project-A>` once `<project-B>` lands it.
+    `project-coordinator` if active or waiting. If paused, resume that same
+    project from its saved charter and state before relaying the need; never
+    launch a competing owner. Preserve any pending owner-approval gate, and ask
+    the owner before resuming if the pause reflects an unsettled scope or priority
+    decision. Resume `<project-A>` once `<project-B>` lands the prerequisite.
   - **Nobody owns it, and it is part of `<project-A>`'s feature or fix:** amend
     that charter (for example, add the repository) and tell its coordinator.
   - **Nobody owns it, and it is separate work:** launch a single
     `project-coordinator` for it and record the edge as above.
 
-  Ask the owner first only if scope or priority is unsettled.
+  Before widening or creating a charter, check all live charters, including
+  paused ones, for overlap. Ask the owner first only if scope or priority is
+  unsettled; resolve overlaps using the intake rules before dispatch.
 - **On completion or stop**, return to the checkout that planned each route and
   record the truthful route outcome and measured usage with `howhard` and
   `agr close` per both skills alongside org cleanup. Never count an interruption
@@ -243,7 +315,8 @@ project, ask which project (or all of them) before interrupting anything.
   1. Stop starting new items in `<project>`; let an already-running safe landing
      gate finish or detach external CI/gate jobs cleanly.
   2. Record resumable state on the owning ticket(s) and in the portfolio
-     registry (`paused`, with branch/PR/next-step pointers).
+     registry (`paused`, with branch/PR/next-step pointers). The paused project
+     retains its charter scope and ownership until an explicit transfer or stop.
   3. Close `<project>`'s non-baton org-chart subtree via:
      `portula org done <node_id> --recursive --label "<project>: paused (resumable)"`
      so *"resume `<project>`"* restarts cleanly without re-interviewing the
