@@ -65,9 +65,11 @@ or fix with one goal and one set of completion criteria. It is not a repository:
   tickets.
 
 Name each project with a short, unique slug for its intent (`usage-billing`,
-`retry-headers`), not for its repository. The slug forms the `project:<project>`
-org-node ID, and registering an existing ID again updates that row instead of
-adding a second one.
+`retry-headers`), not for its repository. Record that slug directly in the
+first-class `project` column of the project's `org_nodes` row, alongside its
+display label. Explicitly registered project nodes use `project:<project>` as
+their ID; registering an existing ID again updates that row instead of adding
+a second one.
 
 Two pieces of work **overlap** when they share a ticket or would change the same
 behavior or contract. Overlapping work belongs to one project; disjoint work can
@@ -140,16 +142,18 @@ Enforce **at most one active `project-coordinator` per semantic project**:
      `invoke_subagent` with the plan's exact `invocation.parameters`.
      Native tools accept no shell `env` map, so this launch sets no `PORTULA_*`
      variables on the native session. Before planning, put `Role: project-coordinator`,
-     `Project scope: <scope and tickets>`, `Repositories: <repo-dir>, …` and
-     `Parent baton node: baton:<baton-name>` in the brief. As portfolio
-     coordinator, record the project node yourself.
+     `Project: <project>`, `Project scope: <scope and tickets>`,
+     `Repositories: <repo-dir>, …` and `Parent baton node: baton:<baton-name>`
+     in the brief. As portfolio coordinator, record the project node yourself.
      - Codex hooks share the parent's `session_id`. Register the child explicitly
-       with `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
+       with `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
      - On Claude Code and Antigravity, `portula hook session-start` registers the
        tracked subagent under the parent baton in `org_nodes`. Refine it with
-       `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`.
-       If no separate subagent hook fired, use `portula org register` instead.
+       `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`.
+       If no separate subagent hook fired, use
+       `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --project "<project>" --label "<project>: <goal>"`.
    - For `execution_mode == "cli"`, export `PORTULA_ROLE=project-coordinator`,
+     `PORTULA_PROJECT="<project>"`,
      `PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"` and
      `PORTULA_LABEL="<project>: <goal>"` in the same background command that runs
      `agr exec`. The child CLI's `portula hook session-start` receives them and
@@ -161,6 +165,9 @@ Enforce **at most one active `project-coordinator` per semantic project**:
    - Only if the owner explicitly requests a dedicated tmux pane with independent
      cross-host handoffs, use a child baton instead of background delegation
      via `(cd <launch-repo-dir> && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}" --no-attach)`.
+     New baton panes strip the caller's `PORTULA_PROJECT`, `PORTULA_PARENT_NODE`
+     and `PORTULA_LABEL`. The baton starts unassigned; to tag it before dispatch,
+     run `portula org update baton:<project> --project "<project>"`.
 4. **End your turn immediately** after confirming the launch in 1–3 lines so the
    owner's chat prompt stays free for other projects and questions. Do not block
    the turn polling a running project.
@@ -215,17 +222,34 @@ history, make every launch brief self-contained:
   If the project row is missing or ambiguous, resolve it with the portfolio
   coordinator before launching workers. Never reuse the project coordinator's
   role or its baton parent for a worker.
+  - Confirm that the project coordinator's row carries `project=<project>`.
+    New `epic-coordinator`, `leaf-worker` and `reviewer` rows attached under
+    `<project_node_id>` automatically inherit its project, and their children
+    inherit in turn. Omit redundant `PORTULA_PROJECT` / `--project` assignments
+    unless overriding membership. An unassigned worker also inherits when
+    reparented; existing assignments persist, and changing the coordinator's
+    project does not retag its existing descendants.
   - For CLI workers, export `PORTULA_ROLE="<sub-worker-role>"` (choose
     `epic-coordinator`, `leaf-worker` or `reviewer`), `PORTULA_PARENT_NODE="<project_node_id>"`
     and `PORTULA_LABEL="<sub-worker-task>"` in the command wrapping `agr exec`.
+  - A nested CLI subprocess may passively inherit `PORTULA_ROLE`,
+    `PORTULA_PARENT_NODE` and `PORTULA_LABEL`. When its claimed parent and role
+    match the nearest live tracked non-baton ancestor's own assignment, the
+    session-start hook repairs the leak using `/proc` ancestry: it attaches
+    the child under that ancestor as `leaf-worker` and clears the inherited
+    label. It preserves a valid `PORTULA_PROJECT` distinct from the ancestor's
+    current project; an unset, invalid or matching value inherits that current
+    project, including `null`. An explicit child delegation naming the ancestor
+    itself as `PORTULA_PARENT_NODE` keeps its requested role, label and project.
   - Native workers (`Agent`, `swarm`, `invoke_subagent`, `spawn_agent`) inherit
     the parent process environment. The tools accept no per-call `env` map.
     On Claude Code and Antigravity, when the hook identifies the live delegated
     CLI parent, it ignores that parent's inherited role, parent node and label
-    and attaches the worker under `<project_node_id>`. Refine the row with
+    along with `PORTULA_PROJECT`, and attaches the worker under `<project_node_id>`
+    with the parent's stored project. Refine the row with
     `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
-    Repeat hooks with only inherited values preserve these edits and any
-    explicit reparenting. If the host omits parent identity, verify the row
+    Repeat hooks with only inherited values preserve these edits, the recorded
+    project and any explicit reparenting. If the host omits parent identity, verify the row
     with `portula org --json` and correct its parent or register it if missing.
   - For a native Claude Code project (`claude:<portfolio_sid>:<proj_agent_id>`),
     worker hooks report the root `session_id` and the worker's `agent_id` without
@@ -293,7 +317,17 @@ history, make every launch brief self-contained:
   outcome concisely. Answer *"what's running?"* or org-chart requests on demand
   with `portula org --format mobile` (fenced as `text` for narrow phone screens
   such as Claude Mobile), `markdown`, or `mermaid` (plus `--all` when history is
-  requested), or point terminal users to `Ctrl+] o` / `portula tui`.
+  requested). For one project, use `portula org --project <project>` (combinable
+  with those formats and `--all`); matching rows keep their connecting ancestors.
+  In `Ctrl+] o` / `portula tui`, press `p` to select a project filter.
+- **Project diagnostics & tag hygiene:** use `portula org events --project <project>`
+  to inspect the causal ledger, including lineage-repair provenance, and
+  `portula org audit --project <project>` for a read-only summary of structure,
+  cost and calibration residuals, including stale dead-PID rows. Inspection
+  does not change the store or retire workers. Correct membership with
+  `portula org update <node_id> --project "<project>"`, or remove an unwanted tag
+  with `portula org update <node_id> --clear-project`. Clearing leaves the row
+  unassigned; a later registration, helper hook or reparent can inherit again.
 
 ## 5. Stop vs. pause a project from chat
 

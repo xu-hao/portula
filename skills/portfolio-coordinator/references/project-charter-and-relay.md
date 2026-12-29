@@ -91,18 +91,33 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 - Across repositories, land a prerequisite before the change that needs it.
 
 ### Worker registration
-- Whether launched natively or by CLI, confirm your project row exists before dispatch.
+- Whether launched natively or by CLI, confirm your project row exists and carries
+  `project=<project>` in its first-class `org_nodes.project` field before dispatch.
   If missing or ambiguous, resolve it with the portfolio coordinator first.
 - Give each worker its own role (epic-coordinator, leaf-worker or reviewer).
   Never pass your project-coordinator role or the baton parent to a worker.
+- New epic-coordinator, leaf-worker and reviewer rows attached under `<project_node_id>`
+  inherit its project automatically; their children inherit in turn. Omit redundant
+  `PORTULA_PROJECT` / `--project` unless overriding membership. Reparenting an unassigned
+  worker also inherits the new parent's project. Existing assignments persist;
+  changing your project's tag does not retag existing descendants.
 - For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`, `PORTULA_PARENT_NODE="<project_node_id>"`
   and `PORTULA_LABEL="<sub-worker-task>"` in the command wrapping `agr exec`.
+- For a nested CLI subprocess passively inheriting `PORTULA_ROLE`, `PORTULA_PARENT_NODE`
+  and `PORTULA_LABEL`, the session-start hook uses `/proc` ancestry to find the nearest
+  live tracked non-baton ancestor. When the claimed parent and role match that ancestor's
+  own assignment, it repairs the leak: the child attaches under the ancestor as
+  `leaf-worker` and its inherited label is cleared. A valid `PORTULA_PROJECT` distinct
+  from the ancestor's current project is preserved; unset, invalid or matching values
+  inherit the current parent project, including `null`. Explicitly naming the ancestor
+  itself as `PORTULA_PARENT_NODE` keeps the child's requested role, label and project.
 - Native workers (`Agent`, `swarm`, `invoke_subagent`, `spawn_agent`) inherit the parent process
   environment. These tools take no per-call `env` map. When the Claude Code or Antigravity
   hook identifies the live delegated CLI parent, it ignores inherited `PORTULA_PARENT_NODE`,
-  `PORTULA_ROLE` and `PORTULA_LABEL` and places the worker under `<project_node_id>`.
+  `PORTULA_ROLE`, `PORTULA_LABEL` and `PORTULA_PROJECT` and places the worker under
+  `<project_node_id>` with the parent's stored project.
   Run `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
-  Repeat hooks with only inherited values preserve the role, label and any updated parent.
+  Repeat hooks with only inherited values preserve the role, label, project and any updated parent.
   If the host omits parent identity, inspect `portula org --json` and repair the parent with
   `--parent "<project_node_id>"` or register a missing row.
 - For a native Claude Code project (`claude:<portfolio_sid>:<proj_agent_id>`),
@@ -174,13 +189,14 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
   Native tools accept no shell `env` map, so the launch sets no `PORTULA_*`
   variables on the native session. The brief carries the role, project scope,
   repositories and parent baton. The portfolio coordinator records the project
-  row and uses native messages for replies.
+  row with `project=<project>` in its first-class `project` column and uses
+  native messages for replies.
   - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
-    `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
+    `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
   - On Claude Code and Antigravity, `portula hook session-start` registers the
     tracked subagent under the parent baton in `org_nodes`. The portfolio coordinator
-    runs `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`.
-    If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --label "<project>: <goal>"`.
+    runs `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`.
+    If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --project "<project>" --label "<project>: <goal>"`.
 - **`execution_mode == "cli"`** Run the planned `agr exec` asynchronously inside
   `<launch-repo-dir>`. In the same background command, export the following variables
   before executing the plan so the child CLI's `portula hook session-start`
@@ -189,6 +205,7 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
 
   ```sh
   export PORTULA_ROLE=project-coordinator
+  export PORTULA_PROJECT="<project>"
   export PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"
   export PORTULA_LABEL="<project>: <goal>"
   ```
@@ -201,8 +218,38 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
     "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` (so `start_dir` records
     `<launch-repo-dir>`) only when the owner explicitly wants a separate child
     tmux pane with its own independent cross-host baton handoffs.
+  - `portula coord --name <project>` strips the caller's `PORTULA_PROJECT`,
+    `PORTULA_PARENT_NODE` and `PORTULA_LABEL` from new baton panes. The baton
+    starts unassigned; run `portula org update baton:<project> --project "<project>"`
+    before dispatching children that should inherit its project.
 
 ## 4. Bubble-up Q&A, cross-project relay, and pause/stop hygiene
+
+### Project inspection and ledger diagnostics
+
+Use the stored project identifier to inspect one project's work on demand:
+
+```sh
+portula org --project <project>
+portula org events --project <project>
+portula org audit --project <project>
+portula tui
+```
+
+`org --project` keeps matching rows and their connecting ancestors; combine it
+with `--format mobile`, `markdown` or `mermaid` for chat, and `--all` for history.
+In the TUI, press `p` to choose a project filter from the current snapshot.
+`org events` shows the causal ledger and lineage-repair provenance; `org audit`
+summarizes structure, cost and calibration residuals, including stale dead-PID
+rows. These diagnostics only read the store; they do not retire stale workers.
+
+Correct a node's membership with
+`portula org update <node_id> --project "<project>"`, or clear an unwanted tag
+with `portula org update <node_id> --clear-project`. Clearing leaves it
+unassigned, so a later registration, helper hook or reparent can inherit again.
+Neither operation rewrites existing descendants' project assignments. Verify
+the actual parent links before recursive cleanup; project filters are views,
+while `org done --recursive` follows the node subtree.
 
 ### Owner question & approval lifecycle
 
