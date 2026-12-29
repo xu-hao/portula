@@ -363,6 +363,7 @@ def loop_with_outcomes(
     monkeypatch.setattr(coord, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     if timeline is not None:
         monkeypatch.setattr(coord, "tmux_set_status", record_status)
+        monkeypatch.setattr(coord, "tmux_kill_session", lambda *args, **kwargs: False)
     config = load_config(start_dir=repo)
     stream = io.StringIO()
     coord.run_coord_loop(
