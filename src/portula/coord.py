@@ -395,7 +395,13 @@ set -g mouse on
 set -s escape-time 10
 set -g history-limit 50000
 set -g update-environment[100] PYTHONPATH
-unbind C-b
+unbind -T prefix -a
+unbind -q -T root MouseDown3Status
+unbind -q -T root MouseDown3StatusLeft
+unbind -q -T root M-MouseDown3Status
+unbind -q -T root M-MouseDown3StatusLeft
+unbind -q -T root WheelUpStatus
+unbind -q -T root WheelDownStatus
 set -g prefix C-]
 bind C-] send-prefix
 bind d detach-client
@@ -1000,8 +1006,70 @@ def _start_session_locked(
     return True
 
 
-def tmux_attach(target: TmuxTarget, *, env: Mapping[str, str]) -> int:
+def _refuse_cyclic_tmux_attach(
+    target: TmuxTarget, *, env: Mapping[str, str], action: str
+) -> None:
+    """Refuse an attach that would make the target display one of its own panes."""
+    caller_ttys: set[str] = set()
+    for fd in (0, 1, 2):
+        with contextlib.suppress(OSError):
+            caller_ttys.add(os.path.realpath(os.ttyname(fd)))
+    caller_socket = env.get("TMUX", "").rsplit(",", 2)[0]
+    caller_pane = env.get("TMUX_PANE")
+    if not caller_ttys and not (caller_socket and caller_pane):
+        return
+    caller_socket = os.path.realpath(caller_socket) if caller_socket else ""
+
+    description = f"{action}: cannot attach to baton {target.name!r} (tmux session {target.session!r})"
+    panes = _run_tmux(
+        target, ["list-panes", "-a", "-F", "#{socket_path}\t#{pane_id}\t#{pane_tty}\t#{session_name}"],
+        env=env,
+    )
+    origins: set[str] = set()
+    sessions_by_tty: dict[str, set[str]] = {}
+    for line in panes.stdout.splitlines():
+        fields = line.split("\t", 3)
+        if len(fields) != 4:
+            raise PortulaError(f"{description}: invalid tmux pane listing")
+        socket_path, pane_id, pane_tty, session = fields
+        tty = os.path.realpath(pane_tty) if pane_tty else ""
+        if tty:
+            sessions_by_tty.setdefault(tty, set()).add(session)
+        inherited_pane = pane_id == caller_pane and os.path.realpath(socket_path) == caller_socket
+        if tty in caller_ttys or inherited_pane:
+            origins.add(session)
+
+    if target.session in origins:
+        raise PortulaError(f"{description} from inside that session")
+    if not origins:
+        return
+
+    # A client whose tty belongs to a pane in A and whose session is B makes A display B.
+    clients = _run_tmux(target, ["list-clients", "-F", "#{client_tty}\t#{session_name}"], env=env)
+    displays: dict[str, set[str]] = {}
+    for line in clients.stdout.splitlines():
+        client_tty, separator, session = line.partition("\t")
+        if not separator:
+            raise PortulaError(f"{description}: invalid tmux client listing")
+        for owner in sessions_by_tty.get(os.path.realpath(client_tty), ()):
+            displays.setdefault(owner, set()).add(session)
+
+    # Adding an edge from a caller session to the target closes a cycle if the target
+    # already reaches that caller. Track visited sessions even if a cycle already exists.
+    pending = [target.session]
+    visited: set[str] = set()
+    while pending:
+        session = pending.pop()
+        if session in origins:
+            raise PortulaError(f"{description}: attaching from {session!r} would create a tmux session cycle")
+        if session not in visited:
+            visited.add(session)
+            pending.extend(displays.get(session, ()))
+
+
+def tmux_attach(target: TmuxTarget, *, env: Mapping[str, str], action: str) -> int:
     """Attach the current terminal to the isolated session (``TMUX`` unset for nesting)."""
+    _refuse_cyclic_tmux_attach(target, env=env, action=action)
     # A server that an earlier release started gets this release's keys. A failure here must not
     # keep anyone from a running coordinator.
     if target.config_path.parent.is_dir():
@@ -1561,7 +1629,7 @@ def coord_start(
     if no_attach:
         return result
 
-    returncode = tmux_attach(target, env=env)
+    returncode = tmux_attach(target, env=env, action="coord")
     if returncode != 0:
         raise PortulaError(f"coord: tmux attach-session exited with status {returncode}")
     return {**result, "attached": True, **_final_attach_result(store, norm_name, target, env=env)}
@@ -1606,7 +1674,7 @@ def coord_attach(
     started = ensure_tmux_session(
         target, baton=baton, config=config, env=env, action="attach", no_loop=no_loop
     )
-    returncode = tmux_attach(target, env=env)
+    returncode = tmux_attach(target, env=env, action="attach")
     if returncode != 0:
         raise PortulaError(f"attach: tmux attach-session exited with status {returncode}")
     return {
