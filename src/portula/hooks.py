@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 
 from .config import load_config
 from .files import atomic_write
@@ -357,12 +358,29 @@ def _read_json_dict(path: Path) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
+def _leak_provenance_guidance(resolution: DelegatedLineageResolution) -> str:
+    claimed_parent = (
+        resolution.env_claimed_parent_id if resolution.env_claimed_parent_id is not None else "none"
+    )
+    return (
+        "portula env-leak repair: "
+        "inherited_env_leak=true "
+        f"proc_ancestor_node_id={resolution.proc_ancestor_node_id} "
+        f"env_claimed_parent_id={claimed_parent} "
+        f"env_claimed_role={resolution.env_claimed_role}"
+    )
+
+
 def _append_claude_env(
     env_map: Mapping[str, str],
     session_id: str,
     role: str | None,
     *,
     base_dir: Path,
+    parent_node_id: str | None = None,
+    unset_label: bool = False,
+    project: str | None = None,
+    unset_project: bool = False,
 ) -> None:
     env_file = env_map.get("CLAUDE_ENV_FILE")
     if not env_file or not env_file.strip() or role not in (None, *ROLES):
@@ -378,6 +396,14 @@ def _append_claude_env(
             handle.write(f"export PORTULA_SESSION_ID={session_id}\n")
             if role is not None:
                 handle.write(f"export PORTULA_ROLE={role}\n")
+            if parent_node_id is not None:
+                handle.write(f"export PORTULA_PARENT_NODE={shlex.quote(parent_node_id)}\n")
+            if unset_label:
+                handle.write("unset PORTULA_LABEL\n")
+            if project is not None:
+                handle.write(f"export PORTULA_PROJECT={shlex.quote(project)}\n")
+            elif unset_project:
+                handle.write("unset PORTULA_PROJECT\n")
     except OSError:
         return
 
@@ -560,26 +586,40 @@ def _select_proc_ancestor(
 
 
 def _resolve_env_claimed_parent(
+    store: BatonStore,
     snap: BatonSnapshot,
     env: Mapping[str, str],
     *,
     own_node_id: str | None,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
+    """Return ``(leak_claimed_parent, reg_parent, reg_baton)``.
+
+    Only ``PORTULA_PARENT_NODE`` or a baton verified by :func:`managed_baton`
+    (``PORTULA_COORD_MANAGED=1``, matching generation, and matching host) may
+    trigger passive env-leak demotion; an unmanaged open ``PORTULA_BATON_NAME``
+    still links initial non-leak ``org_nodes`` registration to ``baton:<name>``.
+    """
     raw_parent = (env.get("PORTULA_PARENT_NODE") or "").strip()
     if raw_parent:
         with contextlib.suppress(PortulaError):
             cand = normalize_node_id(raw_parent, field="PORTULA_PARENT_NODE")
             if cand != own_node_id:
-                return cand, None
+                return cand, cand, None
+    managed = managed_baton(store, env)
+    if managed is not None:
+        cand_name = str(managed["name"])
+        baton_node = f"baton:{cand_name}"
+        if baton_node != own_node_id:
+            return baton_node, baton_node, cand_name
     with contextlib.suppress(PortulaError):
         cand_name = normalize_baton_name(env.get("PORTULA_BATON_NAME"))
         for baton in snap.coordinator_batons:
             if baton["name"] == cand_name and baton["status"] != "released":
                 baton_node = f"baton:{cand_name}"
                 if baton_node != own_node_id:
-                    return baton_node, cand_name
+                    return None, baton_node, cand_name
                 break
-    return None, None
+    return None, None, None
 
 
 def resolve_delegated_lineage(
@@ -602,8 +642,8 @@ def resolve_delegated_lineage(
             else BatonSnapshot(sessions=[], coordinator_batons=[], handoffs=[], org_nodes=[])
         )
     )
-    env_claimed_parent, baton_name = _resolve_env_claimed_parent(
-        snap, env, own_node_id=own_node_id
+    env_claimed_parent, reg_parent, baton_name = _resolve_env_claimed_parent(
+        store, snap, env, own_node_id=own_node_id
     )
     group = _nearest_live_proc_ancestors(snap, child_node_id=own_node_id)
     ancestor = _select_proc_ancestor(
@@ -612,6 +652,11 @@ def resolve_delegated_lineage(
         delegated_role=delegated_role,
     )
     proc_ancestor_id = str(ancestor["node_id"]) if ancestor is not None else None
+
+    cand_project: str | None = None
+    if env.get("PORTULA_PROJECT") is not None:
+        with contextlib.suppress(PortulaError):
+            cand_project = normalize_project(env["PORTULA_PROJECT"], field="PORTULA_PROJECT")
 
     is_leak = (
         ancestor is not None
@@ -623,11 +668,16 @@ def resolve_delegated_lineage(
     if is_leak:
         assert ancestor is not None
         anc_baton = str(ancestor["baton"]) if ancestor.get("baton") is not None else None
+        project = (
+            cand_project
+            if cand_project is not None and cand_project != ancestor.get("project")
+            else None
+        )
         return DelegatedLineageResolution(
             role="leaf-worker",
             parent_node_id=str(ancestor["node_id"]),
             baton=anc_baton,
-            project=None,
+            project=project,
             label=None,
             proc_ancestor_node_id=proc_ancestor_id,
             env_claimed_parent_id=env_claimed_parent,
@@ -641,16 +691,11 @@ def resolve_delegated_lineage(
         with contextlib.suppress(PortulaError):
             label = normalize_label(raw_label, field="PORTULA_LABEL")
 
-    project: str | None = None
-    if env.get("PORTULA_PROJECT") is not None:
-        with contextlib.suppress(PortulaError):
-            project = normalize_project(env["PORTULA_PROJECT"], field="PORTULA_PROJECT")
-
     return DelegatedLineageResolution(
         role=delegated_role,
-        parent_node_id=env_claimed_parent,
+        parent_node_id=reg_parent,
         baton=baton_name,
-        project=project,
+        project=cand_project,
         label=label,
         proc_ancestor_node_id=proc_ancestor_id,
         env_claimed_parent_id=env_claimed_parent,
@@ -849,64 +894,6 @@ def _record_helper_org_node(
         )
 
 
-def _record_delegated_org_node(
-    store: BatonStore,
-    *,
-    host: str,
-    session_id: str,
-    role: str,
-    env: Mapping[str, str],
-    now: str | None,
-    resolution: DelegatedLineageResolution | None = None,
-    snapshot: BatonSnapshot | None = None,
-) -> DelegatedLineageResolution | None:
-    """Record a top-level ``PORTULA_ROLE`` delegated session in ``org_nodes``."""
-    if any(ch.isspace() for ch in session_id):
-        return None
-    node_id = f"{host}:{session_id}"
-    snap = (
-        snapshot
-        if snapshot is not None
-        else (
-            store.snapshot()
-            if store.db_path.is_file()
-            else BatonSnapshot(sessions=[], coordinator_batons=[], handoffs=[], org_nodes=[])
-        )
-    )
-    resolved = (
-        resolution
-        if resolution is not None
-        else resolve_delegated_lineage(
-            store,
-            host=host,
-            session_id=session_id,
-            delegated_role=role,
-            env=env,
-            snapshot=snap,
-        )
-    )
-    pid = _hook_caller_pid(host, snap, own_node_id=node_id)
-
-    with contextlib.suppress(PortulaError):
-        store.upsert_org_node(
-            node_id=node_id,
-            role=resolved.role,
-            source="hook",
-            parent_node_id=resolved.parent_node_id,
-            inherit_parent_baton=True,
-            baton=resolved.baton,
-            project=resolved.project,
-            inherit_parent_project=True,
-            host=host,
-            session_id=session_id,
-            pid=pid,
-            label=resolved.label,
-            status="active",
-            now=now,
-        )
-    return resolved
-
-
 def _handle_session_start(
     store: BatonStore,
     host: str,
@@ -927,6 +914,8 @@ def _handle_session_start(
     session = store.get_session(host=host, session_id=sid)
     holder: dict[str, object] | None = None
     managed: dict[str, object] | None = None
+    resolution: DelegatedLineageResolution | None = None
+    delegated_org_node: dict[str, object] | None = None
     if session is not None and not session["baton_holder"]:
         pass  # Delegated sessions are never promoted or reactivated on resume.
     elif session is None and delegated_role is not None:
@@ -943,18 +932,23 @@ def _handle_session_start(
             env=env,
             snapshot=snap,
         )
-        session = store.register_session(
-            host=host, session_id=sid, role=resolution.role, now=now
-        )
-        _record_delegated_org_node(
-            store,
+        node_id = f"{host}:{sid}"
+        pid = _hook_caller_pid(host, snap, own_node_id=node_id)
+        session, delegated_org_node = store.register_delegated_session(
             host=host,
             session_id=sid,
+            node_id=node_id,
             role=resolution.role,
-            env=env,
+            parent_node_id=resolution.parent_node_id,
+            inherit_parent_baton=True,
+            baton=resolution.baton,
+            project=resolution.project,
+            inherit_parent_project=True,
+            pid=pid,
+            label=resolution.label,
+            clear_label=resolution.inherited_env_leak,
+            status="active",
             now=now,
-            resolution=resolution,
-            snapshot=snap,
         )
     else:
         holder, managed = _coordinated_baton(store, host, sid, env=env)
@@ -994,16 +988,43 @@ def _handle_session_start(
                 _append_claude_env(env, sid, None, base_dir=base_dir)
             return {}
 
+    repaired_leak = resolution is not None and resolution.inherited_env_leak
     if host in ("claude", "codex"):
         # A holder outside its pane gets no role: what it starts would take it for a delegated one.
         role = str(session["role"]) if managed is not None or not session["baton_holder"] else None
-        _append_claude_env(env, sid, role, base_dir=base_dir)
+        if repaired_leak:
+            assert resolution is not None and delegated_org_node is not None
+            raw_project = delegated_org_node.get("project")
+            eff_project = str(raw_project) if raw_project is not None else None
+            _append_claude_env(
+                env,
+                sid,
+                role,
+                base_dir=base_dir,
+                parent_node_id=resolution.parent_node_id,
+                unset_label=True,
+                project=(
+                    eff_project
+                    if eff_project is not None and env.get("PORTULA_PROJECT") != eff_project
+                    else None
+                ),
+                unset_project=(
+                    eff_project is None and env.get("PORTULA_PROJECT") is not None
+                ),
+            )
+        else:
+            _append_claude_env(env, sid, role, base_dir=base_dir)
+    guidance = (
+        _leak_provenance_guidance(resolution)
+        if repaired_leak and resolution is not None
+        else (_managed_guidance(managed) if managed is not None else None)
+    )
     return _context_output(
         host,
         "SessionStart",
         format_role_summary(session),
         managed=_managed_summary(managed) if managed is not None else None,
-        guidance=_managed_guidance(managed) if managed is not None else None,
+        guidance=guidance,
     )
 
 

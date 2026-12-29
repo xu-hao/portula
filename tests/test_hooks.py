@@ -639,9 +639,18 @@ def test_session_start_demotes_passively_inherited_delegated_coordinator_under_p
         CLAUDE_ENV_FILE=str(env_file),
         **delegated_env,
     )
-    assert context(second) == "portula: role=leaf-worker"
+    assert context(second) == (
+        "portula: role=leaf-worker; portula env-leak repair: "
+        "inherited_env_leak=true "
+        "proc_ancestor_node_id=claude:proj-1 "
+        "env_claimed_parent_id=baton:portfolio "
+        "env_claimed_role=project-coordinator"
+    )
     assert env_file.read_text(encoding="utf-8") == (
-        "export PORTULA_SESSION_ID=nested-worker\nexport PORTULA_ROLE=leaf-worker\n"
+        "export PORTULA_SESSION_ID=nested-worker\n"
+        "export PORTULA_ROLE=leaf-worker\n"
+        "export PORTULA_PARENT_NODE=claude:proj-1\n"
+        "unset PORTULA_LABEL\n"
     )
     store = store_for(repo)
     assert store.get_session(host="codex", session_id="nested-worker")["role"] == "leaf-worker"

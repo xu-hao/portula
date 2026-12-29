@@ -52,20 +52,33 @@
 
 ### Fixed
 
-- `portula hook session-start` now walks `/proc/<pid>/stat` ancestors against live
-  (`active` or `waiting`) non-`baton` `org_nodes` to detect and repair passively inherited
-  `PORTULA_*` environments when a delegated session spawns a nested CLI subprocess without
-  fresh delegation variables: attaches the child under the nearest live `/proc` ancestor
-  instead of duplicating a sibling coordinator, overrides its effective role to
-  `leaf-worker` across `org_nodes`, `sessions`, hook context output (including Antigravity
-  `pre-invocation`), and `CLAUDE_ENV_FILE`, clears the inherited parent `PORTULA_LABEL`,
-  inherits the ancestor's current `project`, and exposes structured leak provenance
-  (`DelegatedLineageResolution`). Explicit child delegations (`PORTULA_PARENT_NODE` naming
-  the ancestor) preserve their requested role, label, and project; native helper hooks
-  never reparent back up to a baton under an inherited ancestor `PORTULA_PARENT_NODE`;
-  `portula org register` (without `--pid`) and `portula org update` preserve existing
-  hook-discovered `pid` values; and `portula.process` adds `ancestor_pids()` and
-  `is_pid_alive()` (excluding zombie and dead `/proc` states) (#43).
+- `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
+  `ancestor_pids()` and selects the nearest live ancestor (skipping zombie/dead states
+  via `is_pid_alive()` and non-live `org_nodes` rows) to detect and repair passively
+  inherited `PORTULA_*` environments when a delegated session spawns a nested CLI
+  subprocess without fresh delegation variables: validates `PORTULA_BATON_NAME` through
+  `managed_baton()` checks (`PORTULA_COORD_MANAGED`, generation, and host) before
+  treating it as a leak-detection parent claim (while keeping open-baton linkage for
+  non-leak registrations), writes
+  `sessions` and `org_nodes` atomically in one transaction, attaches the child under
+  the nearest live `/proc` ancestor instead of duplicating a sibling coordinator,
+  overrides its effective role to `leaf-worker` across `org_nodes`, `sessions`, hook
+  context output (including Antigravity `pre-invocation`), and `CLAUDE_ENV_FILE`
+  (also exporting corrected `PORTULA_PARENT_NODE`, unsetting `PORTULA_LABEL`, and
+  keeping `PORTULA_PROJECT` consistent), surfaces leak-repair provenance
+  (`inherited_env_leak`, `proc_ancestor_node_id`, `env_claimed_parent_id`,
+  `env_claimed_role`) in the `session-start` hook output, clears inherited parent
+  labels (including on existing `org_nodes` rows via `clear_label=True`), and preserves
+  a valid `PORTULA_PROJECT` distinct from the ancestor's current `project` while
+  inheriting the ancestor's `project` when unset, invalid, or matching. Also adds
+  `portula.process.ancestor_pids()` and `portula.process.is_pid_alive()`, protects
+  helper org nodes from reparenting back to a baton on inherited parent env, and
+  supports optional `pid` updates in `store.update_org_node()` while preserving
+  existing hook-discovered PIDs across CLI reconciles, and exposes structured leak
+  provenance (`DelegatedLineageResolution`). Explicit child delegations
+  (`PORTULA_PARENT_NODE` naming the ancestor) preserve their requested role, label, and
+  project; native helper hooks never reparent back up to a baton under an inherited
+  ancestor `PORTULA_PARENT_NODE` (#43).
 - Isolated coordinator tmux servers now keep only Portula's prefix bindings
   and disable status-bar right-click and wheel bindings. Attaching refreshes
   those bindings on existing servers. `portula coord` and `portula attach`
