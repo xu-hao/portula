@@ -10,6 +10,7 @@ import subprocess
 import pytest
 
 from coordinator_pane import Pane
+from portula import process
 from portula.cli import main as cli_main
 from portula.coord import build_baton_env_vars
 from portula.config import load_config
@@ -604,3 +605,61 @@ def test_pre_invocation_tells_a_delegated_coordinator_only_its_role(
         "terminationBehavior": "",
     }
     assert fire() == {}  # once per change
+
+
+def test_session_start_demotes_passively_inherited_delegated_coordinator_under_proc_ancestor(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = tmp_path / "proc"
+    for pid, ppid in ((1, 0), (100, 1), (200, 100), (300, 200)):
+        entry = proc / str(pid)
+        entry.mkdir(parents=True)
+        (entry / "stat").write_text(f"{pid} (agent) S {ppid} {pid} {pid} 0\n", encoding="utf-8")
+    monkeypatch.setattr(process, "_PROC", proc)
+
+    start_baton(repo, name="portfolio", session_id="holder")
+    delegated_env = {
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "baton:portfolio",
+        "PORTULA_PROJECT": "portula",
+        "PORTULA_LABEL": "portula: epic 40",
+    }
+
+    monkeypatch.setattr(os, "getppid", lambda: 200)
+    first = hook("session-start", {"session_id": "proj-1"}, cwd=repo, host="claude", **delegated_env)
+    assert context(first) == "portula: role=project-coordinator"
+
+    env_file = tmp_path / "nested.env"
+    monkeypatch.setattr(os, "getppid", lambda: 300)
+    second = hook(
+        "session-start",
+        {"thread_id": "nested-worker"},
+        cwd=repo,
+        host="codex",
+        CLAUDE_ENV_FILE=str(env_file),
+        **delegated_env,
+    )
+    assert context(second) == (
+        "portula: role=leaf-worker; portula env-leak repair: "
+        "inherited_env_leak=true "
+        "proc_ancestor_node_id=claude:proj-1 "
+        "env_claimed_parent_id=baton:portfolio "
+        "env_claimed_role=project-coordinator"
+    )
+    assert env_file.read_text(encoding="utf-8") == (
+        "export PORTULA_SESSION_ID=nested-worker\n"
+        "export PORTULA_ROLE=leaf-worker\n"
+        "export PORTULA_PARENT_NODE=claude:proj-1\n"
+        "unset PORTULA_LABEL\n"
+    )
+    store = store_for(repo)
+    assert store.get_session(host="codex", session_id="nested-worker")["role"] == "leaf-worker"
+    nested_node = store.get_org_node("codex:nested-worker")
+    assert nested_node is not None
+    assert (
+        nested_node["parent_node_id"],
+        nested_node["role"],
+        nested_node["project"],
+        nested_node["label"],
+    ) == ("claude:proj-1", "leaf-worker", "portula", None)
+

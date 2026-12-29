@@ -922,6 +922,55 @@ class BatonStore:
                 conn.rollback()
                 raise
 
+    def _register_session_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        host: str,
+        session_id: str,
+        role: str,
+        baton_holder: bool,
+        unless_baton_superseded: bool,
+        name: str | None,
+        timestamp: str,
+    ) -> dict[str, object] | None:
+        if name is not None:
+            _refuse_conversation_of_other_baton_in_tx(
+                conn, name=normalize_baton_name(name), host=host, session_id=session_id
+            )
+        current = conn.execute(
+            "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
+            (host, session_id),
+        ).fetchone()
+        if baton_holder and current is not None and not current["baton_holder"]:
+            return None
+        if (
+            unless_baton_superseded
+            and current is not None
+            and _baton_left_session_in_tx(conn, host=host, session_id=session_id)
+        ):
+            return _session_dict(current)
+        conn.execute(
+            """
+            INSERT INTO sessions (
+                host, session_id, role, status, baton_holder, created_at, updated_at
+            )
+            VALUES (?, ?, ?, 'active', ?, ?, ?)
+            ON CONFLICT(host, session_id) DO UPDATE SET
+                role = excluded.role,
+                baton_holder = excluded.baton_holder,
+                status = 'active',
+                updated_at = excluded.updated_at
+            """,
+            (host, session_id, role, int(baton_holder), timestamp, timestamp),
+        )
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
+            (host, session_id),
+        ).fetchone()
+        assert row is not None
+        return _session_dict(row)
+
     def register_session(
         self,
         *,
@@ -950,42 +999,94 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
-            if name is not None:
-                _refuse_conversation_of_other_baton_in_tx(
-                    conn, name=normalize_baton_name(name), host=norm_host, session_id=norm_sid
-                )
-            current = conn.execute(
-                "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
-                (norm_host, norm_sid),
-            ).fetchone()
-            if baton_holder and current is not None and not current["baton_holder"]:
-                return None
-            if (
-                unless_baton_superseded
-                and current is not None
-                and _baton_left_session_in_tx(conn, host=norm_host, session_id=norm_sid)
-            ):
-                return _session_dict(current)
-            conn.execute(
-                """
-                INSERT INTO sessions (
-                    host, session_id, role, status, baton_holder, created_at, updated_at
-                )
-                VALUES (?, ?, ?, 'active', ?, ?, ?)
-                ON CONFLICT(host, session_id) DO UPDATE SET
-                    role = excluded.role,
-                    baton_holder = excluded.baton_holder,
-                    status = 'active',
-                    updated_at = excluded.updated_at
-                """,
-                (norm_host, norm_sid, norm_role, int(baton_holder), timestamp, timestamp),
+            return self._register_session_in_tx(
+                conn,
+                host=norm_host,
+                session_id=norm_sid,
+                role=norm_role,
+                baton_holder=baton_holder,
+                unless_baton_superseded=unless_baton_superseded,
+                name=name,
+                timestamp=timestamp,
             )
-            row = conn.execute(
-                "SELECT * FROM sessions WHERE host = ? AND session_id = ?",
-                (norm_host, norm_sid),
-            ).fetchone()
-            assert row is not None
-            return _session_dict(row)
+
+    def register_delegated_session(
+        self,
+        *,
+        host: str,
+        session_id: str,
+        node_id: str,
+        role: str,
+        parent_node_id: str | None = None,
+        inherit_parent_baton: bool = True,
+        baton: str | None = None,
+        project: str | None = None,
+        inherit_parent_project: bool = True,
+        replace_project_from_parent: bool = False,
+        pid: int | None = None,
+        label: str | None = None,
+        clear_label: bool = False,
+        status: str = "active",
+        now: str | None = None,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        """Atomically record a delegated session and its ``org_nodes`` row in one transaction."""
+        if clear_label and label is not None:
+            raise PortulaError("org: cannot combine label and clear_label")
+        norm_host = normalize_host(host)
+        norm_sid = normalize_identifier(session_id, field="session_id")
+        norm_id = normalize_node_id(node_id, field="node_id")
+        if norm_id.startswith("baton:"):
+            raise PortulaError(
+                f"org: node ID {norm_id!r} starts with 'baton:', which is reserved for coordinator batons"
+            )
+        norm_role = normalize_role(role)
+        norm_parent = (
+            normalize_node_id(parent_node_id, field="parent_node_id")
+            if parent_node_id is not None
+            else None
+        )
+        norm_baton = normalize_baton_name(baton) if baton is not None else None
+        norm_project = normalize_project(project) if project is not None else None
+        norm_pid = normalize_pid(pid) if pid is not None else None
+        norm_label = normalize_label(label) if label is not None else None
+        norm_status = normalize_org_status(status)
+        timestamp = utc_now(now)
+
+        with self.write_transaction() as conn:
+            session = self._register_session_in_tx(
+                conn,
+                host=norm_host,
+                session_id=norm_sid,
+                role=norm_role,
+                baton_holder=False,
+                unless_baton_superseded=False,
+                name=None,
+                timestamp=timestamp,
+            )
+            assert session is not None
+            org_node = self._upsert_org_node_in_tx(
+                conn,
+                norm_id=norm_id,
+                norm_role=norm_role,
+                norm_source="hook",
+                norm_parent=norm_parent,
+                inherit_parent_baton=inherit_parent_baton,
+                norm_baton=norm_baton,
+                norm_project=norm_project,
+                inherit_parent_project=inherit_parent_project,
+                replace_project_from_parent=replace_project_from_parent,
+                norm_host=norm_host,
+                norm_sid=norm_sid,
+                norm_agent_id=None,
+                norm_pid=norm_pid,
+                norm_label=norm_label,
+                clear_label=clear_label,
+                norm_status=norm_status,
+                keep_existing_role=False,
+                keep_existing_assignment=False,
+                timestamp=timestamp,
+            )
+            return session, org_node
 
     def get_session(self, *, host: str, session_id: str) -> dict[str, object] | None:
         """Fetch one session row by ``(host, session_id)``, or ``None`` if absent."""
@@ -1805,6 +1906,170 @@ class BatonStore:
         """List all org-hierarchy nodes without creating a missing store."""
         return list(self.snapshot().org_nodes)
 
+    def _upsert_org_node_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        norm_id: str,
+        norm_role: str,
+        norm_source: str,
+        norm_parent: str | None,
+        inherit_parent_baton: bool,
+        norm_baton: str | None,
+        norm_project: str | None,
+        inherit_parent_project: bool,
+        replace_project_from_parent: bool = False,
+        norm_host: str | None,
+        norm_sid: str | None,
+        norm_agent_id: str | None,
+        norm_pid: int | None,
+        norm_label: str | None,
+        clear_label: bool,
+        norm_status: str,
+        keep_existing_role: bool,
+        keep_existing_assignment: bool,
+        timestamp: str,
+    ) -> dict[str, object]:
+        existing = conn.execute(
+            "SELECT * FROM org_nodes WHERE node_id = ?",
+            (norm_id,),
+        ).fetchone()
+        if existing is not None and existing["source"] == "baton" and norm_source != "baton":
+            raise PortulaError(
+                f"org: cannot overwrite coordinator baton node {norm_id!r} via {norm_source!r}"
+            )
+
+        # Read refinements in this transaction, even if org update ran after
+        # the hook took its parent-resolution snapshot.
+        if keep_existing_assignment and existing is not None:
+            norm_parent = existing["parent_node_id"]
+            norm_baton = None
+            inherit_parent_baton = True
+            replace_project_from_parent = False
+            keep_existing_role = True
+            norm_label = None
+            clear_label = False
+
+        eff_parent = (
+            norm_parent
+            if (norm_source != "hook" or norm_parent is not None or existing is None)
+            else existing["parent_node_id"]
+        )
+        _check_org_parent_cycle_in_tx(conn, node_id=norm_id, parent_node_id=eff_parent)
+
+        eff_baton = norm_baton
+        if eff_baton is None and inherit_parent_baton and eff_parent is not None:
+            prow = conn.execute(
+                "SELECT baton FROM org_nodes WHERE node_id = ?",
+                (eff_parent,),
+            ).fetchone()
+            if prow is not None and prow["baton"] is not None:
+                eff_baton = str(prow["baton"])
+            elif eff_parent.startswith("baton:"):
+                try:
+                    eff_baton = normalize_baton_name(eff_parent[len("baton:"):])
+                except PortulaError:
+                    eff_baton = None
+        if eff_baton is None and existing is not None:
+            eff_baton = existing["baton"]
+
+        eff_project = norm_project
+        if eff_project is None:
+            need_parent = (
+                inherit_parent_project
+                and eff_parent is not None
+                and (replace_project_from_parent or existing is None or existing["project"] is None)
+            )
+            parent = (
+                conn.execute(
+                    "SELECT project FROM org_nodes WHERE node_id = ?", (eff_parent,),
+                ).fetchone()
+                if need_parent
+                else None
+            )
+            if replace_project_from_parent and parent is not None:
+                eff_project = parent["project"]
+            elif existing is not None and existing["project"] is not None:
+                eff_project = existing["project"]
+            elif parent is not None:
+                eff_project = parent["project"]
+
+        if keep_existing_role and existing is not None:
+            norm_role = str(existing["role"])
+
+        is_terminal = norm_status in ("done", "failed", "released")
+        finished_at = timestamp if is_terminal else None
+
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO org_nodes (
+                    node_id, parent_node_id, baton, project, role, host, session_id,
+                    agent_id, pid, label, status, source, created_at, updated_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    norm_id,
+                    eff_parent,
+                    eff_baton,
+                    eff_project,
+                    norm_role,
+                    norm_host,
+                    norm_sid,
+                    norm_agent_id,
+                    norm_pid,
+                    norm_label,
+                    norm_status,
+                    norm_source,
+                    timestamp,
+                    timestamp,
+                    finished_at,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE org_nodes
+                SET parent_node_id = ?,
+                    baton = ?,
+                    project = ?,
+                    role = ?,
+                    host = COALESCE(?, host),
+                    session_id = COALESCE(?, session_id),
+                    agent_id = COALESCE(?, agent_id),
+                    pid = COALESCE(?, pid),
+                    label = CASE WHEN ? THEN NULL ELSE COALESCE(?, label) END,
+                    status = ?,
+                    source = ?,
+                    updated_at = later_timestamp(updated_at, ?),
+                    finished_at = ?
+                WHERE node_id = ?
+                """,
+                (
+                    eff_parent,
+                    eff_baton,
+                    eff_project,
+                    norm_role,
+                    norm_host,
+                    norm_sid,
+                    norm_agent_id,
+                    norm_pid,
+                    int(clear_label),
+                    norm_label,
+                    norm_status,
+                    norm_source,
+                    timestamp,
+                    finished_at,
+                    norm_id,
+                ),
+            )
+        row = conn.execute(
+            "SELECT * FROM org_nodes WHERE node_id = ?",
+            (norm_id,),
+        ).fetchone()
+        assert row is not None
+        return _org_node_dict(row)
+
     def upsert_org_node(
         self,
         *,
@@ -1816,11 +2081,13 @@ class BatonStore:
         baton: str | None = None,
         project: str | None = None,
         inherit_parent_project: bool = True,
+        replace_project_from_parent: bool = False,
         host: str | None = None,
         session_id: str | None = None,
         agent_id: str | None = None,
         pid: int | None = None,
         label: str | None = None,
+        clear_label: bool = False,
         status: str = "active",
         keep_existing_role: bool = False,
         keep_existing_assignment: bool = False,
@@ -1831,9 +2098,15 @@ class BatonStore:
         With *keep_existing_role*, *role* applies only to a new row: a row already
         recorded keeps the role it has. With *keep_existing_assignment*, a
         helper keeps its parent, role and label and follows the parent's baton.
+        With *clear_label*, an existing row's label is cleared to ``NULL``.
         An omitted project keeps a recorded project, otherwise inheriting from
-        the effective parent in this transaction unless inheritance is disabled.
+        the effective parent in this transaction unless inheritance is disabled;
+        with *replace_project_from_parent* (and *inherit_parent_project*), an
+        omitted project reads the effective parent's current project (including
+        ``NULL``) before falling back to any recorded project.
         """
+        if clear_label and label is not None:
+            raise PortulaError("org: cannot combine label and clear_label")
         norm_id = normalize_node_id(node_id, field="node_id")
         norm_source = normalize_org_source(source)
         if norm_source != "baton" and norm_id.startswith("baton:"):
@@ -1865,131 +2138,28 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM org_nodes WHERE node_id = ?",
-                (norm_id,),
-            ).fetchone()
-            if existing is not None and existing["source"] == "baton" and norm_source != "baton":
-                raise PortulaError(
-                    f"org: cannot overwrite coordinator baton node {norm_id!r} via {norm_source!r}"
-                )
-
-            # Read refinements in this transaction, even if org update ran after
-            # the hook took its parent-resolution snapshot.
-            if keep_existing_assignment and existing is not None:
-                norm_parent = existing["parent_node_id"]
-                norm_baton = None
-                inherit_parent_baton = True
-                keep_existing_role = True
-                norm_label = None
-
-            eff_parent = (
-                norm_parent
-                if (norm_source != "hook" or norm_parent is not None or existing is None)
-                else existing["parent_node_id"]
+            return self._upsert_org_node_in_tx(
+                conn,
+                norm_id=norm_id,
+                norm_role=norm_role,
+                norm_source=norm_source,
+                norm_parent=norm_parent,
+                inherit_parent_baton=inherit_parent_baton,
+                norm_baton=norm_baton,
+                norm_project=norm_project,
+                inherit_parent_project=inherit_parent_project,
+                replace_project_from_parent=replace_project_from_parent,
+                norm_host=norm_host,
+                norm_sid=norm_sid,
+                norm_agent_id=norm_agent_id,
+                norm_pid=norm_pid,
+                norm_label=norm_label,
+                clear_label=clear_label,
+                norm_status=norm_status,
+                keep_existing_role=keep_existing_role,
+                keep_existing_assignment=keep_existing_assignment,
+                timestamp=timestamp,
             )
-            _check_org_parent_cycle_in_tx(conn, node_id=norm_id, parent_node_id=eff_parent)
-
-            eff_baton = norm_baton
-            if eff_baton is None and inherit_parent_baton and eff_parent is not None:
-                prow = conn.execute(
-                    "SELECT baton FROM org_nodes WHERE node_id = ?",
-                    (eff_parent,),
-                ).fetchone()
-                if prow is not None and prow["baton"] is not None:
-                    eff_baton = str(prow["baton"])
-                elif eff_parent.startswith("baton:"):
-                    try:
-                        eff_baton = normalize_baton_name(eff_parent[len("baton:"):])
-                    except PortulaError:
-                        eff_baton = None
-            if eff_baton is None and existing is not None:
-                eff_baton = existing["baton"]
-
-            eff_project = norm_project
-            if eff_project is None and existing is not None:
-                eff_project = existing["project"]
-            if eff_project is None and inherit_parent_project and eff_parent is not None:
-                parent = conn.execute(
-                    "SELECT project FROM org_nodes WHERE node_id = ?", (eff_parent,),
-                ).fetchone()
-                if parent is not None:
-                    eff_project = parent["project"]
-
-            if keep_existing_role and existing is not None:
-                norm_role = str(existing["role"])
-
-            is_terminal = norm_status in ("done", "failed", "released")
-            finished_at = timestamp if is_terminal else None
-
-            if existing is None:
-                conn.execute(
-                    """
-                    INSERT INTO org_nodes (
-                        node_id, parent_node_id, baton, project, role, host, session_id,
-                        agent_id, pid, label, status, source, created_at, updated_at, finished_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        norm_id,
-                        eff_parent,
-                        eff_baton,
-                        eff_project,
-                        norm_role,
-                        norm_host,
-                        norm_sid,
-                        norm_agent_id,
-                        norm_pid,
-                        norm_label,
-                        norm_status,
-                        norm_source,
-                        timestamp,
-                        timestamp,
-                        finished_at,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE org_nodes
-                    SET parent_node_id = ?,
-                        baton = ?,
-                        project = ?,
-                        role = ?,
-                        host = COALESCE(?, host),
-                        session_id = COALESCE(?, session_id),
-                        agent_id = COALESCE(?, agent_id),
-                        pid = COALESCE(?, pid),
-                        label = COALESCE(?, label),
-                        status = ?,
-                        source = ?,
-                        updated_at = later_timestamp(updated_at, ?),
-                        finished_at = ?
-                    WHERE node_id = ?
-                    """,
-                    (
-                        eff_parent,
-                        eff_baton,
-                        eff_project,
-                        norm_role,
-                        norm_host,
-                        norm_sid,
-                        norm_agent_id,
-                        norm_pid,
-                        norm_label,
-                        norm_status,
-                        norm_source,
-                        timestamp,
-                        finished_at,
-                        norm_id,
-                    ),
-                )
-            row = conn.execute(
-                "SELECT * FROM org_nodes WHERE node_id = ?",
-                (norm_id,),
-            ).fetchone()
-            assert row is not None
-            return _org_node_dict(row)
 
     def update_org_node(
         self,
@@ -2003,6 +2173,7 @@ class BatonStore:
         baton: str | None = None,
         project: str | None = None,
         clear_project: bool = False,
+        pid: int | None = None,
         now: str | None = None,
     ) -> dict[str, object]:
         """Update attributes of an existing ``org_nodes`` row."""
@@ -2019,6 +2190,7 @@ class BatonStore:
             and baton is None
             and project is None
             and not clear_project
+            and pid is None
         ):
             raise PortulaError(
                 "org update: specify at least one of --status, --label, --parent, "
@@ -2044,6 +2216,7 @@ class BatonStore:
             else None
         )
         norm_project = normalize_project(project, field="--project") if project is not None else None
+        norm_pid = normalize_pid(pid, field="--pid") if pid is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
@@ -2067,6 +2240,10 @@ class BatonStore:
                 if norm_baton is not None and norm_baton != existing["baton"]:
                     raise PortulaError(
                         f"org update: cannot change --baton of coordinator baton node {norm_id!r}"
+                    )
+                if norm_pid is not None:
+                    raise PortulaError(
+                        f"org update: cannot change --pid of coordinator baton node {norm_id!r}"
                     )
 
             if clear_parent:
@@ -2119,6 +2296,7 @@ class BatonStore:
                     baton = ?,
                     project = ?,
                     role = ?,
+                    pid = COALESCE(?, pid),
                     label = ?,
                     status = ?,
                     updated_at = later_timestamp(updated_at, ?),
@@ -2130,6 +2308,7 @@ class BatonStore:
                     next_baton,
                     next_project,
                     next_role,
+                    norm_pid,
                     next_label,
                     next_status,
                     timestamp,
