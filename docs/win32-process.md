@@ -140,10 +140,12 @@ directory. The default suffix order is `.COM;.EXE;.BAT;.CMD`. An explicit suffix
 is preserved. Callers can inject `is_file` for deterministic tests.
 
 `quote_win_cmdline` uses the standard library's Windows CRT quoting rules for
-`CreateProcess`: spaces, empty arguments, quotes, and backslashes survive argument
-parsing. It rejects NULs and non-string arguments. This is not shell escaping:
-`.cmd`/`.bat` files require a separate shell invocation, and neither `cmd.exe` nor
-PowerShell quoting is supplied here.
+`CreateProcess`: pass a normal executable path in `argv[0]`, and spaces, empty
+arguments, quotes, and backslashes in subsequent arguments survive CRT parsing.
+It rejects NULs and non-string arguments. Because the CRT treats `argv[0]`
+specially, literal quotes inside `argv[0]` do not round-trip the same way. This
+is not shell escaping: `.cmd`/`.bat` files require a separate shell invocation,
+and neither `cmd.exe` nor PowerShell quoting is supplied here.
 
 ## Limits and safeguards
 

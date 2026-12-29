@@ -406,7 +406,12 @@ def resolve_win_executable(
 
 
 def quote_win_cmdline(argv: Sequence[str]) -> str:
-    """Quote argv for CreateProcess/CRT parsing, not for cmd.exe or PowerShell."""
+    """Quote a normal executable path in ``argv[0]`` and CRT arguments for CreateProcess.
+
+    This is not for ``cmd.exe`` or PowerShell. The Windows CRT parses ``argv[0]``
+    specially, so literal quotes inside ``argv[0]`` do not round-trip as they do
+    for subsequent arguments.
+    """
     if isinstance(argv, (str, bytes)) or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
         raise ValueError("Windows argv must contain strings without NUL characters")
     return subprocess.list2cmdline(argv)
@@ -483,12 +488,15 @@ def ancestor_pids(
     times or parents newer than children. Both guard cycles and *max_depth*.
     """
     if win32_ops is not None or sys.platform == "win32":
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth <= 0:
+            return []
         ops = _get_win32_ops(win32_ops)
         if ops is None:
             return []
-        chain, _complete = _win32_lineage(
-            os.getppid() if start_pid is None else start_pid, max_depth, ops,
-        )
+        if start_pid is None:
+            chain, _complete = _win32_lineage(os.getpid(), max_depth + 1, ops)
+            return [pid for pid, _created in chain[1:]]
+        chain, _complete = _win32_lineage(start_pid, max_depth, ops)
         return [pid for pid, _created in chain]
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth <= 0:
         return []
@@ -548,14 +556,17 @@ def _sees_every_process(name: str) -> bool:
     return any(runs_baton(process_argv(pid), name) for pid in pids)
 
 
-def _win32_is_host(argv: Sequence[str], executable: str) -> bool:
+def _win32_host_kind(argv: Sequence[str], executable: str) -> tuple[str, str] | None:
     base = ntpath.basename(executable).lower()
-    if ntpath.splitext(base)[0] in HOSTS and ntpath.splitext(base)[1] in (".exe", ".com"):
-        return True
+    stem, ext = ntpath.splitext(base)
+    if stem in HOSTS and ext in (".exe", ".com"):
+        return stem, "native"
     if base not in ("node.exe", "nodejs.exe", "python.exe", "pythonw.exe", "py.exe") or len(argv) < 2:
-        return False
+        return None
     script, extension = ntpath.splitext(ntpath.basename(argv[1]).lower())
-    return script in HOSTS and extension in (".js", ".cjs", ".mjs", ".py")
+    if script in HOSTS and extension in (".js", ".cjs", ".mjs", ".py"):
+        return script, "wrapper"
+    return None
 
 
 def _win32_launch_origin(name: str, ops: Win32ProcessOps) -> Origin:
@@ -563,8 +574,7 @@ def _win32_launch_origin(name: str, ops: Win32ProcessOps) -> Origin:
     chain, complete = _win32_lineage(os.getpid(), 64, ops)
     if not chain:
         return "unknown"
-    hosts = 0
-    above = 0
+    above: list[tuple[list[str], str]] = []
     for pid, created in chain[1:]:
         argv = process_argv(pid, win32_ops=ops)
         executable = win32_process_executable(pid, win32_ops=ops)
@@ -575,12 +585,27 @@ def _win32_launch_origin(name: str, ops: Win32ProcessOps) -> Origin:
         if not argv or not executable or not stable:
             return "unknown"
         if runs_baton(argv, name):
-            if not above or not hosts:
-                return "outside"
-            return "nested" if hosts > 1 else "launched"
-        hosts += _win32_is_host(argv, executable)
-        above += 1
-    return "outside" if complete else "unknown"
+            break
+        above.append((argv, executable))
+    else:
+        return "outside" if complete else "unknown"
+    above.reverse()
+    if not above:
+        return "outside"
+    # A host launcher script (for example node.exe codex.js) may keep running while
+    # its direct native child (<host>.exe) runs the same coordinator session.
+    host = 0
+    while host < len(above) and _win32_host_kind(*above[host]) is None:
+        host += 1
+    if host >= len(above):
+        return "outside"
+    first = _win32_host_kind(*above[host])
+    assert first is not None
+    if first[1] == "wrapper" and host + 1 < len(above):
+        second = _win32_host_kind(*above[host + 1])
+        if second is not None and second[1] == "native" and second[0] == first[0]:
+            host += 1
+    return "nested" if any(_win32_host_kind(*entry) is not None for entry in above[host + 1 :]) else "launched"
 
 
 def launch_origin(name: str, *, win32_ops: Win32ProcessOps | None = None) -> Origin:

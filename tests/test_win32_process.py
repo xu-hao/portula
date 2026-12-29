@@ -304,6 +304,7 @@ def test_toolhelp_failures_discard_partial_maps(failure):
 
 def test_ancestry_includes_start_default_parent_and_depth_bound(monkeypatch):
     ops = FakeProcessOps()
+    monkeypatch.setattr(process.os, "getpid", lambda: 900)
     monkeypatch.setattr(process.os, "getppid", lambda: 300)
     assert process.ancestor_pids(win32_ops=ops) == [300, 200, 100]
     assert process.ancestor_pids(300, max_depth=2, win32_ops=ops) == [300, 200]
@@ -489,7 +490,9 @@ def test_process_executable_resolution_and_bounded_growth(case):
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("launched", "launched"), ("nested", "nested"), ("same-host", "nested"),
-    ("interpreter", "launched"), ("outside", "outside"), ("wrong-name", "outside"),
+    ("interpreter", "launched"), ("npm-wrapper-native", "launched"),
+    ("npm-wrapper-nested-same", "nested"), ("npm-wrapper-other-native", "nested"),
+    ("outside", "outside"), ("wrong-name", "outside"),
     ("direct-baton", "outside"), ("no-host", "outside"), ("spoofed-argv", "outside"),
     ("unreadable", "unknown"), ("image-denied", "unknown"), ("hidden-parent", "unknown"),
     ("cycle", "unknown"), ("reused", "unknown"), ("parent-newer", "unknown"), ("timing-denied", "unknown"),
@@ -508,6 +511,25 @@ def test_launch_origin_uses_verified_lineage_and_images_without_process_groups(m
     elif case == "interpreter":
         ops.argv[300] = ["node.exe", r"C:\npm\codex.js"]
         ops.images[300] = r"C:\node\node.exe"
+    elif case == "npm-wrapper-native":
+        ops.argv[200] = ["node.exe", r"C:\npm\codex.js"]
+        ops.images[200] = r"C:\node\node.exe"
+        ops.argv[300] = ["codex.exe"]
+        ops.images[300] = r"C:\bin\codex.exe"
+    elif case == "npm-wrapper-nested-same":
+        ops.parents = {900: 300, 300: 250, 250: 200, 200: 100, 100: 0}
+        ops.times = {900: 45, 300: 40, 250: 35, 200: 20, 100: 10}
+        ops.argv[200] = ["node.exe", r"C:\npm\codex.js"]
+        ops.images[200] = r"C:\node\node.exe"
+        ops.argv[250] = ["powershell.exe"]
+        ops.images[250] = r"C:\Windows\powershell.exe"
+        ops.argv[300] = ["codex.exe"]
+        ops.images[300] = r"C:\bin\codex.exe"
+    elif case == "npm-wrapper-other-native":
+        ops.argv[200] = ["node.exe", r"C:\npm\codex.js"]
+        ops.images[200] = r"C:\node\node.exe"
+        ops.argv[300] = ["claude.exe"]
+        ops.images[300] = r"C:\bin\claude.exe"
     elif case == "outside":
         ops.argv[100] = ["python.exe", "ordinary.py"]
     elif case == "wrong-name":
@@ -656,3 +678,15 @@ def test_windows_createprocess_quoting(argv, expected):
 def test_windows_quoting_rejects_invalid_argv(argv):
     with pytest.raises(ValueError):
         process.quote_win_cmdline(argv)
+
+
+def test_default_ancestor_pids_verifies_first_edge_against_recycled_parent(monkeypatch):
+    ops = FakeProcessOps()
+    monkeypatch.setattr(process.os, "getpid", lambda: 900)
+    monkeypatch.setattr(process.os, "getppid", lambda: 300)
+    # Valid chain respects max_depth while omitting the current PID.
+    assert process.ancestor_pids(max_depth=1, win32_ops=ops) == [300]
+    assert process.ancestor_pids(max_depth=2, win32_ops=ops) == [300, 200]
+    # Recycled parent created after the current process (41 > 40) is rejected on the first edge.
+    ops.times[300] = 41
+    assert process.ancestor_pids(win32_ops=ops) == []
