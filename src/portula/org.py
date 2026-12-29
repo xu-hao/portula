@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import suppress
+from datetime import datetime, timezone
 from html import escape as escape_html
 import uuid
 
@@ -13,6 +14,7 @@ from .validation import (
     ORG_NODE_STATUSES,
     SHORT_ROLES,
     PortulaError,
+    has_control_chars,
     normalize_baton_name,
     normalize_host,
     normalize_identifier,
@@ -76,8 +78,21 @@ def validate_mobile_width(width: int | None) -> int:
     return resolved
 
 
-def _sort_key(node: Mapping[str, object]) -> tuple[str, str]:
-    return (str(node["created_at"]).rstrip("Z"), str(node["node_id"]))
+def _parse_stored_timestamp(value: object, *, field: str = "created_at") -> datetime:
+    """Parse a stored ISO-8601 timestamp into an aware UTC ``datetime``, treating naive values as UTC."""
+    if not isinstance(value, str) or not value.strip():
+        raise PortulaError(f"{field}: expected an ISO-8601 UTC timestamp string")
+    text = value.strip()
+    if has_control_chars(text):
+        raise PortulaError(f"{field}: must not contain control characters")
+    iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+    except ValueError as exc:
+        raise PortulaError(f"{field}: invalid ISO-8601 timestamp {value!r}") from exc
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def build_org_view(
@@ -100,6 +115,7 @@ def build_org_view(
     batons_by_name = {str(b["name"]): b for b in snap.coordinator_batons}
 
     enriched: dict[str, dict[str, object]] = {}
+    created_dt_by_id: dict[str, datetime] = {}
     for raw in snap.org_nodes:
         nid = str(raw["node_id"])
         baton_name = str(raw["baton"]) if raw.get("baton") is not None else None
@@ -108,7 +124,8 @@ def build_org_view(
             if raw.get("source") == "baton" and baton_name is not None and nid == f"baton:{baton_name}"
             else None
         )
-        created_dt = parse_iso_datetime(raw["created_at"], field="created_at")
+        created_dt = _parse_stored_timestamp(raw["created_at"], field="created_at")
+        created_dt_by_id[nid] = created_dt
         age_secs = max(0, int((ref_dt - created_dt).total_seconds()))
         enriched[nid] = {
             **raw,
@@ -118,32 +135,86 @@ def build_org_view(
             "age": format_age(age_secs),
         }
 
-    # Resolve parent links inside the full node universe, breaking any unexpected cycle defensively.
+    # Resolve parent links inside the full node universe, breaking any unexpected cycle
+    # iteratively in O(N) while preserving legitimate children attached to cycle members.
+    color: dict[str, int] = {}
+    on_cycle: set[str] = set()
+    for start in enriched:
+        if start in color:
+            continue
+        path: list[str] = []
+        pos: dict[str, int] = {}
+        cur: str | None = start
+        while cur is not None and cur not in color:
+            pos[cur] = len(path)
+            path.append(cur)
+            color[cur] = 1
+            nxt = enriched[cur].get("parent_node_id")
+            cur = str(nxt) if nxt is not None and str(nxt) in enriched else None
+        if cur is not None and cur in pos:
+            on_cycle.update(path[pos[cur] :])
+        for visited_id in path:
+            color[visited_id] = 2
+
     parent_of: dict[str, str | None] = {}
     children_of: dict[str, list[str]] = {nid: [] for nid in enriched}
     for nid, node in enriched.items():
         raw_parent = node.get("parent_node_id")
-        cand = str(raw_parent) if raw_parent is not None else None
-        if cand is not None and cand in enriched and cand != nid:
-            # Verify cand does not walk back to nid.
-            seen = {nid}
-            cur: str | None = cand
-            cyclic = False
-            while cur is not None:
-                if cur in seen:
-                    cyclic = True
-                    break
-                seen.add(cur)
-                nxt = enriched.get(cur, {}).get("parent_node_id")
-                cur = str(nxt) if nxt is not None and str(nxt) in enriched else None
-            parent_of[nid] = None if cyclic else cand
-        else:
-            parent_of[nid] = None
+        cand = str(raw_parent) if raw_parent is not None and str(raw_parent) in enriched else None
+        parent_of[nid] = None if (cand is None or nid in on_cycle) else cand
 
-    for nid in sorted(enriched, key=lambda k: _sort_key(enriched[k])):
+    for nid in enriched:
         p = parent_of[nid]
         if p is not None:
             children_of[p].append(nid)
+
+    # Anchor each project to its earliest recorded node across the full store snapshot
+    # (including done/released predecessors) and each unlabelled subtree to its oldest descendant.
+    project_origin: dict[str, datetime] = {}
+    for nid, node in enriched.items():
+        proj = node.get("project")
+        if proj is not None:
+            proj_str = str(proj)
+            ts = created_dt_by_id[nid]
+            prev = project_origin.get(proj_str)
+            if prev is None or ts < prev:
+                project_origin[proj_str] = ts
+
+    subtree_origin: dict[str, datetime] = {}
+    for start in enriched:
+        if start in subtree_origin:
+            continue
+        post_stack: list[tuple[str, bool]] = [(start, False)]
+        while post_stack:
+            curr, expanded = post_stack.pop()
+            if curr in subtree_origin:
+                continue
+            if expanded:
+                oldest = created_dt_by_id[curr]
+                for cid in children_of[curr]:
+                    child_oldest = subtree_origin[cid]
+                    if child_oldest < oldest:
+                        oldest = child_oldest
+                subtree_origin[curr] = oldest
+            else:
+                post_stack.append((curr, True))
+                for cid in children_of[curr]:
+                    if cid not in subtree_origin:
+                        post_stack.append((cid, False))
+
+    def sibling_sort_key(nid: str, parent_id: str | None) -> tuple[datetime, str, datetime, str]:
+        node = enriched[nid]
+        proj = node.get("project")
+        parent_proj = enriched[parent_id].get("project") if parent_id is not None else None
+        created_dt = created_dt_by_id[nid]
+        if proj is not None and proj != parent_proj:
+            proj_str = str(proj)
+            return (project_origin[proj_str], proj_str, created_dt, nid)
+        origin = subtree_origin[nid] if proj is None else created_dt
+        return (origin, "", created_dt, nid)
+
+    for p, child_ids in children_of.items():
+        child_ids.sort(key=lambda cid, parent_id=p: sibling_sort_key(cid, parent_id))
 
     # Stage 1: optional --baton scoping.
     if norm_baton is not None:
@@ -203,28 +274,35 @@ def build_org_view(
                 kept.add(cur_id)
                 cur_id = parent_of.get(cur_id)
 
-    # Build filtered forest in deterministic chronological pre-order.
+    # Build filtered forest in deterministic stable project / chronological pre-order.
     kept_parent: dict[str, str | None] = {
         nid: (parent_of[nid] if parent_of[nid] in kept else None) for nid in kept
     }
     kept_children: dict[str, list[str]] = {nid: [] for nid in kept}
     root_ids: list[str] = []
-    for nid in sorted(kept, key=lambda k: _sort_key(enriched[k])):
+    for nid in kept:
         p = kept_parent[nid]
         if p is None:
             root_ids.append(nid)
         else:
             kept_children[p].append(nid)
+    root_ids.sort(key=lambda rid: sibling_sort_key(rid, None))
+    for p, child_ids in kept_children.items():
+        child_ids.sort(key=lambda cid, parent_id=p: sibling_sort_key(cid, parent_id))
 
     flat_nodes: list[dict[str, object]] = []
-
-    def build_subtree(nid: str, depth: int) -> dict[str, object]:
-        base = dict(enriched[nid])
+    roots: list[dict[str, object]] = []
+    walk_stack: list[tuple[str, int, list[dict[str, object]]]] = [
+        (rid, 0, roots) for rid in reversed(root_ids)
+    ]
+    while walk_stack:
+        curr_id, depth, target_list = walk_stack.pop()
+        base = dict(enriched[curr_id])
         flat_nodes.append({**base, "depth": depth})
-        child_trees = [build_subtree(cid, depth + 1) for cid in kept_children[nid]]
-        return {**base, "children": child_trees}
-
-    roots = [build_subtree(rid, 0) for rid in root_ids]
+        child_list: list[dict[str, object]] = []
+        target_list.append({**base, "children": child_list})
+        for cid in reversed(kept_children[curr_id]):
+            walk_stack.append((cid, depth + 1, child_list))
 
     counts: dict[str, int] = {"total": len(flat_nodes)}
     for st in ORG_NODE_STATUSES:
@@ -266,8 +344,13 @@ def render_org_tree(view: Mapping[str, object]) -> str:
         return "(no org nodes)\n" if include_all else "(no active org nodes)\n"
 
     lines: list[str] = []
+    stack: list[tuple[Mapping[str, object], str, str]] = []
+    for root in reversed(roots):
+        assert isinstance(root, Mapping)
+        stack.append((root, "", ""))
 
-    def visit(node: Mapping[str, object], prefix: str, connector: str) -> None:
+    while stack:
+        node, prefix, connector = stack.pop()
         glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
         bits = [f"{prefix}{connector}{glyph} {node['node_id']}", f"role={node['role']}"]
         if node.get("project") is not None:
@@ -291,14 +374,12 @@ def render_org_tree(view: Mapping[str, object]) -> str:
             child_prefix = prefix + "│  "
         else:
             child_prefix = prefix + "   "
-        for idx, child in enumerate(children):
+        for idx in range(len(children) - 1, -1, -1):
+            child = children[idx]
             assert isinstance(child, Mapping)
             is_last = idx == len(children) - 1
-            visit(child, child_prefix, "└─ " if is_last else "├─ ")
+            stack.append((child, child_prefix, "└─ " if is_last else "├─ "))
 
-    for root in roots:
-        assert isinstance(root, Mapping)
-        visit(root, "", "")
     return "\n".join(lines) + "\n"
 
 
@@ -320,74 +401,75 @@ def render_org_mobile(view: Mapping[str, object], *, width: int = DEFAULT_MOBILE
         visible = has_more_stack[: max(0, max_indent_levels - 1)]
         return "".join("│ " if more else "  " for more in visible)
 
-    def visit(node: Mapping[str, object], anc_more: list[bool], is_root: bool, has_next: bool) -> None:
-        glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
-        children = node.get("children")
-        assert isinstance(children, list)
-        has_children = len(children) > 0
-
-        if is_root:
-            head_prefix = f"{glyph} "
-            cont_base = ""
-        else:
-            stem = render_prefix(anc_more)
-            branch = "├─" if has_next else "└─"
-            head_prefix = f"{stem}{branch}{glyph} "
-            cont_base = render_prefix([*anc_more, has_next])
-
-        body_prefix = cont_base + ("│ " if has_children else "  ")
-        if len(body_prefix) > max_cols - 12:
-            body_prefix = body_prefix[: max(0, max_cols - 12)]
-
-        host = str(node["host"]) if node.get("host") else None
-        gen = node.get("generation")
-        if host and gen is not None:
-            tag = f"[{host}·g{gen}]"
-        elif host:
-            tag = f"[{host}]"
-        elif gen is not None:
-            tag = f"[g{gen}]"
-        else:
-            tag = ""
-
-        display_id = str(node["node_id"])
-        avail1 = max_cols - len(head_prefix)
-        if tag and len(tag) + 3 <= avail1:
-            id_budget = avail1 - 1 - len(tag)
-            line1 = f"{head_prefix}{_truncate(display_id, id_budget)} {tag}"
-        else:
-            line1 = _truncate(f"{head_prefix}{display_id}", max_cols)
-        lines.append(_truncate(line1, max_cols))
-
-        short_role = MOBILE_ROLE_SHORT.get(str(node["role"]), str(node["role"]))
-        meta = f"{short_role} · {node['status']} · {node['age']}"
-        avail2 = max_cols - len(body_prefix)
-        line2 = f"{body_prefix}{_truncate(meta, avail2)}" if avail2 >= 8 else _truncate(meta, max_cols)
-        lines.append(_truncate(line2, max_cols))
-
-        if node.get("project") is not None:
-            project_line = f"project={node['project']}"
-            lines.append(body_prefix + _truncate(project_line, max_cols - len(body_prefix)))
-
-        if node.get("label"):
-            clean_lbl = _clean_single_line(node["label"]).replace('"', "'")
-            avail3 = max_cols - len(body_prefix)
-            if avail3 >= 4:
-                line3 = f'{body_prefix}"{_truncate(clean_lbl, avail3 - 2)}"'
-            else:
-                line3 = _truncate(f'"{clean_lbl}"', max_cols)
-            lines.append(_truncate(line3, max_cols))
-
-        next_anc = anc_more if is_root else [*anc_more, has_next]
-        for idx, child in enumerate(children):
-            assert isinstance(child, Mapping)
-            visit(child, next_anc, False, idx < len(children) - 1)
-
     for r_idx, root in enumerate(roots):
         assert isinstance(root, Mapping)
         if r_idx > 0:
             lines.append("")
-        visit(root, [], True, False)
+        stack: list[tuple[Mapping[str, object], list[bool], bool, bool]] = [(root, [], True, False)]
+        while stack:
+            node, anc_more, is_root, has_next = stack.pop()
+            glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
+            children = node.get("children")
+            assert isinstance(children, list)
+            has_children = len(children) > 0
+
+            if is_root:
+                head_prefix = f"{glyph} "
+                cont_base = ""
+            else:
+                stem = render_prefix(anc_more)
+                branch = "├─" if has_next else "└─"
+                head_prefix = f"{stem}{branch}{glyph} "
+                cont_base = render_prefix([*anc_more, has_next])
+
+            body_prefix = cont_base + ("│ " if has_children else "  ")
+            if len(body_prefix) > max_cols - 12:
+                body_prefix = body_prefix[: max(0, max_cols - 12)]
+
+            host = str(node["host"]) if node.get("host") else None
+            gen = node.get("generation")
+            if host and gen is not None:
+                tag = f"[{host}·g{gen}]"
+            elif host:
+                tag = f"[{host}]"
+            elif gen is not None:
+                tag = f"[g{gen}]"
+            else:
+                tag = ""
+
+            display_id = str(node["node_id"])
+            avail1 = max_cols - len(head_prefix)
+            if tag and len(tag) + 3 <= avail1:
+                id_budget = avail1 - 1 - len(tag)
+                line1 = f"{head_prefix}{_truncate(display_id, id_budget)} {tag}"
+            else:
+                line1 = _truncate(f"{head_prefix}{display_id}", max_cols)
+            lines.append(_truncate(line1, max_cols))
+
+            short_role = MOBILE_ROLE_SHORT.get(str(node["role"]), str(node["role"]))
+            meta = f"{short_role} · {node['status']} · {node['age']}"
+            avail2 = max_cols - len(body_prefix)
+            line2 = f"{body_prefix}{_truncate(meta, avail2)}" if avail2 >= 8 else _truncate(meta, max_cols)
+            lines.append(_truncate(line2, max_cols))
+
+            if node.get("project") is not None:
+                project_line = f"project={node['project']}"
+                lines.append(body_prefix + _truncate(project_line, max_cols - len(body_prefix)))
+
+            if node.get("label"):
+                clean_lbl = _clean_single_line(node["label"]).replace('"', "'")
+                avail3 = max_cols - len(body_prefix)
+                if avail3 >= 4:
+                    line3 = f'{body_prefix}"{_truncate(clean_lbl, avail3 - 2)}"'
+                else:
+                    line3 = _truncate(f'"{clean_lbl}"', max_cols)
+                lines.append(_truncate(line3, max_cols))
+
+            next_anc = anc_more if is_root else [*anc_more, has_next]
+            for idx in range(len(children) - 1, -1, -1):
+                child = children[idx]
+                assert isinstance(child, Mapping)
+                stack.append((child, next_anc, False, idx < len(children) - 1))
 
     return "\n".join(lines) + "\n"
 
@@ -408,8 +490,13 @@ def render_org_markdown(view: Mapping[str, object]) -> str:
         return "*(no org nodes)*\n" if include_all else "*(no active org nodes)*\n"
 
     lines: list[str] = []
+    stack: list[tuple[Mapping[str, object], int]] = []
+    for root in reversed(roots):
+        assert isinstance(root, Mapping)
+        stack.append((root, 0))
 
-    def visit(node: Mapping[str, object], depth: int) -> None:
+    while stack:
+        node, depth = stack.pop()
         indent = "  " * depth
         glyph = STATUS_GLYPHS.get(str(node["status"]), "•")
         nid = _escape_markdown_inline(str(node["node_id"]))
@@ -430,13 +517,9 @@ def render_org_markdown(view: Mapping[str, object]) -> str:
 
         children = node.get("children")
         assert isinstance(children, list)
-        for child in children:
+        for child in reversed(children):
             assert isinstance(child, Mapping)
-            visit(child, depth + 1)
-
-    for root in roots:
-        assert isinstance(root, Mapping)
-        visit(root, 0)
+            stack.append((child, depth + 1))
 
     return "\n".join(lines) + "\n"
 
@@ -472,8 +555,13 @@ def render_org_mermaid(view: Mapping[str, object]) -> str:
     aliases: dict[str, str] = {}
     edges: list[tuple[str, str]] = []
     classes: list[tuple[str, str]] = []
+    stack: list[tuple[Mapping[str, object], str | None]] = []
+    for root in reversed(roots):
+        assert isinstance(root, Mapping)
+        stack.append((root, None))
 
-    def visit(node: Mapping[str, object], parent_alias: str | None) -> None:
+    while stack:
+        node, parent_alias = stack.pop()
         nid = str(node["node_id"])
         alias = f"n{len(aliases)}"
         aliases[nid] = alias
@@ -505,13 +593,9 @@ def render_org_mermaid(view: Mapping[str, object]) -> str:
 
         children = node.get("children")
         assert isinstance(children, list)
-        for child in children:
+        for child in reversed(children):
             assert isinstance(child, Mapping)
-            visit(child, alias)
-
-    for root in roots:
-        assert isinstance(root, Mapping)
-        visit(root, None)
+            stack.append((child, alias))
 
     for src, dst in edges:
         lines.append(f"  {src} --> {dst}")
