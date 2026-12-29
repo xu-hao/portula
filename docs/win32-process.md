@@ -12,6 +12,10 @@ and macOS keep the existing `/proc` implementation, including its behavior when
 `/proc` is unavailable. This process-inspection foundation does not by itself
 make the tmux coordinator or the rest of the CLI work on Windows.
 
+The worked outcomes below have deterministic tests but remain unverified until
+the check listed at the end passes on this revision. Native Windows DLL execution
+also requires separate integration coverage.
+
 Assumptions:
 
 1. The OS returns accurate process handles and creation times. A **PID** is a
