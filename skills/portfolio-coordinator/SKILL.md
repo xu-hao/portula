@@ -5,7 +5,8 @@ description: >-
   (the default global `portfolio` baton) to act as the owner's single
   conversational front door across projects: clarify or confirm a compact
   Project Charter, launch at most one non-blocking background
-  `project-coordinator` per project and end the turn immediately, relay owner
+  `project-coordinator` per semantic project (a cohesive feature, improvement,
+  or fix, not a repository) and end the turn immediately, relay owner
   questions and live approvals (`portula org update`), route cross-project
   dependencies, pause or stop projects cleanly (`portula org done --recursive`),
   and preserve the portfolio registry across `portula handoff`.
@@ -20,50 +21,84 @@ owner's single conversational front door across every project: keep one
 responsive chat prompt open while background `project-coordinator` sessions
 execute project work concurrently.
 
+## What a project is
+
+A **project** is one semantically cohesive piece of work: a feature, improvement,
+or fix with one goal and one set of completion criteria. It is not a repository:
+
+- one project can live in a single repository or span several;
+- one repository can host several concurrent projects on disjoint scopes and
+  tickets.
+
+Name each project with a short, unique slug for its intent (`usage-billing`,
+`retry-headers`), not for its repository. The slug forms the `project:<project>`
+org-node ID, and registering an existing ID again updates that row instead of
+adding a second one.
+
+Two pieces of work **overlap** when they share a ticket or would change the same
+behavior or contract. Overlapping work belongs to one project; disjoint work can
+be separate projects, even in one repository. If you cannot tell, ask the owner
+whether to fold the request into the existing project or keep it separate.
+
 ## 1. Clarify-or-go Project Charter intake
 
-Before replying to a new project request, **silently skim the target repository
-and its live tracker/open pull requests first** (`README.md`, `AGENTS.md` or
-`CLAUDE.md` when present, recent commits, open issues/PRs, plus `portula org --json`
-and your portfolio registry) so you never re-ask facts the repository already
-answers.
+Before replying to a new project request, **silently skim every repository it
+touches and their live trackers and open pull requests first** (`README.md`,
+`AGENTS.md` or `CLAUDE.md` when present, recent commits, open issues/PRs, plus
+`portula org --json` and your portfolio registry) so you never re-ask facts the
+repositories already answer.
 
 - **Broad or ambiguous request** (for example, *"let's work on `billing-api` —
   ship usage billing"*): ask only genuine unsettled product, scope, or policy
   questions in plain conversational language and confirm a compact **Project
   Charter** before launching:
-  - **Project & scope:** target repository/folder and what stays out of scope
-  - **Goal:** the concrete outcome to deliver
+  - **Project & scope:** project slug, the behavior and tickets it owns, its
+    participating repositories/folders, and what stays out of scope
+  - **Goal:** the one cohesive outcome to deliver
   - **Done when:** verifiable completion criteria (landed PRs, green gate, docs)
-  - **Constraints & live approvals:** repository rules and per-operation gates
-    (releases, package uploads, live host or production changes)
+  - **Constraints & live approvals:** each repository's rules and per-operation
+    gates (releases, package uploads, live host or production changes)
 - **Unambiguous request** (for example, *"fix the 429 retry header drop in `sdk`
   and land it"*): skip the confirmation round-trip, state the locked Project
   Charter in 2–4 compact lines, and launch directly.
 
 ## 2. Non-blocking background `project-coordinator` launch
 
-Enforce **at most one active `project-coordinator` per project**:
+Enforce **at most one active `project-coordinator` per semantic project**:
 
-1. Check `portula org --json` and your portfolio registry first. If `<project>`
-   already has an `active` or `waiting` `project-coordinator` (or dedicated
-   child baton), forward the new instruction or scope update to that existing
-   coordinator instead of starting a second one on the same project.
-2. For background delegation, `cd <repo-dir>` into the project's Git repository
-   first, even if the portfolio started in a home or workspace directory.
+1. Check `portula org --json` and your portfolio registry first, and compare the
+   request's scope and tickets with every `active`, `waiting`, or paused project:
+   - **Overlaps a running project** (its `project-coordinator` or dedicated child
+     baton is `active` or `waiting`): forward the new instruction or scope update
+     to that coordinator. Never start a second one on overlapping scope or
+     tickets.
+   - **Overlaps a paused project:** resume that project.
+   - **Overlaps two or more projects:** launch and forward nothing yet; ask the
+     owner which project takes it, or pause one and widen the other's charter.
+   - **Disjoint:** launch a new coordinator, including in a repository where
+     another project is already running when the owner starts a separate
+     initiative or ticket there. Disjoint charter scopes, a separate worktree per
+     ticket, and tracker-assignee ownership keep the two apart.
+   - **Cohesive work crossing repositories:** launch **one** coordinator for the
+     whole project, not one per repository.
+2. For background delegation, `cd <launch-repo-dir>` into a participating project
+   Git checkout first (for several, the one that carries the primary change), even
+   if the portfolio started in a home or workspace directory.
    Invoke the installed `agroute` and `howhard` skills there. Run `agr candidates`
    → `howhard` → `agr plan` for the self-contained Project Charter, honoring
    `price_request` and `needs_review` per those skills. If routing or quota is
    unavailable or trust approval is required, show the owner the error and stop.
    Never run `agr config trust` automatically or bypass the plan.
 3. Launch the resolved plan **in the background** in that repository.
-   Save the route, handle and project row’s `org_nodes` ID as `<project_node_id>`.
+   Save the route, handle, launch checkout and project row’s `org_nodes` ID as
+   `<project_node_id>`.
    - For `execution_mode == "native"`, call `spawn_agent`, `Agent`, `swarm` or
      `invoke_subagent` with the plan's exact `invocation.parameters`.
      Native tools accept no shell `env` map, so this launch sets no `PORTULA_*`
      variables on the native session. Before planning, put `Role: project-coordinator`,
-     `Project scope: <repo-dir>` and `Parent baton node: baton:<baton-name>` in
-     the brief. As portfolio coordinator, record the project node yourself.
+     `Project scope: <scope and tickets>`, `Repositories: <repo-dir>, …` and
+     `Parent baton node: baton:<baton-name>` in the brief. As portfolio
+     coordinator, record the project node yourself.
      - Codex hooks share the parent's `session_id`. Register the child explicitly
        with `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
      - On Claude Code and Antigravity, `portula hook session-start` registers the
@@ -81,7 +116,7 @@ Enforce **at most one active `project-coordinator` per project**:
      in the brief before planning (see the [wakeup recipe](references/project-charter-and-relay.md)).
    - Only if the owner explicitly requests a dedicated tmux pane with independent
      cross-host handoffs, use a child baton instead of background delegation
-     via `(cd <repo-dir> && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}" --no-attach)`.
+     via `(cd <launch-repo-dir> && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}" --no-attach)`.
 4. **End your turn immediately** after confirming the launch in 1–3 lines so the
    owner's chat prompt stays free for other projects and questions. Do not block
    the turn polling a running project.
@@ -91,13 +126,24 @@ Enforce **at most one active `project-coordinator` per project**:
 Because a background `project-coordinator` starts without the portfolio chat's
 history, make every launch brief self-contained:
 
-- **Assigned project scope:** confine all edits, worktrees, issues, and PRs
-  strictly to `<project>`; never mutate sibling repositories directly.
+- **Assigned project scope:** confine all edits, worktrees, issues, and PRs to
+  the behavior and tickets `<project>` owns, in the repositories its charter
+  lists. A repository may hold other live projects: never change their tickets,
+  worktrees, or owned behavior.
+- **Ticket ownership:** give each ticket its own worktree and assign it before
+  starting; leave a ticket assigned to someone else alone. Several coordinators
+  may act as the same tracker account, so name `<project>` in the claim comment.
 - **Autonomous execution:** drive `<project>` toward the charter's **Done when**
   criteria autonomously—breaking down tickets/epics, running checks, reviewing,
-  and landing according to `<project>`'s contributor rules (automatically using
-  the installed `agroute` and `howhard` skills for worker routing and
+  and landing according to each repository's contributor rules (automatically
+  using the installed `agroute` and `howhard` skills for worker routing and
   optional `agrein` workflow skills when available).
+- **Route and gate where the worker edits:** give each worker one repository.
+  `cd` into that `<repo-dir>` before `agr candidates` → `howhard` → `agr plan`,
+  run that repository's gates there, and close the route and record its outcome
+  there, so `.git/agroute` and `.git/howhard` bind to the repository being
+  changed. Across repositories, land a prerequisite before the change that needs
+  it.
 - **Worker registration in both modes:** before dispatching workers, confirm
   `<project_node_id>` from the brief or resolve it with `portula org --json`
   (for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
@@ -135,7 +181,8 @@ history, make every launch brief self-contained:
   to `portfolio-coordinator` **only** on:
   1. an unsettled product or policy decision not covered by the charter;
   2. an operation requiring explicit per-operation live owner approval;
-  3. a cross-project bug or dependency outside `<project>`'s scope;
+  3. a bug or prerequisite inside another running project's scope, or otherwise
+     outside `<project>`'s charter (including an unlisted repository);
   4. an unrecoverable external blocker (missing credentials, service outage); or
   5. charter completion (with landed PR/commit summary and any residual notes).
 
@@ -153,15 +200,22 @@ history, make every launch brief self-contained:
      `portula org update <node_id> --status active --label "<project>: <goal>"`
      and forward/resume the `project-coordinator` in the background (`agr send`
      or a native subagent message), ending your turn immediately.
-- **Cross-project bugs & dependencies:** when `<project-A>` surfaces a bug or
-  prerequisite in `<project-B>`, record the dependency edge (`<project-A>`
-  waiting on `<project-B>`), route the work into `<project-B>`'s existing
-  `project-coordinator` (or launch a single `project-coordinator` for
-  `<project-B>` after clarifying only if scope/priority is unsettled), and
-  resume `<project-A>` once `<project-B>` lands the fix.
-- **On completion or stop**, return to `<repo-dir>` and record the truthful
-  route outcome and measured usage with `howhard` and `agr close` per both
-  skills alongside org cleanup. Never count an interruption as a success.
+- **Cross-project bugs & dependencies:** `<project-A>` does not take on an
+  unexpected prerequisite that another running project owns or that its own
+  charter does not cover; it wakes you. Sharing a repository changes nothing.
+  - **`<project-B>` owns it:** record the dependency edge (`<project-A>` waiting
+    on `<project-B>`), send the need to `<project-B>`'s existing
+    `project-coordinator`, and resume `<project-A>` once `<project-B>` lands it.
+  - **Nobody owns it, and it is part of `<project-A>`'s feature or fix:** amend
+    that charter (for example, add the repository) and tell its coordinator.
+  - **Nobody owns it, and it is separate work:** launch a single
+    `project-coordinator` for it and record the edge as above.
+
+  Ask the owner first only if scope or priority is unsettled.
+- **On completion or stop**, return to the checkout that planned each route and
+  record the truthful route outcome and measured usage with `howhard` and
+  `agr close` per both skills alongside org cleanup. Never count an interruption
+  as a success.
 - **Completion & on-demand inspection:** when a project finishes its charter,
   close its subtree with `portula org done <node_id> --recursive` and report the
   outcome concisely. Answer *"what's running?"* or org-chart requests on demand
@@ -171,13 +225,17 @@ history, make every launch brief self-contained:
 
 ## 5. Stop vs. pause a project from chat
 
+Stopping or pausing acts on one project; other projects in the same repository
+keep running. If the owner names a repository that holds more than one live
+project, ask which project (or all of them) before interrupting anything.
+
 - **"Stop working on `<project>`" (hard stop):**
   1. Immediately interrupt and stop `<project>`'s background
      `project-coordinator` and any in-flight workers, closing any open worker
      route or background job.
-  2. Record partial progress (branch, worktree, unmerged state) on interrupted
-     tracker tickets and clear tracker assignees so no ticket stays claimed by a
-     stopped worker.
+  2. Record partial progress (branch, worktree, unmerged state) on `<project>`'s
+     interrupted tracker tickets and clear their assignees so no ticket stays
+     claimed by a stopped worker.
   3. Close `<project>`'s non-baton org-chart subtree atomically:
      `portula org done <node_id> --recursive --label "<project>: stopped by owner"`
      (where `<node_id>` is `<project>`'s non-baton `project-coordinator` node).
@@ -202,8 +260,9 @@ history, make every launch brief self-contained:
 ## 6. Handoff continuity
 
 Keep a compact resumable **portfolio registry** (active and paused projects,
-locked charters, root `org_nodes` IDs, session/route handles, cross-project
-dependency edges, and pending owner questions) in private session/state scratch
+locked charters with their scope, tickets, and `repo_dirs`, launch checkouts,
+root `org_nodes` IDs, session/route handles, cross-project dependency edges, and
+pending owner questions) in private session/state scratch
 notes—reconciled against `portula org --json`, `portula status --json`, and live
 trackers—and carry it across cross-host baton transfers following
 [coordinator-handoff](../coordinator-handoff/SKILL.md).

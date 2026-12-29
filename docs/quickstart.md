@@ -21,8 +21,9 @@ command -v howhard
 ```
 
 Even `--host`, `--force-new` and reattachment through `coord` require both CLIs.
-Portfolio routing uses both skills inside the target project's Git checkout,
-even when the chat starts elsewhere. The agrein workflow skills are optional.
+Portfolio routing uses both skills inside a participating project Git checkout,
+even when the chat starts elsewhere; each worker is routed in the repository it
+edits. The agrein workflow skills are optional.
 Portula keeps its own per-user state store.
 
 Optionally install the plugin so sessions learn their coordinator role and baton
@@ -74,15 +75,20 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   product/policy questions, and confirms a compact **Project Charter** before launching.
   Give an unambiguous request (*"fix the 429 retry header drop in `sdk` and land it"*) and
   it states the locked charter briefly and launches immediately.
+- **Projects, not repositories:** a project is one cohesive feature, improvement, or fix.
+  It may span repositories (*"carry a trace ID from `sdk` requests into `billing-api`'s
+  logs"* is one project), and one repository may hold several disjoint projects at once
+  (cursor pagination in `sdk` while the retry fix is still running). See
+  [semantic projects](semantic-projects.md).
 - **Responsive single chat:** it delegates at most one background `project-coordinator`
-  per project (`PORTULA_ROLE=project-coordinator`, `PORTULA_PARENT_NODE=baton:portfolio`,
-  `PORTULA_LABEL="<project>: <goal>"`) and ends its turn right away so you can steer
-  several projects concurrently from one prompt.
+  per semantic project (`PORTULA_ROLE=project-coordinator`,
+  `PORTULA_PARENT_NODE=baton:portfolio`, `PORTULA_LABEL="<project>: <goal>"`) and ends its
+  turn right away so you can steer several projects concurrently from one prompt.
 - **Quiet execution, bubble-up Q&A, and pause/stop:** background projects emit no
   recurring status spam; they wake the chat only on unsettled decisions, per-operation
   live approvals, cross-project bugs/dependencies, external blockers, or completion. Say
-  *"what's running?"* to inspect the org chart in chat, *"pause `billing-api`"* to park a
-  project gracefully with resumable state, or *"stop working on `billing-api`"* to halt
+  *"what's running?"* to inspect the org chart in chat, *"pause `usage-billing`"* to park a
+  project gracefully with resumable state, or *"stop working on `usage-billing`"* to halt
   in-flight workers, clear interrupted ticket assignees, and close its org subtree
   (`portula org done <node_id> --recursive`).
 

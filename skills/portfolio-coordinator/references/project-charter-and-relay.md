@@ -7,37 +7,56 @@ This reference pairs with [portfolio-coordinator](../SKILL.md) and
 
 ## 1. Clarify-or-go intake and Project Charter template
 
-Always run a fast read-only check of the target repository (`README.md`,
-`AGENTS.md` / `CLAUDE.md`, `git status` / recent commits, open tracker issues
-and PRs) plus `portula org --json` before speaking.
+Always run a fast read-only check of every repository the request touches
+(`README.md`, `AGENTS.md` / `CLAUDE.md`, `git status` / recent commits, open
+tracker issues and PRs) plus `portula org --json` before speaking.
+
+A project is one cohesive feature, improvement, or fix, not a repository. The
+rows below run in order against the same portfolio, with two repositories,
+`billing-api` and `sdk`.
 
 | Owner prompt | Intake behavior |
 | --- | --- |
-| Broad or underspecified (*"let's work on `billing-api` — ship usage billing"*) | Skim `billing-api`, surface what already exists (for example, metering schema vs. missing invoice webhook), ask only the 1–3 unsettled product/policy questions, and confirm the compact charter before launching. |
-| Specific and actionable (*"fix the 429 retry header drop in `sdk` and land it"*) | Skim `sdk` to locate the tracker/code context, state the locked charter in 2–4 lines, launch `sdk`'s background `project-coordinator` immediately, and end the turn. |
-| Project already active (*"also add `Retry-After` jitter tests to `sdk`"*) | Do **not** spawn a second `project-coordinator`; amend `sdk`'s charter in the portfolio registry and forward the addition to `sdk`'s running `project-coordinator`. |
+| Broad or underspecified (*"let's work on `billing-api` — ship usage billing"*) | Skim `billing-api`, surface what already exists (for example, metering schema vs. missing invoice webhook), ask only the 1–3 unsettled product/policy questions, and confirm the compact charter for project `usage-billing` before launching. |
+| Specific and actionable (*"fix the 429 retry header drop in `sdk` and land it"*) | Skim `sdk` to locate the tracker/code context, state the locked charter for `retry-headers` in 2–4 lines, launch its background `project-coordinator` immediately, and end the turn. |
+| Overlaps a running project (*"also add `Retry-After` jitter tests to `sdk`"*) | Same retry behavior, so do **not** spawn a second `project-coordinator`; amend `retry-headers`' charter in the portfolio registry and forward the addition to its running coordinator. |
+| Disjoint work in a busy repository (*"add cursor pagination to `sdk`'s list calls"*) | No shared ticket or behavior with `retry-headers`: launch a second coordinator, `sdk-pagination`, in `sdk`. Each ticket gets its own worktree. |
+| One change across repositories (*"carry a trace ID from `sdk` requests into `billing-api`'s logs"*) | One cohesive feature: launch a single `request-tracing` coordinator that owns the work in both repositories. |
+| Straddles two projects (*"resume a list cursor after a retried call"*) | Overlaps both `retry-headers` and `sdk-pagination`: ask the owner which one takes it, or whether to merge them. Launch nothing meanwhile. |
 
 ### Compact Project Charter format
 
 ```markdown
-**Project Charter — `<project>`** (`<repo-dir>`)
-- **Goal:** <one-sentence outcome>
+**Project Charter — `<project>`** (`<repo-dir>`[, `<repo-dir>` …])
+- **Goal:** <one cohesive feature, improvement, or fix, in one sentence>
 - **Done when:** <concrete acceptance criteria: tests/gate green, PR(s) reviewed and landed, docs/changelog updated>
-- **Scope & constraints:** strictly inside `<repo-dir>`; follow repository `AGENTS.md`; <any explicit out-of-scope boundaries>
+- **Scope & tickets:** <behavior or contract this project owns, and its tickets>; out of scope: <explicit boundaries>
+- **Repositories & constraints:** edit only the listed repositories, only within this scope; follow each one's `AGENTS.md`
 - **Live-approval gates:** ask owner per operation before any release, package upload, or live/production change
 ```
 
 ## 2. Self-contained `project-coordinator` brief template
 
 Pass a self-contained brief when spawning each project's single background
-`project-coordinator`:
+`project-coordinator`. Live projects have disjoint scopes, so the child needs
+only its own charter: whatever falls outside it goes back to the portfolio.
 
 ```markdown
 Role: project-coordinator
 Project: <project>
-Project scope: <repo-dir> (strictly confine all edits, worktrees, issues, and PRs to this project; never edit sibling repositories)
+Project scope: <behavior and tickets this project owns> (confine all edits, worktrees, issues, and PRs to this scope; other projects may be live in the same repository)
+Repositories: <repo-dir>[, <repo-dir> …]
 Parent baton node: baton:<baton-name>
 Project node ID: <project_node_id> (if unknown, resolve with `portula org --json` before dispatch)
+
+### Tickets, worker routing and gates
+- One worktree per ticket. Assign the ticket before starting and name <project> in the claim
+  comment; never start a ticket that is someone else's.
+- Give each worker one repository. `cd` into the <repo-dir> it edits, then run `agr candidates`
+  -> `howhard` -> `agr plan` there, so `.git/agroute` and `.git/howhard` bind to the
+  repository being changed. Run that repository's gates, and close the route and record its
+  outcome from there.
+- Across repositories, land a prerequisite before the change that needs it.
 
 ### Worker registration
 - Whether launched natively or by CLI, confirm your project row exists before dispatch.
@@ -73,7 +92,7 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 ### Project Charter
 - Goal: <goal>
 - Done when: <acceptance criteria>
-- Constraints: follow `<repo-dir>/AGENTS.md`. Use agroute and howhard for delegation in this repository. The agrein workflow skills are optional.
+- Constraints: follow `<repo-dir>/AGENTS.md` in each listed repository. Use agroute and howhard for delegation there. The agrein workflow skills are optional.
 - Live-approval gates: pause and escalate before any release, package upload, or live/production mutation.
 
 ### Operating Contract
@@ -81,16 +100,20 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 2. Emit no periodic status noise. Return or wake `portfolio-coordinator` ONLY when:
    - an unsettled product/UX/policy ruling cannot be derived from the charter or repository;
    - an operation requires per-operation live owner approval;
-   - a cross-project bug or dependency requires changes in another project outside `<repo-dir>`;
+   - a bug or prerequisite falls inside another running project's scope, or otherwise
+     outside this charter (including an unlisted repository);
    - an unrecoverable external blocker halts progress; or
    - the Project Charter is complete (summarize landed PRs/commits and any follow-up notes).
 ```
 
 ## 3. Non-blocking background launch & wakeup recipes
 
-Start in the project's Git checkout with `cd <repo-dir>`, even when the
-portfolio launched from a non-Git parent folder. Prepare the self-contained
-brief above before planning. For a Codex shared-server portfolio, resolve
+Start in a participating project Git checkout with `cd <launch-repo-dir>`, even
+when the portfolio launched from a non-Git parent folder. For a project spanning
+several repositories, choose the one carrying the primary change; the
+coordinator's workers are still routed in the repository each one edits. Prepare
+the self-contained brief above before planning. For a Codex shared-server
+portfolio, resolve
 the portfolio thread from `CODEX_THREAD_ID`, `PORTULA_SESSION_ID` or
 `portula status --json`. Export `PORTULA_PARENT_SESSION_ID="<portfolio_thread_id>"`
 for CLI children and include this wakeup on questions or completion in the brief.
@@ -105,17 +128,19 @@ Invoke the installed `agroute` and `howhard` skills in that checkout. Follow
 quota or a trust prompt directly to the owner and stop. Never approve trust
 automatically with `agr config trust` or launch an unrouted child.
 
-For either background mode, save the route, handle and project row’s
-`org_nodes` ID as `<project_node_id>`. Include the ID in the brief if known.
+For either background mode, save the route, handle, `<launch-repo-dir>` and
+project row’s `org_nodes` ID as `<project_node_id>`; run `agr send` and
+`agr close` for that route from that repository. Include the ID in the brief if
+known.
 Otherwise the child can find it with `portula org --json`. Use the recorded ID
 (for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
 
 - **`execution_mode == "native"`** Call Codex `spawn_agent`, Claude Code `Agent`
   or Antigravity `swarm` / `invoke_subagent` with the exact `invocation.parameters`.
   Native tools accept no shell `env` map, so the launch sets no `PORTULA_*`
-  variables on the native session. The brief carries the role, project scope
-  and parent baton. The portfolio coordinator records the project row and
-  uses native messages for replies.
+  variables on the native session. The brief carries the role, project scope,
+  repositories and parent baton. The portfolio coordinator records the project
+  row and uses native messages for replies.
   - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
     `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --label "<project>: <goal>"`.
   - On Claude Code and Antigravity, `portula hook session-start` registers the
@@ -123,7 +148,7 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
     runs `portula org update <node_id> --role project-coordinator --label "<project>: <goal>"`.
     If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --label "<project>: <goal>"`.
 - **`execution_mode == "cli"`** Run the planned `agr exec` asynchronously inside
-  `<repo-dir>`. In the same background command, export the following variables
+  `<launch-repo-dir>`. In the same background command, export the following variables
   before executing the plan so the child CLI's `portula hook session-start`
   receives them directly and automatically registers `<project_node_id>`
   (`<host>:<session_id>`) under `baton:<name>`.
@@ -138,11 +163,10 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
   Relay decisions with `agr send <route_id> "<owner decision>"` in the background.
   For Codex with `--no-daemon`, let background task completion wake the portfolio turn.
 - **Dedicated child baton (opt-in only):**
-  - Run `(cd <repo-dir> && portula coord --name <project> --parent
-    "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` from `<project>`'s
-    directory (so `start_dir` records `<repo-dir>`) only when the owner
-    explicitly wants a separate child tmux pane with its own independent
-    cross-host baton handoffs.
+  - Run `(cd <launch-repo-dir> && portula coord --name <project> --parent
+    "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` (so `start_dir` records
+    `<launch-repo-dir>`) only when the owner explicitly wants a separate child
+    tmux pane with its own independent cross-host baton handoffs.
 
 ## 4. Bubble-up Q&A, cross-project relay, and pause/stop hygiene
 
@@ -154,11 +178,11 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
      --status waiting \
      --label "<project>: awaiting owner ruling on <topic>"
    ```
-2. **Batch concisely in chat:** if both `billing-api` and `sdk` have pending
-   questions, present one grouped turn:
-   - **`billing-api`** — *Prorate mid-cycle plan upgrades immediately or on the
+2. **Batch concisely in chat:** if both `usage-billing` and `retry-headers` have
+   pending questions, present one grouped turn:
+   - **`usage-billing`** — *Prorate mid-cycle plan upgrades immediately or on the
      next invoice? (Recommended: next invoice, matching existing downgrade behavior.)*
-   - **`sdk`** — *Ready to tag `v1.4.2` after PR #88 landed; approve release tag?*
+   - **`retry-headers`** — *Ready to tag `v1.4.2` after PR #88 landed; approve release tag?*
 3. **Resume immediately after owner reply:**
    ```sh
    portula org update <node_id> \
@@ -168,27 +192,35 @@ Otherwise the child can find it with `portula org --json`. Use the recorded ID
    Forward each ruling to its `project-coordinator` in the background and end
    the turn.
 
-### Cross-project dependency relay (`billing-api` -> `sdk`)
+### Cross-project dependency relay (`usage-billing` -> `retry-headers`)
 
-When `billing-api`'s `project-coordinator` discovers that `sdk` strips an
-idempotency header needed by `billing-api`:
+`usage-billing`'s `project-coordinator` discovers that `sdk` strips an
+idempotency header that its billing calls need. Header handling on retries
+belongs to the running `retry-headers` project.
 
-1. Keep `billing-api`'s `project-coordinator` strictly inside `billing-api` (mark
-   its node `waiting` with `--label "billing-api: waiting on sdk header fix"` if
-   blocked, or let it continue unblocked `billing-api` tickets).
-2. Check whether `sdk` already has an active `project-coordinator`:
-   - **Yes:** send the concrete reproduction and required contract to `sdk`'s
-     existing `project-coordinator`.
-   - **No:** launch one background `project-coordinator` for `sdk` with a
-     focused charter (asking the owner first only if changing `sdk` carries an
-     unsettled breaking/policy choice).
-3. Record `billing-api -> sdk` in the portfolio registry. When `sdk` lands the
-   fix, forward the commit/PR/version to `billing-api`'s `project-coordinator`
-   and flip `billing-api` back to `active`.
+1. Keep `usage-billing` inside its charter: it does not patch `sdk` (mark its
+   node `waiting` with `--label "usage-billing: waiting on retry-headers"` if
+   blocked, or let it continue unblocked tickets).
+2. In the portfolio, find who owns the behavior:
+
+   | Owner of the prerequisite | Action |
+   | --- | --- |
+   | A running project (`retry-headers` here) | Send the reproduction and required contract to its existing `project-coordinator`. |
+   | Nobody, and it is part of `usage-billing`'s feature | Amend that charter to add the `sdk` scope and repository, and tell its coordinator, which routes the `sdk` worker inside `sdk`. |
+   | Nobody, and it is separate work | Launch one background `project-coordinator` with a focused charter. |
+
+   Ask the owner first only if the change carries an unsettled breaking or
+   policy choice.
+3. Record `usage-billing -> retry-headers` in the portfolio registry. When the
+   fix lands, forward the commit/PR/version to `usage-billing`'s
+   `project-coordinator` and flip it back to `active`.
+
+The same relay applies when both projects work in one repository: the boundary
+is the owned scope, not the checkout.
 
 When a routed project completes or stops, record its actual outcome and
-measured usage in `<repo-dir>` using `howhard` and `agr close` per the installed
-skills. Close its non-baton subtree with `portula org done <node_id> --recursive`.
+measured usage using `howhard` and `agr close` per the installed skills, each
+route from the repository that planned it. Close its non-baton subtree with `portula org done <node_id> --recursive`.
 
 ### Stop vs. pause subtree cleanup (`portula org done --recursive`)
 
@@ -197,18 +229,21 @@ Closing a project's root `org_nodes` row alone would leave any child
 `portula org` and `portula tui`. Always close the whole non-baton subtree
 atomically with `--recursive`:
 
-```sh
-# Hard stop ("Stop working on billing-api"):
-# 1. Interrupt background project-coordinator + in-flight workers and close worker routes.
-# 2. Post partial state on interrupted tickets and clear tracker assignees.
-# 3. Finish the entire active/waiting org subtree in one transaction:
-portula org done <node_id> --recursive --label "billing-api: stopped by owner"
+Each command closes one project's subtree; other projects in the same repository
+keep running.
 
-# Graceful pause ("Pause billing-api"):
+```sh
+# Hard stop ("Stop working on usage-billing"):
+# 1. Interrupt background project-coordinator + in-flight workers and close worker routes.
+# 2. Post partial state on this project's interrupted tickets and clear their assignees.
+# 3. Finish the entire active/waiting org subtree in one transaction:
+portula org done <node_id> --recursive --label "usage-billing: stopped by owner"
+
+# Graceful pause ("Pause usage-billing"):
 # 1. Stop starting new items; let a running safe landing gate finish or detach external CI.
 # 2. Save resumable ticket comments + portfolio registry pointer.
 # 3. Finish the active/waiting org subtree while keeping the paused charter resumable:
-portula org done <node_id> --recursive --label "billing-api: paused (resumable)"
+portula org done <node_id> --recursive --label "usage-billing: paused (resumable)"
 ```
 
 `--recursive` marks `<node_id>` and every `active` or `waiting` non-`baton`
@@ -234,8 +269,11 @@ space (never in tracked repository files), reconciled against `portula org --jso
 {
   "baton": "portfolio",
   "projects": {
-    "billing-api": {
-      "repo_dir": "<workspace>/billing-api",
+    "usage-billing": {
+      "scope": "Usage-based invoice line items: metering aggregation and invoice webhook",
+      "repo_dirs": ["<workspace>/billing-api"],
+      "launch_repo_dir": "<workspace>/billing-api",
+      "tickets": ["billing-api#12", "billing-api#13"],
       "status": "waiting_owner",
       "org_node_id": "claude:proj-billing-01",
       "handle": {"kind": "claude-session", "id": "proj-billing-01"},
@@ -244,17 +282,36 @@ space (never in tracked repository files), reconciled against `portula org --jso
         "done_when": "Metering aggregator + webhook PRs landed with green gate",
         "approval_gates": ["production migration", "release tag"]
       },
-      "depends_on": ["sdk"],
+      "depends_on": ["retry-headers"],
       "pending_question": "Prorate mid-cycle plan upgrades immediately or on next invoice?"
     },
-    "sdk": {
-      "repo_dir": "<workspace>/sdk",
+    "retry-headers": {
+      "scope": "429 retry handling: Retry-After and idempotency headers",
+      "repo_dirs": ["<workspace>/sdk"],
+      "launch_repo_dir": "<workspace>/sdk",
+      "tickets": ["sdk#21"],
       "status": "active",
       "org_node_id": "codex:proj-sdk-02",
       "handle": {"kind": "codex-thread", "id": "proj-sdk-02"},
       "charter": {
         "goal": "Preserve Retry-After and idempotency headers on 429 retries",
         "done_when": "Fix + regression test PR landed on main",
+        "approval_gates": ["package publish"]
+      },
+      "depends_on": [],
+      "pending_question": null
+    },
+    "request-tracing": {
+      "scope": "Trace ID from sdk requests into billing-api logs",
+      "repo_dirs": ["<workspace>/sdk", "<workspace>/billing-api"],
+      "launch_repo_dir": "<workspace>/sdk",
+      "tickets": ["sdk#24", "billing-api#15"],
+      "status": "active",
+      "org_node_id": "claude:proj-trace-03",
+      "handle": {"kind": "claude-session", "id": "proj-trace-03"},
+      "charter": {
+        "goal": "Carry one trace ID from sdk calls into billing-api logs",
+        "done_when": "sdk header PR and billing-api logging PR both landed",
         "approval_gates": ["package publish"]
       },
       "depends_on": [],

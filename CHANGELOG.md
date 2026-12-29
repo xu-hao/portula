@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed
+
+- `portfolio-coordinator` Project Charters now describe semantic projects instead of
+  one Git repository each (#38). A project is one cohesive feature, improvement, or
+  fix, with at most one active `project-coordinator`. Disjoint projects may run
+  concurrently in one repository, and one project may span repositories, routing and
+  gating each worker in the repository it edits. A prerequisite that another project
+  owns, or that the charter does not cover, goes back through the portfolio. Charter,
+  brief and registry templates, the managed hook guidance, and a new report
+  (`docs/semantic-projects.md`) say the same. The store and CLI are unchanged.
+
 ## 0.5.0 (2026-12-28)
 
 ### Upgrade
