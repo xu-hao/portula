@@ -814,6 +814,28 @@ def test_tui_passes_its_options_to_the_view(repo: Path, monkeypatch: pytest.Monk
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(55, 24), (60, 24)])
+async def test_narrow_split_pane_widths_render_cleanly(
+    store: BatonStore, size: tuple[int, int]
+) -> None:
+    app = build(store)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        table = app.query_one("#org", DataTable)
+        # Core columns STATE..NODE must fit completely within a narrow split pane (no clipped NODE).
+        cols = list(table.ordered_columns)
+        node_end = sum(col.get_render_width(table) for col in cols[:7])
+        assert node_end <= table.size.width, (
+            f"NODE column ends at {node_end}, exceeding split width {table.size.width}"
+        )
+        assert rendered_table_column(app, "org", "NODE")[0] == "pf:all"
+        # Switching to batons view also renders without errors.
+        await pilot.press("v")
+        await pilot.pause()
+        assert keys(app, "batons") == ["ops", "ops-api"]
+
+
 def test_without_textual_tui_names_the_scriptable_view_and_exits_2(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1239,12 +1239,14 @@ def test_only_documented_prefix_keys_are_bound(harness: TmuxHarness) -> None:
     h = harness
     code, _, err = h.cli("coord", "--host", "codex", "--no-attach")
     assert code == 0, err
-    version = h.tmux("display-message", "-p", "#{version}").stdout
-    match = re.match(r"(\d+)\.(\d+)", version)
-    assert match is not None, version
-    expected = {"C-]": "send-prefix", "d": "detach-client"}
-    if tuple(map(int, match.groups())) >= (3, 3):
-        expected["o"] = "display-popup"
+    expected = {
+        "C-]": "send-prefix",
+        "d": "detach-client",
+        "o": "run-shell",
+        "Left": "select-pane",
+        "Right": "select-pane",
+        ";": "last-pane",
+    }
 
     bindings = h.tmux("list-keys", "-T", "prefix")
     assert bindings.returncode == 0, bindings.stderr
@@ -1307,45 +1309,127 @@ def use_state_folder(h: TmuxHarness, name: str) -> None:
     h.socket = tmux_socket_name(h.state_root)
 
 
+def list_window_panes(h: TmuxHarness, session: str) -> list[dict[str, str]]:
+    """Return pane metadata (id, active, left, width, org tag) for *session*."""
+    proc = h.tmux(
+        "list-panes", "-t", f"={session}:",
+        "-F", "#{pane_id}\t#{pane_active}\t#{pane_left}\t#{pane_width}\t#{@portula-org}",
+    )
+    if proc.returncode != 0:
+        return []
+    panes: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 5:
+            panes.append({
+                "id": parts[0],
+                "active": parts[1],
+                "left": parts[2],
+                "width": parts[3],
+                "org": parts[4],
+            })
+    return panes
+
+
+def wait_for_org_pane(h: TmuxHarness, session: str, *, timeout: float = 20.0) -> dict[str, str]:
+    def find() -> dict[str, str] | None:
+        return next((p for p in list_window_panes(h, session) if p["org"] == "1"), None)
+
+    pane = wait_for(find, what=f"@portula-org split pane in {session}", timeout=timeout)
+    assert isinstance(pane, dict)
+    return pane
+
+
+def wait_for_no_org_pane(h: TmuxHarness, session: str, *, timeout: float = 20.0) -> None:
+    wait_for(
+        lambda: all(p["org"] != "1" for p in list_window_panes(h, session)),
+        what=f"@portula-org split pane to close in {session}",
+        timeout=timeout,
+    )
+
+
 @requires_tmux
 @pytest.mark.parametrize("folder", ["state", "my state", "a#b", "a;b", "a'b\"c", "$HOME", "#{pane_id}", "%1\\n"])
-def test_the_org_chart_opens_over_the_coordinator(harness: TmuxHarness, folder: str) -> None:
+def test_the_org_chart_opens_in_a_right_split_pane_and_toggles_cleanly(
+    harness: TmuxHarness, folder: str
+) -> None:
     h = harness
     use_state_folder(h, folder)
+    session = tmux_session_name("billing")
     client = PtyClient(h, "coord", "--name", "billing", "--host", "codex")
     try:
         client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
         h.record_server_pid()
         bound = h.tmux("list-keys", "-T", "prefix", "o").stdout
-        assert "display-popup" in bound
+        assert "run-shell" in bound and "display-popup" not in bound
         assert "org: Ctrl+] o" in h.tmux("show-options", "-gv", "status-right").stdout
         client.wait_for_output("org: Ctrl+] o · detach: Ctrl+] d".encode())
-        mark = len(client.output)
+
+        initial = list_window_panes(h, session)
+        assert len(initial) == 1
+        coord_pane_id = initial[0]["id"]
+
+        # Open right-hand split pane; coordinator pane stays focused on the left.
         client.send(b"\x1do")
-        # The chart is that of this store, whatever its folder is called.
-        client.wait_for_output(b"PORTULA", start=mark)
-        client.wait_for_output(b"baton:billing", start=mark)
+        org_pane = wait_for_org_pane(h, session)
+        panes = list_window_panes(h, session)
+        assert len(panes) == 2
+        coord_pane = next(p for p in panes if p["id"] == coord_pane_id)
+        assert int(org_pane["left"]) > int(coord_pane["left"])
+        assert coord_pane["active"] == "1" and org_pane["active"] == "0"
+
+        # Wait until the TUI renders this store's content in the right pane.
+        wait_for(
+            lambda: "baton:billing" in h.tmux("capture-pane", "-p", "-t", org_pane["id"]).stdout,
+            what="portula tui to show baton:billing in split pane",
+        )
+        assert "PORTULA" in h.tmux("capture-pane", "-p", "-t", org_pane["id"]).stdout
+
+        # Focus navigation: Right -> org pane, Left -> coord pane, ';' -> last pane (org).
+        client.send(b"\x1d\x1b[C")
+        wait_for(
+            lambda: any(p["id"] == org_pane["id"] and p["active"] == "1" for p in list_window_panes(h, session)),
+            what="Ctrl+] Right to focus org pane",
+        )
+        client.send(b"\x1d\x1b[D")
+        wait_for(
+            lambda: any(p["id"] == coord_pane_id and p["active"] == "1" for p in list_window_panes(h, session)),
+            what="Ctrl+] Left to focus coordinator pane",
+        )
+        client.send(b"\x1d;")
+        wait_for(
+            lambda: any(p["id"] == org_pane["id"] and p["active"] == "1" for p in list_window_panes(h, session)),
+            what="Ctrl+] ; to toggle back to org pane",
+        )
+
+        # Pressing Ctrl+] o again closes the existing org pane instead of duplicating it.
+        client.send(b"\x1do")
+        wait_for_no_org_pane(h, session)
+        assert len(list_window_panes(h, session)) == 1
+
+        # Re-open, focus it, and quit cleanly with 'q'.
+        client.send(b"\x1do")
+        org_pane2 = wait_for_org_pane(h, session)
+        wait_for(
+            lambda: "PORTULA" in h.tmux("capture-pane", "-p", "-t", org_pane2["id"]).stdout,
+            what="portula tui to re-open",
+        )
+        client.send(b"\x1d\x1b[C")
+        wait_for(
+            lambda: any(p["id"] == org_pane2["id"] and p["active"] == "1" for p in list_window_panes(h, session)),
+            what="Ctrl+] Right to focus reopened org pane",
+        )
         client.send(b"q")
-        assert_popup_closed(h, client)
+        wait_for_no_org_pane(h, session)
+        assert len(list_window_panes(h, session)) == 1
         h.release("codex")
+        assert client.wait() == 0
     finally:
         client.kill()
 
 
-def assert_popup_closed(h: TmuxHarness, client: PtyClient) -> None:
-    """While a popup is open it takes every key, so only a closed one lets the client detach."""
-    def detached() -> bool:
-        if client.proc.poll() is None:
-            client.send(b"\x1dd")
-            time.sleep(0.2)
-        return client.proc.poll() is not None
-
-    wait_for(detached, what="the client to detach")
-    assert client.wait() == 0
-
-
 @requires_tmux
-def test_without_textual_the_popup_shows_the_plain_chart_until_enter(
+def test_without_textual_the_split_pane_shows_the_plain_chart_until_enter(
     harness: TmuxHarness, tmp_path: Path
 ) -> None:
     h = harness
@@ -1353,18 +1437,81 @@ def test_without_textual_the_popup_shows_the_plain_chart_until_enter(
     missing.mkdir(parents=True)
     (missing / "__init__.py").write_text("raise ImportError('not installed')\n", encoding="utf-8")
     h.env["PYTHONPATH"] = f"{missing.parent}{os.pathsep}{h.env['PYTHONPATH']}"
+    session = tmux_session_name("billing")
     client = PtyClient(h, "coord", "--name", "billing", "--host", "codex")
     try:
         client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
         h.record_server_pid()
-        mark = len(client.output)
         client.send(b"\x1do")
-        client.wait_for_output(b"Press Enter to close", start=mark)
-        assert b"baton:billing" in client.output[mark:]
+        org_pane = wait_for_org_pane(h, session)
+        wait_for(
+            lambda: "Press Enter to close" in h.tmux("capture-pane", "-p", "-t", org_pane["id"]).stdout,
+            what="plain org chart fallback in split pane",
+        )
+        assert "baton:billing" in h.tmux("capture-pane", "-p", "-t", org_pane["id"]).stdout
+        client.send(b"\x1d\x1b[C")
+        wait_for(
+            lambda: any(p["id"] == org_pane["id"] and p["active"] == "1" for p in list_window_panes(h, session)),
+            what="focus plain org pane",
+        )
         client.send(b"\r")
-        assert_popup_closed(h, client)
+        wait_for_no_org_pane(h, session)
+        client.send(b"\x1dd")
+        assert client.wait() == 0
     finally:
         client.kill()
+
+
+@requires_tmux
+def test_org_split_pane_survives_handoff_and_closes_on_permanent_exit(harness: TmuxHarness) -> None:
+    h = harness
+    session = tmux_session_name("portfolio")
+    client = PtyClient(h, "coord", "--host", "codex")
+    try:
+        client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
+        h.record_server_pid()
+        client.send(b"\x1do")
+        org_pane = wait_for_org_pane(h, session)
+        wait_for(
+            lambda: "PORTULA" in h.tmux("capture-pane", "-p", "-t", org_pane["id"]).stdout,
+            what="org split pane ready",
+        )
+        # Hand off to agy: the right-hand org pane stays open and keeps the same pane id.
+        h.release("codex", handoff_to="agy", prompt="Next gen")
+        client.wait_for_output(b"FAKE-HOST agy gen=2 ready")
+        panes_after = list_window_panes(h, session)
+        assert len(panes_after) == 2
+        assert any(p["id"] == org_pane["id"] and p["org"] == "1" for p in panes_after)
+
+        # Permanent exit (/exit without handoff) closes the entire session cleanly.
+        h.release("agy")
+        assert client.wait() == 0
+    finally:
+        client.kill()
+    h.assert_server_cleaned_up()
+
+
+@requires_tmux
+def test_org_split_pane_closes_on_release_exit(harness: TmuxHarness) -> None:
+    h = harness
+    session = tmux_session_name("portfolio")
+    client = PtyClient(h, "coord", "--host", "codex")
+    try:
+        client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
+        h.record_server_pid()
+        client.send(b"\x1do")
+        org_pane = wait_for_org_pane(h, session)
+        wait_for(
+            lambda: "PORTULA" in h.tmux("capture-pane", "-p", "-t", org_pane["id"]).stdout,
+            what="org split pane ready",
+        )
+        code, _, err = h.cli("handoff", "--release")
+        assert code == 0, err
+        h.release("codex")
+        assert client.wait() == 0
+    finally:
+        client.kill()
+    h.assert_server_cleaned_up()
 
 
 @requires_tmux
@@ -1373,8 +1520,11 @@ def test_attaching_gives_a_server_that_already_runs_the_org_key(harness: TmuxHar
     code, _, err = h.cli("coord", "--name", "billing", "--host", "codex", "--no-attach")
     assert code == 0, err
     h.wait_for_launch("codex")
-    # As 0.2.0 configured it.
+    # As an older release configured it.
     h.tmux("unbind-key", "-T", "prefix", "o")
+    h.tmux("unbind-key", "-T", "prefix", "Left")
+    h.tmux("unbind-key", "-T", "prefix", "Right")
+    h.tmux("unbind-key", "-T", "prefix", ";")
     h.tmux("set-option", "-g", "status-right", " detach: Ctrl+] d ")
     added = h.tmux("bind-key", "-T", "prefix", "c", "new-window")
     assert added.returncode == 0, added.stderr
@@ -1382,10 +1532,15 @@ def test_attaching_gives_a_server_that_already_runs_the_org_key(harness: TmuxHar
     client = PtyClient(h, "attach", "--name", "billing")
     try:
         client.wait_for_output("org: Ctrl+] o · detach: Ctrl+] d".encode())
-        assert "display-popup" in h.tmux("list-keys", "-T", "prefix", "o").stdout
+        bound_o = h.tmux("list-keys", "-T", "prefix", "o").stdout
+        assert "run-shell" in bound_o and "display-popup" not in bound_o
+        assert "select-pane" in h.tmux("list-keys", "-T", "prefix", "Left").stdout
+        assert "select-pane" in h.tmux("list-keys", "-T", "prefix", "Right").stdout
+        assert "last-pane" in h.tmux("list-keys", "-T", "prefix", ";").stdout
         assert h.tmux("list-keys", "-T", "prefix", "c").stdout == ""
         assert h.tmux("show-options", "-s", "terminal-features").stdout == features
-        assert_popup_closed(h, client)
+        client.send(b"\x1dd")
+        assert client.wait() == 0
     finally:
         client.kill()
 
