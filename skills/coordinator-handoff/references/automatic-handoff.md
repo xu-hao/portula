@@ -72,7 +72,8 @@ portula handoff --check --json
 Explicit `--host` on `portula coord` and `--to <host>` on `portula handoff` skip
 snapshot evaluation. Every `portula coord` still requires agroute (`agr`) and
 howhard (`howhard`) on `PATH`. Run `gardenia host setup` to install the companions.
-Portfolio routing requires their installed skills in the project Git directory.
+Portfolio routing requires their installed skills in each participating project
+Git checkout.
 The agrein workflow is optional and portula keeps its own isolated state.
 
 ## Owner-gate and session-bound safety

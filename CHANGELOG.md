@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Changed
+
+- `portfolio-coordinator` Project Charters now describe semantic projects instead of
+  one Git repository each (#38). A project is one cohesive feature, improvement, or
+  fix, with at most one active `project-coordinator`. Disjoint projects may run
+  concurrently in one repository, and one project may span repositories, routing and
+  gating each worker in the repository it edits. A prerequisite that another project
+  owns, or that the charter does not cover, goes back through the portfolio. Paused
+  projects retain ownership: resume the owner for dependency relay; resolve overlaps
+  by merging or transferring scope and tickets before widening another charter.
+  Skills, charter/brief/registry templates, and usage docs describe these rules.
+- **Coordinators Coordinate (No Long Work Inline):** `portfolio-coordinator`,
+  `project-coordinator`, and `epic-coordinator` keep coordination and communication
+  fast and unblocked. Only short, 1-turn coordination work stays inline:
+  charter/scope intake, quick read-only checks, tracker/DAG upkeep, routing, Q&A
+  relay, and org-chart hygiene. Never perform long or multi-turn work inline.
+  All such work, including multi-file research, architecture/design specifications,
+  technical reports, implementation, bug fixes, and reviews, must be delegated to
+  background child coordinators (`project-coordinator` / `epic-coordinator`) or
+  dedicated `leaf-worker` / `reviewer` sessions; child coordinators delegate
+  execution too.
+- **Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):** skip
+  `epic-coordinator` when a semantic project is a single flat epic or <= 5
+  standalone/leaf tickets (no nested sub-epics); `project-coordinator` runs the
+  flat DAG and dispatches `leaf-worker` and `reviewer` directly instead of adding
+  a 1:1 middleman hop. Spawn `epic-coordinator`s when a semantic project spans
+  >= 2 concurrent epics / sub-epics (or a large multi-wave epic with > 5 tickets /
+  nested sub-epics), with each owning one epic's internal parent/child links,
+  dependency DAG, and worker/review loop while `project-coordinator` coordinates
+  across epics, cross-repo dependencies, and milestone readiness. These are skill
+  and prose changes only; runtime code, tests, the store, and the CLI are
+  unchanged.
+
 ## 0.5.0 (2026-12-28)
 
 ### Upgrade
