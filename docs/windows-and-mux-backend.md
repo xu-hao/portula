@@ -375,8 +375,8 @@ The check comes before the baton, its generation, or its prompt changes, and is 
 ### When a batch file is allowed
 
 The danger is text from outside, not the batch file. `agr` only ever gets fixed words:
-`usage show --json` to read the quota, or `usage probe --json` to refresh it, which no command
-does yet. So `agr.cmd` may run. The user may set another command as `[coord].quota_cmd`. Either
+`usage show --json` to read the quota, or `usage probe --json` to refresh it, which the loop
+in the pane does for its quota check. So `agr.cmd` may run. The user may set another command as `[coord].quota_cmd`. Either
 one may be a batch file unless `cmd_exe_would_alter` finds a control character or one of these
 in its path or arguments:
 
