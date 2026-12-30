@@ -65,6 +65,10 @@
   the fallback outside a supervised session. `docs/baton-protocol.md` derives the
   rules, the timing, and the limits (#77).
 
+- Add the first-principles technical report `docs/windows-and-mux-backend.md` on the tmux and
+  Zellij backends, private state on Windows, the refusal of batch file hosts, and process
+  lineage, with its constants and tables checked in `tests/test_windows_report.py` (#67).
+
 - On Windows, never start a coordinator host through a `.cmd` or `.bat` file, because
   `cmd.exe` could cut the prompt at a newline or run parts of it as commands. A native
   `.exe` anywhere on `PATH` is used even when a batch file comes first; otherwise

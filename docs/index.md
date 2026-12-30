@@ -28,6 +28,7 @@ detached-coordinators
 quota-exhaustion
 causal-ledger
 mux-backend
+windows-and-mux-backend
 windows-files
 win32-process
 tmux-attachment
