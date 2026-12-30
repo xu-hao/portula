@@ -8,7 +8,8 @@ description: >-
   `project-coordinator` per semantic project (a cohesive feature, improvement,
   or fix, not a repository) and end the turn immediately, relay owner
   questions and live approvals (`portula org update`), route cross-project
-  dependencies, pause or stop projects cleanly (`portula org done --recursive`),
+  dependencies, complete, pause or stop projects cleanly with their outcome
+  (`portula org done --recursive --outcome`),
   and preserve the portfolio registry across `portula handoff`.
 ---
 
@@ -272,8 +273,15 @@ history, make every launch brief self-contained:
   `agr close` per both skills alongside org cleanup. Never count an interruption
   as a success.
 - **Completion & on-demand inspection:** when a project finishes its charter,
-  close its subtree with `portula org done <node_id> --recursive` and report the
-  outcome concisely. Answer *"what's running?"* or org-chart requests on demand
+  close its subtree with `portula org done <node_id> --recursive --outcome completed`
+  and report the outcome concisely. **Record the outcome at every closing step**
+  (`completed`, `stopped`, `paused`, or `handed-over`), on the `project-coordinator` row and
+  never on a worker's: `portula tui` lists a project as completed only from this record, never
+  from the label. When a coordinator session ends because another one takes its project over,
+  close the old row with
+  `portula org done <old_node_id> --outcome handed-over`, without `--recursive` while its
+  workers go on. For a row that is already `done`, use
+  `portula org update <node_id> --outcome <outcome>`, which keeps its finish time. Answer *"what's running?"* or org-chart requests on demand
   with `portula org --format mobile` (fenced as `text` for narrow phone screens
   such as Claude Mobile), `markdown`, or `mermaid` (plus `--all` when history is
   requested). For one project, use `portula org --project <project>` (combinable
@@ -304,7 +312,7 @@ project, ask which project (or all of them) before interrupting anything.
      interrupted tracker tickets and clear their assignees so no ticket stays
      claimed by a stopped worker.
   3. Close `<project>`'s non-baton org-chart subtree atomically:
-     `portula org done <node_id> --recursive --label "<project>: stopped by owner"`
+     `portula org done <node_id> --recursive --outcome stopped --label "<project>: stopped by owner"`
      (where `<node_id>` is `<project>`'s non-baton `project-coordinator` node).
 - **"Pause `<project>`" (graceful park):**
   1. Stop starting new items in `<project>`. Ask a detached coordinator to pause
@@ -315,7 +323,7 @@ project, ask which project (or all of them) before interrupting anything.
      registry (`paused`, with branch/PR/next-step pointers). The paused project
      retains its charter scope and ownership until an explicit transfer or stop.
   3. Close `<project>`'s non-baton org-chart subtree via:
-     `portula org done <node_id> --recursive --label "<project>: paused (resumable)"`
+     `portula org done <node_id> --recursive --outcome paused --label "<project>: paused (resumable)"`
      so *"resume `<project>`"* restarts cleanly without re-interviewing the
      owner.
 - **If `<project>` holds its own dedicated child baton (`baton:<baton>`):**
@@ -326,7 +334,9 @@ project, ask which project (or all of them) before interrupting anything.
   pane then closes by itself) (or
   ask the owner to run `portula handoff --name <baton> --release` in a plain
   terminal), and close any remaining non-baton delegated org subtrees beneath
-  `baton:<baton>` via `portula org done <child_node_id> --recursive`.
+  `baton:<baton>` via `portula org done <child_node_id> --recursive`. Once the baton is
+  released, record how its project ended with
+  `portula org update baton:<baton> --project "<project>" --outcome <completed|stopped|paused>`.
 
 ## 6. Handoff continuity
 
@@ -338,7 +348,8 @@ repository and outside host scratch—reconciled against `portula org --json`,
 `portula status --json`, and live trackers—and carry it across cross-host baton
 transfers following [coordinator-handoff](../coordinator-handoff/SKILL.md).
 Detached coordinators keep running through a handoff: the successor checks each
-recorded PID, arms new watchers, and relaunches only native ones. After a handoff
+recorded PID, arms new watchers, and relaunches only native ones, whose old rows it closes
+with `portula org done <old_node_id> --outcome handed-over`. After a handoff
 the managed pane switches hosts by itself; exit by hand only outside a supervised
 session. If this host runs out of quota entirely, the pane hands the baton off
 itself (trigger `quota-exhausted`) with a recovery prompt from the `portula` store,

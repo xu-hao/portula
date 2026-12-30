@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
 from html import escape as escape_html
@@ -329,6 +329,141 @@ def build_org_view(
         "nodes": flat_nodes,
         "roots": roots,
     }
+
+
+def _finish_time(node: Mapping[str, object]) -> datetime:
+    value = node.get("finished_at") or node["updated_at"]
+    return _parse_stored_timestamp(value, field="finished_at")
+
+
+def _project_ending(
+    nodes: Sequence[Mapping[str, object]],
+    sessions: Sequence[Mapping[str, object]],
+    lapsed: Collection[str],
+) -> tuple[str, Mapping[str, object]]:
+    """How a project stands, and the coordinator session that decides it.
+
+    ``running`` while any node lives, else the latest ``completed``, ``stopped``, ``paused`` or
+    ``failed`` among *sessions*. ``restarted``: work went on after that without a new outcome.
+    ``unrecorded``: no session has any of these. A handover ends a session, never the project.
+    """
+    latest = max(sessions, key=lambda node: (_finish_time(node), str(node["node_id"])))
+    if any(node["status"] in ("active", "waiting") for node in nodes):
+        return "running", latest
+    verdicts: list[tuple[datetime, bool, str, str, Mapping[str, object]]] = []
+    for node in sessions:
+        node_id = str(node["node_id"])
+        if node["status"] == "failed":
+            verdict = "failed"
+        elif node_id in lapsed:
+            verdict = "restarted"
+        elif node["outcome"] in (None, "handed-over"):
+            continue
+        else:
+            verdict = str(node["outcome"])
+        # At the same instant, anything else wins over "completed".
+        verdicts.append((_finish_time(node), verdict != "completed", node_id, verdict, node))
+    if not verdicts:
+        return "unrecorded", latest
+    finished, _other, _node_id, state, decisive = max(verdicts, key=lambda entry: entry[:3])
+    if state == "completed" and any(
+        _parse_stored_timestamp(node["created_at"]) > finished for node in nodes
+    ):
+        state = "restarted"
+    return state, decisive
+
+
+def build_project_view(
+    store: BatonStore,
+    *,
+    baton: str | None = None,
+    now: str | None = None,
+    snapshot: BatonSnapshot | None = None,
+) -> list[dict[str, object]]:
+    """Every project of the store as one group, whatever the number of its coordinator sessions.
+
+    A node without a project belongs to its nearest ancestor's. Each group has the ``project``, its
+    ``state`` (see ``_project_ending``), the deciding ``session``, ``created_at``, ``finished_at``
+    and ``took`` (from the first node to that session's finish), the number of ``sessions``, and its
+    ``nodes`` in tree order, whose ``depth`` starts at 1 below the project. Completed projects come
+    first, then unrecorded ones, each newest finish first. The last group, with ``project`` and
+    ``state`` ``None``, has the finished nodes of no project with the ancestors that connect them,
+    and in ``live`` its running project coordinators. *baton* limits the nodes, not the states.
+    """
+    snap = snapshot if snapshot is not None else store.snapshot()
+
+    def chart(scope: str | None) -> list[dict[str, object]]:
+        view = build_org_view(store, baton=scope, include_all=True, now=now, snapshot=snap)
+        nodes = view["nodes"]
+        assert isinstance(nodes, list)
+        return nodes
+
+    scoped = {str(node["node_id"]) for node in chart(baton)} if baton is not None else None
+    whole: dict[str | None, list[dict[str, object]]] = {}
+    tops: dict[str | None, list[dict[str, object]]] = {}
+    shown: dict[str | None, list[dict[str, object]]] = {}
+    # The nodes from the root to the current one: project, and depth in its group if it is shown.
+    path: list[tuple[str | None, int]] = []
+    for node in chart(None):
+        del path[int(node["depth"]) :]
+        own = node.get("project")
+        project = str(own) if own is not None else path[-1][0] if path else None
+        same = [depth for above, depth in reversed(path) if above == project]
+        whole.setdefault(project, []).append(node)
+        if not same:
+            tops.setdefault(project, []).append(node)
+        depth = 0
+        if scoped is None or str(node["node_id"]) in scoped:
+            depth = 1 + next((above for above in same if above), 0)
+            shown.setdefault(project, []).append({**node, "depth": depth})
+        path.append((project, depth))
+
+    groups: list[dict[str, object]] = []
+    for project, nodes in shown.items():
+        if project is None:
+            continue
+        members = whole[project]
+        # A worker's outcome says nothing about the project; one without a project coordinator is
+        # judged by the nodes at its top.
+        sessions = [n for n in members if n["role"] == "project-coordinator"] or tops[project]
+        state, session = _project_ending(members, sessions, snap.lapsed_outcomes)
+        created = min(members, key=lambda n: _parse_stored_timestamp(n["created_at"]))["created_at"]
+        took = _finish_time(session) - _parse_stored_timestamp(created)
+        groups.append(
+            {
+                "project": project,
+                "state": state,
+                "session": session,
+                "sessions": sessions,
+                "created_at": created,
+                "finished_at": session.get("finished_at"),
+                "took": format_age(int(took.total_seconds())),
+                "nodes": nodes,
+            }
+        )
+    order = {"completed": 0, "unrecorded": 1}
+    groups.sort(key=lambda group: str(group["project"]))
+    groups.sort(key=lambda group: _finish_time(group["session"]), reverse=True)  # type: ignore[arg-type]
+    groups.sort(key=lambda group: order.get(str(group["state"]), 2))
+
+    loose = shown.get(None, [])
+    kept: list[dict[str, object]] = []
+    wanted = 0  # a node at a lower depth than this connects one that is kept
+    for node in reversed(loose):
+        depth = int(node["depth"])
+        if node["status"] not in ("active", "waiting") or depth < wanted:
+            kept.append(node)
+            wanted = depth
+    live = [
+        node
+        for node in loose
+        if node["role"] == "project-coordinator" and node["status"] in ("active", "waiting")
+    ]
+    if kept or live:
+        groups.append(
+            {"project": None, "state": None, "nodes": kept[::-1], "live": live}
+        )
+    return groups
 
 
 def _clean_single_line(text: object) -> str:
@@ -754,6 +889,7 @@ def org_update(
     baton: str | None = None,
     project: str | None = None,
     clear_project: bool = False,
+    outcome: str | None = None,
     now: str | None = None,
 ) -> dict[str, object]:
     """Update an existing org node and return ``portula-org-node-v1``."""
@@ -767,6 +903,7 @@ def org_update(
         baton=baton,
         project=project,
         clear_project=clear_project,
+        outcome=outcome,
         now=now,
     )
     return {
@@ -783,6 +920,7 @@ def org_done(
     failed: bool = False,
     label: str | None = None,
     recursive: bool = False,
+    outcome: str | None = None,
     now: str | None = None,
 ) -> dict[str, object]:
     """Mark an existing org node (and optional subtree) ``done`` or ``failed`` and return ``portula-org-node-v1``."""
@@ -791,6 +929,7 @@ def org_done(
         failed=failed,
         label=label,
         recursive=recursive,
+        outcome=outcome,
         now=now,
     )
     return {
@@ -822,6 +961,8 @@ def format_org_node_result_text(result: Mapping[str, object]) -> str:
         f"role={node['role']}",
         f"status={node['status']}",
     ]
+    if node.get("outcome"):
+        bits.append(f"outcome={node['outcome']}")
     if node.get("parent_node_id"):
         bits.append(f"parent={node['parent_node_id']}")
     if node.get("baton"):
@@ -1465,6 +1606,7 @@ __all__ = [
     "build_org_audit",
     "build_org_events_view",
     "build_org_view",
+    "build_project_view",
     "escape_mermaid_text",
     "format_age",
     "format_org_node_result_text",

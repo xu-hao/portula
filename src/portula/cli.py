@@ -54,6 +54,7 @@ from .validation import (
     HOSTS,
     ORG_FORMATS,
     ORG_NODE_STATUSES,
+    ORG_OUTCOMES,
     ORG_REGISTER_FIBER_KINDS,
     ROLES,
     PortulaError,
@@ -440,6 +441,12 @@ def build_parser() -> argparse.ArgumentParser:
     org_project_group.add_argument(
         "--clear-project", action="store_true", help="Clear this node's project assignment.",
     )
+    org_update_parser.add_argument(
+        "--outcome",
+        choices=ORG_OUTCOMES,
+        default=None,
+        help="How the project ended at this finished coordinator node, whose finish time stays.",
+    )
 
     org_done_parser = org_sub.add_parser(
         "done",
@@ -454,6 +461,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Mark the node (and any recursively finished descendants) as failed instead of done.",
     )
     org_done_parser.add_argument("--label", default=None, metavar="TEXT", help="Optional final label.")
+    org_done_parser.add_argument(
+        "--outcome",
+        choices=ORG_OUTCOMES,
+        default=None,
+        help="How the project ended at this coordinator node (not recorded on its descendants).",
+    )
     org_done_parser.add_argument(
         "--recursive",
         action="store_true",
@@ -899,6 +912,7 @@ def main(
                     baton=args.baton,
                     project=args.project,
                     clear_project=args.clear_project,
+                    outcome=args.outcome,
                     now=args.now,
                 )
                 if args.as_json:
@@ -914,6 +928,7 @@ def main(
                     failed=args.failed,
                     label=args.label,
                     recursive=args.recursive,
+                    outcome=args.outcome,
                     now=args.now,
                 )
                 if args.as_json:

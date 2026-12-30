@@ -331,7 +331,8 @@ def _managed_guidance(baton: Mapping[str, object]) -> str | None:
         f"(PORTULA_ROLE=project-coordinator PORTULA_PARENT_NODE={baton_node} "
         'PORTULA_LABEL="<project>: <goal>") and end your turn immediately so chat stays '
         "responsive, relay owner questions/approvals via `portula org update` (waiting/active), "
-        "close stopped or paused project subtrees via `portula org done <node_id> --recursive`, "
+        "close completed, stopped, or paused project subtrees via `portula org done <node_id> "
+        "--recursive --outcome <completed|stopped|paused>`, "
         "and follow coordinator-handoff (`portula handoff --check`) at clean turn boundaries."
     )
 

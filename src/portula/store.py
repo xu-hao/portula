@@ -53,6 +53,7 @@ from .validation import (
     normalize_label,
     normalize_launch_mode,
     normalize_node_id,
+    normalize_org_outcome,
     normalize_org_source,
     normalize_org_status,
     normalize_pid,
@@ -159,6 +160,13 @@ CREATE INDEX IF NOT EXISTS idx_org_nodes_project
 
 CREATE INDEX IF NOT EXISTS idx_org_nodes_fiber_id
     ON org_nodes (fiber_id);
+
+CREATE TABLE IF NOT EXISTS org_outcomes (
+    node_id     TEXT PRIMARY KEY,
+    outcome     TEXT NOT NULL CHECK (outcome IN ('completed', 'stopped', 'paused', 'handed-over')),
+    finished_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS policy_epochs (
     epoch_id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -303,6 +311,8 @@ class BatonSnapshot:
     handoffs: list[dict[str, object]] = field(default_factory=list)
     damaged_batons: list[dict[str, str]] = field(default_factory=list)
     org_nodes: list[dict[str, object]] = field(default_factory=list)
+    # Nodes that ended completed, stopped, or paused once, and were started again since.
+    lapsed_outcomes: frozenset[str] = frozenset()
 
     def session(self, host: str, session_id: str) -> dict[str, object] | None:
         for row in self.sessions:
@@ -1504,7 +1514,55 @@ def _handoff_dict(row: sqlite3.Row) -> dict[str, object]:
     }
 
 
-def _org_node_dict(row: Mapping[str, object]) -> dict[str, object]:
+def _org_outcomes(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    """The outcome records by node ID; a store that only earlier releases wrote has none."""
+    if not _has_table(conn, "org_outcomes"):
+        return {}
+    return {str(row["node_id"]): row for row in conn.execute("SELECT * FROM org_outcomes")}
+
+
+def _current_outcome(
+    row: Mapping[str, object], record: Mapping[str, object] | None
+) -> str | None:
+    """The recorded outcome of an ``org_nodes`` row, if it belongs to the row's present finish.
+
+    Earlier releases restart and finish rows without knowing the record, so it names its finish.
+    """
+    if (
+        record is None
+        or row["status"] not in ("done", "released")
+        or row["finished_at"] != record["finished_at"]
+    ):
+        return None
+    return str(record["outcome"])
+
+
+def _record_outcome_in_tx(
+    conn: sqlite3.Connection, row: Mapping[str, object], outcome: str, *, timestamp: str
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO org_outcomes (node_id, outcome, finished_at, recorded_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT (node_id) DO UPDATE SET
+            outcome = excluded.outcome,
+            finished_at = excluded.finished_at,
+            recorded_at = excluded.recorded_at
+        """,
+        (row["node_id"], outcome, row["finished_at"], timestamp),
+    )
+
+
+def _written_org_node(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, object]:
+    """The node that a write returns, with its current outcome."""
+    record = conn.execute(
+        "SELECT * FROM org_outcomes WHERE node_id = ?", (row["node_id"],)
+    ).fetchone()
+    return _org_node_dict(row, outcome=_current_outcome(row, record))
+
+
+def _org_node_dict(
+    row: Mapping[str, object], *, outcome: str | None = None
+) -> dict[str, object]:
     keys = row.keys()
     raw_pid = row["pid"]
     pid = int(raw_pid) if type(raw_pid) is int and raw_pid >= 1 else None
@@ -1527,6 +1585,7 @@ def _org_node_dict(row: Mapping[str, object]) -> dict[str, object]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "finished_at": row["finished_at"],
+        "outcome": outcome,
         "fiber_id": row["fiber_id"] if "fiber_id" in keys else None,
         "fiber_kind": fiber_kind,
     }
@@ -1552,6 +1611,7 @@ def _virtual_baton_org_node(baton: Mapping[str, object]) -> dict[str, object]:
         "created_at": baton["created_at"],
         "updated_at": baton["updated_at"],
         "finished_at": baton["updated_at"] if is_released else None,
+        "outcome": None,
         "fiber_id": None,
         "fiber_kind": "baton",
     }
@@ -1772,8 +1832,9 @@ def read_snapshot_from_conn(conn: sqlite3.Connection | None) -> BatonSnapshot:
         _handoff_dict(row)
         for row in conn.execute("SELECT * FROM coordinator_handoffs ORDER BY handoff_id ASC").fetchall()
     ]
+    outcomes = _org_outcomes(conn)
     org_nodes = [
-        _org_node_dict(row)
+        _org_node_dict(row, outcome=_current_outcome(row, outcomes.get(str(row["node_id"]))))
         for row in _org_rows(conn)
         if row["role"] in ROLES
         and row["status"] in ORG_NODE_STATUSES
@@ -1793,6 +1854,13 @@ def read_snapshot_from_conn(conn: sqlite3.Connection | None) -> BatonSnapshot:
         handoffs=handoffs,
         damaged_batons=damaged,
         org_nodes=org_nodes,
+        lapsed_outcomes=frozenset(
+            node_id
+            for node in org_nodes
+            if node["outcome"] is None
+            and (node_id := str(node["node_id"])) in outcomes
+            and outcomes[node_id]["outcome"] != "handed-over"
+        ),
     )
 
 
@@ -3562,7 +3630,7 @@ class BatonStore:
                 launch_origin=launch_origin,
             )
 
-        return _org_node_dict(row)
+        return _written_org_node(conn, row)
 
     def upsert_org_node(
         self,
@@ -3698,9 +3766,13 @@ class BatonStore:
         project: str | None = None,
         clear_project: bool = False,
         pid: int | None = None,
+        outcome: str | None = None,
         now: str | None = None,
     ) -> dict[str, object]:
-        """Update attributes of an existing ``org_nodes`` row."""
+        """Update attributes of an existing ``org_nodes`` row.
+
+        *outcome* says how the work of a finished row ended, and leaves its ``finished_at`` alone.
+        """
         if clear_parent and parent_node_id is not None:
             raise PortulaError("org update: cannot combine --parent and --clear-parent")
         if clear_project and project is not None:
@@ -3715,10 +3787,11 @@ class BatonStore:
             and project is None
             and not clear_project
             and pid is None
+            and outcome is None
         ):
             raise PortulaError(
                 "org update: specify at least one of --status, --label, --parent, "
-                "--clear-parent, --role, --baton, --project, or --clear-project"
+                "--clear-parent, --role, --baton, --project, --clear-project, or --outcome"
             )
 
         norm_id = normalize_node_id(node_id, field="node_id")
@@ -3741,6 +3814,7 @@ class BatonStore:
         )
         norm_project = normalize_project(project, field="--project") if project is not None else None
         norm_pid = normalize_pid(pid, field="--pid") if pid is not None else None
+        norm_outcome = normalize_org_outcome(outcome) if outcome is not None else None
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
@@ -3793,6 +3867,11 @@ class BatonStore:
                 )
 
             next_status = norm_status if norm_status is not None else str(existing["status"])
+            if norm_outcome is not None and next_status not in ("done", "released"):
+                raise PortulaError(
+                    f"org update: {norm_id!r} is {next_status}, and only a done or released node "
+                    "has an --outcome"
+                )
             if norm_status is None:
                 next_finished = existing["finished_at"]
             elif norm_status in TERMINAL_ORG_STATUSES:
@@ -3868,7 +3947,9 @@ class BatonStore:
                 trigger="cli.org_update",
                 timestamp=timestamp,
             )
-            return _org_node_dict(row)
+            if norm_outcome is not None:
+                _record_outcome_in_tx(conn, row, norm_outcome, timestamp=timestamp)
+            return _written_org_node(conn, row)
 
     def finish_org_node(
         self,
@@ -3877,9 +3958,16 @@ class BatonStore:
         failed: bool = False,
         label: str | None = None,
         recursive: bool = False,
+        outcome: str | None = None,
         now: str | None = None,
     ) -> tuple[dict[str, object], list[str]]:
-        """Mark an existing non-baton ``org_nodes`` row (and optional active/waiting subtree) ``done`` or ``failed``."""
+        """Mark an existing non-baton ``org_nodes`` row (and optional active/waiting subtree) ``done`` or ``failed``.
+
+        *outcome* says how the work of *node_id* itself ended; descendants get none.
+        """
+        if failed and outcome is not None:
+            raise PortulaError("org done: cannot combine --failed and --outcome")
+        norm_outcome = normalize_org_outcome(outcome) if outcome is not None else None
         norm_id = normalize_node_id(node_id, field="node_id")
         norm_label = normalize_label(label, field="--label") if label is not None else None
         target_status = "failed" if failed else "done"
@@ -3926,6 +4014,8 @@ class BatonStore:
                 (norm_id,),
             ).fetchone()
             assert root_row is not None
+            if norm_outcome is not None:
+                _record_outcome_in_tx(conn, root_row, norm_outcome, timestamp=timestamp)
             root_trigger = "cli.org_done_failed" if failed else "cli.org_done"
             root_retire_seq = _append_ledger_event_in_tx(
                 conn,
@@ -4044,7 +4134,7 @@ class BatonStore:
                     )
                     updated_ids.append(cid)
 
-            return _org_node_dict(root_row), updated_ids
+            return _written_org_node(conn, root_row), updated_ids
 
     def list_ledger_events(
         self,
