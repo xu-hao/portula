@@ -20,6 +20,9 @@ _FORBIDDEN_WRITES = tuple(home / ".local" for home in _REAL_HOMES)
 _ALLOWED = (ROOT, Path(sys.prefix))
 _STRIP_PREFIXES = ("PORTULA_", "CLAUDE", "CODEX_", "AGY_", "ANTIGRAVITY_", "TMUX", "GIT_")
 _HOSTS = ("claude", "codex", "agy")
+# Optional companions that this machine may have installed. A coordinator's supervisor runs `agr`
+# when it finds one, so a real one would join every test of the loop; tests put a fake on PATH.
+_COMPANIONS = ("agr", "howhard")
 _PATH_EVENTS = {
     "open", "sqlite3.connect", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink",
     "os.link", "os.chmod", "os.listdir", "os.scandir",
@@ -109,6 +112,16 @@ def private_home(
     for name in list(os.environ):
         if name.startswith(_STRIP_PREFIXES):
             monkeypatch.delenv(name)
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join(
+            folder
+            for folder in os.environ.get("PATH", "").split(os.pathsep)
+            # A folder that also holds `git` is kept: the tests cannot do without that one.
+            if os.path.exists(os.path.join(folder, "git"))
+            or not any(os.path.exists(os.path.join(folder, name)) for name in _COMPANIONS)
+        ),
+    )
     home = tmp_path / "_home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))

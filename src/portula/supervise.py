@@ -183,13 +183,16 @@ def run_host(
     grace_seconds: float,
     terminate_seconds: float,
     poll_seconds: float = SUPERVISOR_POLL_SECONDS,
+    grace: Callable[[], float] | None = None,
 ) -> HostRun:
     """Run *argv* in the foreground until it exits or *should_stop* says that it must go.
 
     *should_stop* is asked every *poll_seconds*. Once it answers yes, the host has *grace_seconds*
     to finish what it is printing and leave by itself; then it is asked to leave (SIGTERM to its
     process group) and, *terminate_seconds* later, killed. A host that leaves by itself at any
-    moment before that keeps its own exit status and counts as a ``self-exit``.
+    moment before that keeps its own exit status and counts as a ``self-exit``. With *grace*, the
+    window is what that returns at the moment *should_stop* answers yes: a host that has nothing
+    to finish gets none.
 
     SIGINT sent to this process is passed on to the host. SIGTERM and SIGHUP are passed on too,
     the host is ended within *terminate_seconds*, and the signal then takes its usual effect here.
@@ -252,7 +255,7 @@ def run_host(
                 if leave_at is None and should_stop is not None and now >= next_poll:
                     next_poll = now + poll_seconds
                     if should_stop():
-                        leave_at = now + grace_seconds
+                        leave_at = now + (grace_seconds if grace is None else grace())
                 if leave_at is not None and time.monotonic() >= leave_at:
                     ending = True
                     _end(proc, signal.SIGTERM, terminate_seconds)

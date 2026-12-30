@@ -1,6 +1,7 @@
 """The tables of docs/baton-protocol.md are what the implementation does."""
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 import os
 from pathlib import Path
@@ -9,17 +10,21 @@ import sys
 
 import pytest
 
-from portula import config as portula_config, supervise
+from portula import config as portula_config, failover, quota, supervise
 from portula.validation import PortulaError
 from test_hooks import hook, repo, run, start_baton, store_for  # noqa: F401 (repo is a fixture)
+from test_quota_refresh import agent, at, evaluate, window
 
 REPORT = Path(__file__).resolve().parents[1] / "docs" / "baton-protocol.md"
 PROJECT = "project-coordinator"
 
 
 def table(header: str) -> list[list[str]]:
-    """The rows below the table header that starts with *header*, without code marks."""
-    lines = iter(REPORT.read_text(encoding="utf-8").splitlines())
+    """The rows below the table header that starts with *header*, without code marks.
+
+    A table may be indented, as one inside a list item is.
+    """
+    lines = (line.strip() for line in REPORT.read_text(encoding="utf-8").splitlines())
     next(line for line in lines if line.startswith(f"| {header} |"))
     next(lines)
     rows = []
@@ -184,3 +189,135 @@ def test_a_host_that_cannot_be_killed_fails_the_loop_after_one_wait(tmp_path: Pa
             signal_group(host.pid, signal.SIGKILL)
             real_popen.wait(host)
     assert waits == [0.1, 0.2]  # the termination bound, then the wait after the kill
+
+
+# ---------------------------------------------------------------------------
+# Failing over when the holder has no quota left
+# ---------------------------------------------------------------------------
+
+USAGE = {
+    "rate-limited": agent(rate_limited=True),
+    "usage unknown": agent(None, None),
+    "100% of a window that has reset": agent(session_5h=window(100.0, reset_in=-1)),
+    "not installed": agent(),
+}
+
+
+def usage(cell: str) -> dict[str, object]:
+    """The snapshot entry of a host whose fullest window is as *cell* says."""
+    if cell in USAGE:
+        return USAGE[cell]
+    used, _, name = cell.partition("% of ")
+    return agent(20.0, float(used)) if name == "weekly_7d" else agent(float(used.rstrip("%")), 20.0)
+
+
+@pytest.mark.parametrize("row", table("Holder"), ids=" / ".join)
+def test_failover_decisions(row: list[str]) -> None:
+    holder, claude, codex, stored, decision = row
+    cells = {"claude": claude, "codex": codex}
+    evaluation = evaluate(active="agy", agy=usage(holder), claude=usage(claude), codex=usage(codex))
+    ago = int(stored.split()[2]) if stored.startswith("last failover") else None
+    assert stored == "—" or ago is not None or stored == "a node under the baton is waiting"
+
+    made = failover.decide(
+        evaluation,
+        waiting=[{"node_id": "billing", "label": None}] if "waiting" in stored else [],
+        startable=lambda host: cells[host] != "not installed",
+        last_failover_at=None if ago is None else at(-ago),
+        now=at(0),
+        min_interval_seconds=portula_config.CoordConfig().failover_min_interval_seconds,
+    )
+
+    assert made.action + (f" to {made.target}" if made.target else "") == decision
+    assert (made.note is None) is (made.action in ("none", "failover"))
+
+
+@pytest.mark.parametrize("row", table("Minimum interval in seconds"), ids=" ".join)
+def test_failovers_in_the_hour_after_one(row: list[str]) -> None:
+    interval, check, most = (int(cell) for cell in row)
+    # The worst snapshot: whichever host holds the baton looks exhausted, and another one usable.
+    evaluation = evaluate(active="agy", agy=agent(100.0, 20.0))
+    last, count = at(0), 0
+    for moment in range(check, 3600 + 1, check):
+        made = failover.decide(
+            evaluation, waiting=[], startable=lambda host: True,
+            last_failover_at=last, now=at(moment), min_interval_seconds=interval,
+        )
+        if made.action == "failover":
+            last, count = at(moment), count + 1
+    assert count == most
+
+
+def test_failover_settings(tmp_path: Path) -> None:
+    coord = portula_config.CoordConfig()
+    low = {"quota_check_seconds": portula_config.MIN_QUOTA_CHECK_SECONDS, "failover_min_interval_seconds": 0}
+    high = portula_config._MAX_QUOTA_SECONDS
+    assert table("Setting") == [[key, f"{getattr(coord, key):g}", f"{low[key]:g}", f"{high:g}"] for key in low]
+    path = tmp_path / "portula.toml"
+    for key, lowest in low.items():  # either end is accepted, one step beyond it is refused
+        for value, accepted in ((lowest, True), (high, True), (lowest - 0.01, False), (high + 1, False)):
+            path.write_text(f"[coord]\n{key} = {value}\n", encoding="utf-8")
+            if accepted:
+                assert getattr(portula_config.load_config(start_dir=tmp_path, config_path=path).coord, key) == value
+            else:
+                with pytest.raises(PortulaError, match="number of seconds"):
+                    portula_config.load_config(start_dir=tmp_path, config_path=path)
+
+
+def refresh_seconds() -> float:
+    """The longest that one refresh takes with the default timeouts, as the quota report adds it up."""
+    read = inspect.signature(quota.refresh_usage_snapshot).parameters["snapshot_timeout"].default
+    probe = portula_config.CoordConfig().quota_probe_timeout_seconds
+    return read + probe + 2 * quota._PROBE_END_GRACE_SECONDS + read
+
+
+@pytest.mark.parametrize("row", table("Failover settings"), ids=lambda row: row[0])
+def test_longest_time_on_an_exhausted_host(row: list[str]) -> None:
+    name, check, refresh, polls, terminate, longest = row
+    coord = portula_config.CoordConfig()
+    expected = {
+        "defaults": (coord.quota_check_seconds, coord.handoff_terminate_seconds),
+        "lowest": (portula_config.MIN_QUOTA_CHECK_SECONDS, portula_config.MIN_HANDOFF_TERMINATE_SECONDS),
+    }[name]
+    two_polls = 2 * supervise.SUPERVISOR_POLL_SECONDS  # one starts the refresh, a later one takes its result
+    assert [check, terminate] == [f"{value:g}" for value in expected]
+    assert [refresh, polls] == [f"{refresh_seconds():g}", f"{two_polls:g}"]
+    assert f"{sum(expected) + refresh_seconds() + two_polls:g}" == longest
+    text = REPORT.read_text(encoding="utf-8")
+    assert f"take 30 + 60 + 4 + 30 = {refresh_seconds():g} seconds" in text
+    healthy = coord.quota_check_seconds + two_polls + coord.handoff_terminate_seconds
+    assert f"about {healthy:g} seconds with the defaults" in " ".join(text.split())
+
+
+def test_recovery_prompt_limits() -> None:
+    assert table("Limit of the recovery prompt") == [
+        ["characters", str(failover.RECOVERY_PROMPT_MAX_CHARS)],
+        ["nodes listed", str(failover.RECOVERY_PROMPT_MAX_NODES)],
+        ["ledger events listed", str(failover.RECOVERY_PROMPT_MAX_EVENTS)],
+        ["characters of one label", str(failover.RECOVERY_LABEL_MAX_CHARS)],
+    ]
+
+
+def test_the_recovery_prompt_of_the_report(repo: Path) -> None:  # noqa: F811
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio", host="agy", start_dir=Path("/work/shop"), session_id="conv-7", status="active",
+        now="2026-12-15T09:00:00Z",
+    )
+    store.upsert_org_node(
+        node_id="billing", role="project-coordinator", parent_node_id="baton:portfolio", host="codex",
+        project="billing", label="billing: example/shop#12 retry headers", now="2026-12-15T09:05:00Z",
+    )
+    text = REPORT.read_text(encoding="utf-8")
+    printed = text.split("### The recovery prompt")[1].split("```text\n")[1].split("\n```")[0]
+
+    assert failover.build_recovery_prompt(store, name="portfolio", to_host="codex") == printed
+
+    for index in range(60):
+        store.upsert_org_node(
+            node_id=f"worker-{index:02d}", role="leaf-worker", parent_node_id="billing",
+            label=f"example/shop#{100 + index} " + "x" * 200, now="2026-12-15T09:06:00Z",
+        )
+    long = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
+    heading = next(line for line in long.splitlines() if line.startswith("Active nodes"))
+    assert f"`{heading}`" in text and len(long) <= failover.RECOVERY_PROMPT_MAX_CHARS

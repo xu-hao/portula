@@ -422,6 +422,31 @@ def test_a_snapshot_command_that_fails_is_still_an_error(agr: FakeAgr) -> None:
         refresh(agr)
 
 
+def test_the_snapshot_command_never_gets_the_terminal_of_its_caller(agr: FakeAgr, tmp_path: Path) -> None:
+    """A supervisor runs it while a host owns the keyboard of the pane, where a read would stop it."""
+    seen = tmp_path / "stdin"
+    command = tmp_path / "quota"
+    command.write_text(
+        f"#!{sys.executable}\nimport json, os\nfrom pathlib import Path\n"
+        f"Path({str(seen)!r}).write_text(json.dumps([os.isatty(0), os.read(0, 1).decode()]))\n"
+        f"print(Path({str(agr.folder / 'show.json')!r}).read_text())\n",
+        encoding="utf-8",
+    )
+    command.chmod(0o755)
+    master, slave = os.openpty()
+    saved = os.dup(0)
+    os.dup2(slave, 0)
+    try:
+        result = refresh(agr, CoordConfig(quota_cmd=(str(command),)), snapshot_timeout=5)
+    finally:
+        os.dup2(saved, 0)
+        for fd in (saved, master, slave):
+            os.close(fd)
+
+    assert json.loads(seen.read_text(encoding="utf-8")) == [False, ""]
+    assert result["snapshot"]["agents"]["agy"]["session_5h_used_pct"] == 20.0
+
+
 @pytest.mark.parametrize(
     "recorded, remembered, probed",
     [

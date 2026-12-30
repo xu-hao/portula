@@ -322,7 +322,8 @@ project, ask which project (or all of them) before interrupting anything.
   never run `portula handoff --name <baton> --release` or
   `portula org done baton:<baton>` from `portfolio`'s managed session—both fail
   closed because each coordinator may only hand off or release its own baton.
-  Have `<baton>`'s own coordinator run `portula handoff --release` and exit (or
+  Have `<baton>`'s own coordinator run `portula handoff --release` (its managed
+  pane then closes by itself) (or
   ask the owner to run `portula handoff --name <baton> --release` in a plain
   terminal), and close any remaining non-baton delegated org subtrees beneath
   `baton:<baton>` via `portula org done <child_node_id> --recursive`.
@@ -337,7 +338,11 @@ repository and outside host scratch—reconciled against `portula org --json`,
 `portula status --json`, and live trackers—and carry it across cross-host baton
 transfers following [coordinator-handoff](../coordinator-handoff/SKILL.md).
 Detached coordinators keep running through a handoff: the successor checks each
-recorded PID, arms new watchers, and relaunches only native ones.
+recorded PID, arms new watchers, and relaunches only native ones. After a handoff
+the managed pane switches hosts by itself; exit by hand only outside a supervised
+session. If this host runs out of quota entirely, the pane hands the baton off
+itself (trigger `quota-exhausted`) with a recovery prompt from the `portula` store,
+except while a node under the baton is `waiting`: keep org rows current.
 
 **Portable handoff surfaces** (the successor may be another vendor's program):
 

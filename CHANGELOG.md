@@ -39,6 +39,28 @@
 
 ### Added
 
+- Fail over from the pane when the active host has no quota left. While a host runs,
+  the `portula coord` loop looks at the quota every `quota_check_seconds` (default 60)
+  through the live refresh, beside its 0.5-second read of the baton. When the host is
+  hard-exhausted (a 5-hour or weekly window at 100%, or rate-limited) and another host
+  is an eligible target whose program is on `PATH`, the loop hands the baton off with
+  the new trigger `quota-exhausted`, ends the exhausted TUI without a grace window, and
+  launches the successor in the same pane with a recovery prompt. The prompt is written
+  from the store alone (the baton, the active org nodes under it, its latest ledger
+  events), is the same text for the same store, has at most 8000 characters, and tells
+  the successor to reconcile the tickets first. The loop does not fail over a host that
+  is only low, while a node under the baton is `waiting` (the status bar names it),
+  without an eligible target, when a handoff or release got there first, within
+  `failover_min_interval_seconds` (default 1800) of the last failover of the baton, or
+  for a `--no-loop` attachment. Without a quota command, or when it fails, the check
+  is skipped and the session runs as before. Each attachment of the `--json` result
+  says why its host was ended (`stopped_for`), and `supervisor.log` holds what the loop
+  said. Existing stores gain the trigger, with every row kept, the first time a command
+  of this version writes to them. The quota command no longer inherits the terminal of its caller. The `coordinator-handoff` and `portfolio-coordinator` skills
+  now say that the managed pane switches hosts by itself after a handoff or release,
+  with a manual exit only as the fallback outside a supervised session.
+  `docs/baton-protocol.md` derives the rules, the timing, and the limits (#77).
+
 - Switch hosts automatically on `portula handoff`: the coordinator pane now supervises
   the host as a child process, polls the baton every 0.5 seconds, and once the baton
   was handed off or released gives the outgoing TUI a grace window, ends its process

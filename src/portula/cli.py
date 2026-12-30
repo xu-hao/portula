@@ -563,6 +563,8 @@ def _format_config_text(config: Config) -> str:
             f"  handoff_terminate_seconds = {config.coord.handoff_terminate_seconds}",
             f"  quota_stale_after_seconds = {config.coord.quota_stale_after_seconds}",
             f"  quota_probe_timeout_seconds = {config.coord.quota_probe_timeout_seconds}",
+            f"  quota_check_seconds = {config.coord.quota_check_seconds}",
+            f"  failover_min_interval_seconds = {config.coord.failover_min_interval_seconds}",
         ]
     )
     return "\n".join(lines) + "\n"

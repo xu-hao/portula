@@ -284,6 +284,8 @@ def test_coord_config_defaults_overrides_and_fail_closed_validation(tmp_path: Pa
         "handoff_terminate_seconds": 5.0,
         "quota_stale_after_seconds": 600,
         "quota_probe_timeout_seconds": 60,
+        "quota_check_seconds": 60,
+        "failover_min_interval_seconds": 1800,
     }
 
     code, text_out, err = run_cli(["config", "show"], cwd=repo)
@@ -314,6 +316,8 @@ def test_coord_config_defaults_overrides_and_fail_closed_validation(tmp_path: Pa
         "handoff_terminate_seconds": 5.0,
         "quota_stale_after_seconds": 600,
         "quota_probe_timeout_seconds": 60,
+        "quota_check_seconds": 60,
+        "failover_min_interval_seconds": 1800,
     }
 
     # Explicit empty list disables quota_cmd.

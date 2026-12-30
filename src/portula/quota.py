@@ -213,6 +213,8 @@ def fetch_usage_snapshot(
             argv,
             cwd=cwd,
             env=run_env,
+            # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,

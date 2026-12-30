@@ -1015,7 +1015,7 @@ def test_the_org_pane_survives_handoffs_and_a_permanent_exit_ends_the_session(
     zellij.press_org_key(target)
     hosts: list[tuple[str, list[int], str]] = []
 
-    def run_host(run_argv, *, attach_name, cwd, env, config, should_stop):
+    def run_host(run_argv, *, attach_name, cwd, env, config, should_stop, grace):
         baton = store.get_baton("ops")
         assert should_stop() is False  # the supervisor leaves a host with an unchanged baton alone
         hosts.append((attach_name, zellij.org_panes(target), zellij.fake.sessions[target.session]["tab"]))
@@ -1054,7 +1054,7 @@ def test_a_released_baton_ends_the_session_but_a_no_loop_handoff_keeps_it(
     zellij.keep_open = True
     zellij.press_org_key(target)
 
-    def hand_off(run_argv, *, attach_name, cwd, env, config, should_stop):
+    def hand_off(run_argv, *, attach_name, cwd, env, config, should_stop, grace):
         store.handoff_baton(name="ops", to_host="claude", launch_mode="zellij", trigger="manual")
         assert should_stop is None  # a single attachment is not supervised for a successor
         return SELF_EXIT, 60.0
@@ -1066,7 +1066,7 @@ def test_a_released_baton_ends_the_session_but_a_no_loop_handoff_keeps_it(
     assert result["exited_reason"] == "handoff_pending_no_loop"
     assert zellij.fake.commands("kill-session") == [] and len(zellij.org_panes(target)) == 1
 
-    def release(run_argv, *, attach_name, cwd, env, config, should_stop):
+    def release(run_argv, *, attach_name, cwd, env, config, should_stop, grace):
         store.release_baton(name="ops")
         assert should_stop() is True
         return SELF_EXIT, 60.0

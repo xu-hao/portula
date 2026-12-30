@@ -46,15 +46,18 @@ the baton across handoffs.
    - if `--auto` reports `no_eligible_target` or `cooldown_active`, the active
      baton is kept: continue working, or tell the owner every host is low,
      without releasing it.
-4. **Report the new holder and exit cleanly:** state which host and baton
-   generation now hold the baton, then exit the outgoing TUI cleanly
-   (`/exit` or `Ctrl+D`) so the `portula coord` tmux pane launches the successor
-   host in place. Every successor starts in the baton's
-   start folder; if `portula handoff` reports that the folder is gone, keep the
-   baton and tell the owner. An `/exit` without a handoff closes the session;
-   `portula attach --name <name>` resumes it later.
+4. **Report the new holder; the pane switches by itself:** state which host and
+   baton generation now hold the baton and end the turn. Do not type `/exit`: the
+   managed `portula coord` pane ends this TUI within seconds (after a short grace
+   window for your last output) and launches the successor host in place. Exit
+   by hand (`/exit` or `Ctrl+D`) only as the fallback outside a supervised
+   session, such as a `portula attach --no-loop` attachment. Every successor
+   starts in the baton's start folder; if `portula handoff` reports that the
+   folder is gone, keep the baton and tell the owner. An `/exit` without a
+   handoff closes the session; `portula attach --name <name>` resumes it later.
 5. **Release when the work is done:** run `portula handoff --release
-   --reason "<summary>"` and exit; the pane closes instead of relaunching.
+   --reason "<summary>"`; the managed pane ends this TUI and closes instead of
+   relaunching (exit by hand only outside a supervised session).
    Releasing stops no detached coordinator: stop or report any that still runs.
 6. **Answer org-chart requests:** an owner at the coordinator's own terminal can
    press `Ctrl+] o` to toggle the live org chart in a right-hand split pane
@@ -67,6 +70,23 @@ the baton across handoffs.
    `portula org --format mermaid` (fenced as `mermaid` when the client renders
    diagrams), adding `--all` when finished/released nodes are requested, and
    render the output directly in your reply.
+
+## When the host runs out of quota entirely
+
+A host at a hard limit (a 5-hour or weekly window at 100%, or rate-limited) cannot
+run this skill. The managed pane then moves the baton itself (trigger
+`quota-exhausted`) to a host with enough headroom and starts it with a recovery
+prompt written only from the `portula` store: the baton, the active org nodes under
+it, and its latest ledger events.
+
+- Keep the owning tickets and your org nodes current at every turn boundary: they
+  are all that such a successor gets.
+- The pane does not fail over while an org node under the baton is `waiting`. Mark
+  a node `waiting` (`portula org update <node> --status waiting`) while an owner
+  ruling or approval is pending, and set it back to `active` once it is answered.
+- When you were started with such a recovery prompt, reconcile live tracker state
+  first: read the owning tickets and check every listed node before you start,
+  repeat, or stop anything.
 
 ## Portable handoff surfaces
 
