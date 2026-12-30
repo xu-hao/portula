@@ -236,12 +236,13 @@ as_project() {
 # Start "$@" detached: a session and process group of its own, not a child of this
 # shell, no terminal, output in $dir/launch.log, its PID (also its group ID) in $dir/pid.
 detach() (
-  umask 077
   if kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null; then
     echo "detach: a coordinator already runs from $dir; reply to it or stop it" >&2
     exit 1
   fi
-  mkdir -p "$dir" && rm -f "$dir/pid" || exit 1
+  command -v "$1" >/dev/null || { echo "detach: no $1 on PATH" >&2; exit 1; }
+  # Only the owner may enter the run folder; the coordinator keeps your umask.
+  mkdir -p "$dir" && chmod 700 "$dir" && rm -f "$dir/pid" || exit 1
   as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
     </dev/null >>"$dir/launch.log" 2>&1
   for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done

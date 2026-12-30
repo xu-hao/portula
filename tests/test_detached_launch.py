@@ -42,8 +42,10 @@ HOST_SESSION_VARS = ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "AGY_CONVERSATION_I
 # A headless host: it says what it was started with, may run its session-start hook, then works on.
 FAKE_HOST = f"""#!{sys.executable}
 import json, os, subprocess, sys, time
+mask = os.umask(0)
+os.umask(mask)
 record = {{
-    "argv": sys.argv[1:], "pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgid(0),
+    "umask": mask, "argv": sys.argv[1:], "pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgid(0),
     "sid": os.getsid(0), "stdin": os.readlink("/proc/self/fd/0"), "env": dict(os.environ),
 }}
 if os.environ.get("FAKE_HOOK"):
@@ -171,9 +173,31 @@ def test_a_detached_coordinator_leads_its_own_session(tmp_path: Path, repo: Path
     assert record["stdin"] == "/dev/null"
     assert record["argv"] == ["-p", "--", "brief with spaces"]
     wait_for(lambda: "worker started" in (portfolio.run_dir / "launch.log").read_text(), "its output")
+
+
+def test_the_run_folder_is_private_and_the_coordinator_keeps_the_umask(
+    tmp_path: Path, repo: Path  # noqa: F811
+) -> None:
+    portfolio = Portfolio(tmp_path, repo)
+    portfolio.run_dir.mkdir(parents=True)
+    portfolio.run_dir.chmod(0o755)  # as an agent that wrote the brief there first may leave it
+    (portfolio.run_dir / "brief.md").write_text("brief\n", encoding="utf-8")
+
+    done = portfolio.run("umask 022\ndetach claude -p")
+    assert done.returncode == 0, done.stderr
+    wait_for(portfolio.record_path.is_file, "the stand-in host")
+
     assert stat.S_IMODE(portfolio.run_dir.stat().st_mode) == 0o700
-    for name in ("pid", "launch.log"):
-        assert stat.S_IMODE((portfolio.run_dir / name).stat().st_mode) == 0o600, name
+    # The coordinator and its workers create files as the portfolio's shell would.
+    assert json.loads(portfolio.record_path.read_text(encoding="utf-8"))["umask"] == 0o022
+
+
+def test_detach_refuses_a_host_that_is_not_installed(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    portfolio = Portfolio(tmp_path, repo)
+    done = portfolio.run("detach no-such-host -p")
+    assert done.returncode != 0
+    assert "no-such-host" in done.stderr
+    assert not (portfolio.run_dir / "pid").exists()
 
 
 @pytest.mark.parametrize("shell", SHELLS)

@@ -93,7 +93,8 @@ failure:
 | `sh -c 'echo "$$" >"$1" && shift && exec "$@"'` | The child writes its own PID, then `exec` turns that same process into the host | With `setsid -f` the shell never learns the PID, so there is nothing to watch or stop |
 | `</dev/null` | The coordinator has no one to read from | It keeps the launching command's input and can wait on it |
 | `>>"$dir/launch.log" 2>&1` | Output goes to a file | A host that reads the command's output through a pipe waits for the coordinator to exit: a child that runs 3 s holds the call for 3 s |
-| `umask 077` | The run folder holds the brief and the logs | Other users may read them; with it the folder has mode 0700 and the files 0600 |
+| `chmod 700 "$dir"` | The run folder holds the brief and the logs, and may exist already | Other users may read them; a `umask 077` instead would pass to the coordinator and make every file it writes private |
+| `command -v "$1"` | The child writes its PID before `exec` finds the host | A host that is not installed is reported as launched |
 | The check with `kill -0` | A run folder whose coordinator still runs is left alone | A successor that relaunches each project starts a second coordinator, and 2 agents may take one ticket |
 | `rm -f "$dir/pid"` | A PID left by an earlier run says nothing about this launch | A launch that started nothing reports success |
 | The wait of 50 steps of 0.1 s | The PID file appears shortly after `setsid` returns | The next command may find no PID |
