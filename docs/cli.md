@@ -549,8 +549,8 @@ if it has none, its nodes without an ancestor in the same project. What an epic 
 records decides nothing. The first rule that applies gives the state:
 
 1. A node of the project, whatever its role, is `active` or `waiting`: **running**.
-2. No coordinator session failed or ever had an outcome other than `handed-over`:
-   **no recorded outcome**.
+2. No coordinator session failed or has a record, even a voided one, other than
+   `handed-over`: **no recorded outcome**.
 3. The latest finish decides among the sessions that failed, that have an outcome
    other than `handed-over`, or that had one and ran again since (**restarted**). At the same
    instant, anything else wins over `completed`.

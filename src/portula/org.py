@@ -384,11 +384,11 @@ def build_project_view(
 
     A node without a project belongs to its nearest ancestor's. Each group has the ``project``, its
     ``state`` (see ``_project_ending``), the deciding ``session``, ``created_at``, ``finished_at``
-    and ``took`` (from the first node to that session's finish), the number of ``sessions``, and its
-    ``nodes`` in tree order, whose ``depth`` starts at 1 below the project. Completed projects come
-    first, then unrecorded ones, each newest finish first. The last group, with ``project`` and
-    ``state`` ``None``, has the finished nodes of no project with the ancestors that connect them,
-    and in ``live`` its running project coordinators. *baton* limits the nodes, not the states.
+    and ``took`` (from the first node to that session's finish), all its ``sessions``, and its
+    ``nodes`` in tree order, whose ``depth`` starts at 1 below the project. Completed projects
+    come first, then unrecorded ones, each newest finish first. The last group, with ``project``
+    and ``state`` ``None``, has the finished nodes of no project with the ancestors that connect
+    them, and in ``live`` its running project coordinators. *baton* limits the nodes, not the states.
     """
     snap = snapshot if snapshot is not None else store.snapshot()
 
@@ -408,13 +408,12 @@ def build_project_view(
         del path[int(node["depth"]) :]
         own = node.get("project")
         project = str(own) if own is not None else path[-1][0] if path else None
-        same = [depth for above, depth in reversed(path) if above == project]
         whole.setdefault(project, []).append(node)
-        if not same:
+        if all(above != project for above, _depth in reversed(path)):
             tops.setdefault(project, []).append(node)
         depth = 0
         if scoped is None or str(node["node_id"]) in scoped:
-            depth = 1 + next((above for above in same if above), 0)
+            depth = 1 + next((d for above, d in reversed(path) if above == project and d), 0)
             shown.setdefault(project, []).append({**node, "depth": depth})
         path.append((project, depth))
 
