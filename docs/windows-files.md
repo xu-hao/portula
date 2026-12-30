@@ -9,10 +9,9 @@ interpreted optimistically. A directory with one grant to the current user is
 the creation policy; a grant of even one sensitive right to another principal
 is enough to refuse an existing object.
 
-This is the filesystem foundation for Windows support, not a claim that every
-Portula command runs on Windows. Launcher, process discovery, and remaining
-SQLite platform integration are separate parts of [the Windows support
-work](https://github.com/xu-hao/portula/issues/48).
+This report covers the filesystem only. [Native Windows](cli.md#native-windows)
+describes how the commands run there and their known limits, and
+[Windows process identity](win32-process.md) covers process inspection.
 
 Assumptions:
 

@@ -153,6 +153,17 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
      outside this charter (including an unlisted repository);
    - an unrecoverable external blocker halts progress; or
    - the Project Charter is complete (summarize landed PRs/commits and any follow-up notes).
+
+### If you run as a detached CLI process
+Nobody reads your replies as they arrive, and what runs inside your process ends with it.
+These rules override "End the turn after dispatch".
+- On a wake trigger above, record it where any host can read it before you end your turn:
+  `portula org update <project_node_id> --status waiting --label "<project>: awaiting owner input on <topic>"`
+  (not on completion) and a comment on the owning ticket with the question or summary.
+- A one-shot session ends with its turn, and its native workers end with it: end your turn only
+  when your workers have finished or their resumable state is on their tickets.
+- In comments and messages, write literal URLs, `owner/repo#N` refs and raw paths, never
+  `[label](target)` links or `file://` URIs. Keep state on tickets and in the portula store.
 ```
 
 ## 3. Non-blocking background launch & wakeup recipes
@@ -161,67 +172,206 @@ Start in a participating project Git checkout with `cd <launch-repo-dir>`, even
 when the portfolio launched from a non-Git parent folder. For a project spanning
 several repositories, choose the one carrying the primary change; the
 coordinator's workers are still routed in the repository each one edits. Prepare
-the self-contained brief above before planning. For a Codex shared-server
-portfolio, resolve
-the portfolio thread from `CODEX_THREAD_ID`, `PORTULA_SESSION_ID` or
-`portula status --json`. Export `PORTULA_PARENT_SESSION_ID="<portfolio_thread_id>"`
-for CLI children and include this wakeup on questions or completion in the brief.
-
-```sh
-codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <question or completion>" --resume
-```
+the self-contained brief above before planning.
 
 Invoke the installed `agroute` and `howhard` skills in that checkout. Follow
 `agr candidates` → `howhard` → `agr plan`, respecting `price_request` and
 `needs_review` as instructed by the skills. Report unavailable routing, exhausted
 quota or a trust prompt directly to the owner and stop. Never approve trust
-automatically with `agr config trust` or launch an unrouted child.
+automatically with `agr config trust`, and with agroute installed never launch an
+unrouted child.
 
-For either background mode, save the route, handle, `<launch-repo-dir>` and
+For either kind of launch below, save the route, handle, `<launch-repo-dir>` and
 project row’s `org_nodes` ID as `<project_node_id>`; run `agr send` and
 `agr close` for that route from that repository. Include the ID in the brief if
 known.
 Otherwise the child can find it with `portula org --json`. Use the recorded ID
 (for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
 
-- **`execution_mode == "native"`** Call Codex `spawn_agent`, Claude Code `Agent`
-  or Antigravity `swarm` / `invoke_subagent` with the exact `invocation.parameters`.
-  Native tools accept no shell `env` map, so the launch sets no `PORTULA_*`
-  variables on the native session. The brief carries the role, project scope,
-  repositories and parent baton. The portfolio coordinator records the project
-  row with `project=<project>` in its first-class `project` column and uses
-  native messages for replies.
-  - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
-    `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
-  - On Claude Code and Antigravity, `portula hook session-start` registers the
-    tracked subagent under the parent baton in `org_nodes`. The portfolio coordinator
-    runs `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`.
-    If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --project "<project>" --label "<project>: <goal>"`.
-- **`execution_mode == "cli"`** Run the planned `agr exec` asynchronously inside
-  `<launch-repo-dir>`. In the same background command, export the following variables
-  before executing the plan so the child CLI's `portula hook session-start`
-  receives them directly and automatically registers `<project_node_id>`
-  (`<host>:<session_id>`) under `baton:<name>`.
+### Choose the launch
 
-  ```sh
-  export PORTULA_ROLE=project-coordinator
-  export PORTULA_PROJECT="<project>"
-  export PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"
-  export PORTULA_LABEL="<project>: <goal>"
-  ```
+| Portfolio session | Launch the project coordinator as |
+| --- | --- |
+| Managed (`PORTULA_COORD_MANAGED=1`) with a CLI route | a **detached CLI process** (default) |
+| Unmanaged, or no CLI route | a native subagent (fallback) |
 
-  Include the shared-server parent session ID above when applicable.
-  Relay decisions with `agr send <route_id> "<owner decision>"` in the background.
-  For Codex with `--no-daemon`, let background task completion wake the portfolio turn.
-- **Dedicated child baton (opt-in only):**
-  - Run `(cd <launch-repo-dir> && portula coord --name <project> --parent
-    "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` (so `start_dir` records
-    `<launch-repo-dir>`) only when the owner explicitly wants a separate child
-    tmux pane with its own independent cross-host baton handoffs.
-  - `portula coord --name <project>` strips the caller's `PORTULA_PROJECT`,
-    `PORTULA_PARENT_NODE` and `PORTULA_LABEL` from new baton panes. The baton
-    starts unassigned; run `portula org update baton:<project> --project "<project>"`
-    before dispatching children that should inherit its project.
+**Lifetime caveat of the fallback:** a native subagent runs inside the launching
+TUI's process. It stops when that TUI exits, including the exit and relaunch of a
+handoff, so keep its resumable state on the ticket. A detached CLI process has its
+own session and process group, so it keeps running.
+
+A **CLI route** is the command that launches the worker from a shell. With the
+optional agroute it is the planned `invocation.argv` when `execution_mode == "cli"`,
+or `fallback.argv` when it is `"native"` (the same model through the CLI: record
+feedback as `fallback.feedback` says). Without agroute it is the host's headless CLI.
+There is none when the host CLI, `setsid` or `flock` is missing, a native plan has no
+`fallback`, or the host will not let a process outlive its command. A refused plan,
+exhausted quota or a trust prompt is not one of these cases: show it to the owner and
+stop.
+
+### Detached launch template
+
+`$dir` is the project's **run folder**: private, outside every repository and
+outside any host's session scratch, for example
+`${XDG_STATE_HOME:-$HOME/.local/state}/portula-coordinator/<project>`. Shell
+functions do not survive between tool calls, so set `project`, `goal` and `dir`,
+paste the block and add one call, all as a single command run from
+`<launch-repo-dir>`. `detach` locks the run folder while it works and refuses while
+the PID recorded there is alive, so one run folder never has two coordinators, even
+from two calls at once.
+
+```sh detached-launch
+# Run "$@" as the project's own coordinator: with its registration variables, and
+# without the identity this pane exported, which belongs to the portfolio baton.
+as_project() {
+  env -u PORTULA_COORD_MANAGED -u PORTULA_BATON_NAME -u PORTULA_BATON_ROLE \
+      -u PORTULA_BATON_GENERATION -u PORTULA_HOST -u PORTULA_SESSION_ID \
+      -u CLAUDE_SESSION_ID -u CODEX_THREAD_ID \
+      -u AGY_CONVERSATION_ID -u ANTIGRAVITY_CONVERSATION_ID \
+      PORTULA_ROLE=project-coordinator \
+      PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}" \
+      PORTULA_PROJECT="$project" PORTULA_LABEL="$project: $goal" \
+      "$@"
+}
+
+# Start "$@" detached: a session and process group of its own, not a child of this
+# shell, no terminal, output in $dir/launch.log, its PID (also its group ID) in $dir/pid.
+detach() (
+  for tool in "$1" setsid flock; do
+    command -v "$tool" >/dev/null || { echo "detach: no $tool on PATH" >&2; exit 1; }
+  done
+  # Only the owner may enter the run folder; the coordinator keeps your umask.
+  mkdir -p "$dir" && chmod 700 "$dir" || exit 1
+  # One launch at a time from this folder, so that check and start cannot interleave.
+  exec 9>"$dir/lock"
+  flock -n 9 || { echo "detach: another launch is using $dir" >&2; exit 1; }
+  if kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null; then
+    echo "detach: a coordinator already runs from $dir; reply to it or stop it" >&2
+    exit 1
+  fi
+  rm -f "$dir/pid" || exit 1
+  # 9>&- keeps the lock with this launch: the coordinator does not inherit it.
+  as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
+    </dev/null >>"$dir/launch.log" 2>&1 9>&-
+  for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done
+  echo "detach: nothing started; see $dir/launch.log" >&2
+  exit 1
+)
+
+# Add the org row when the child's session-start hook did not. $1 is the child's host.
+register_detached() {
+  as_project portula org register --role project-coordinator --id "project:$project" \
+    --host "$1" --pid "$(cat "$dir/pid")" --label "$project: $goal"
+}
+
+# Return when the coordinator exits. Run as the host's background task to be woken.
+# With no PID to watch it fails, so that a missing setting is not read as an exit.
+watch_detached() {
+  [ -s "${dir:?set dir to the run folder}/pid" ] || { echo "watch_detached: no PID in $dir/pid" >&2; return 2; }
+  while kill -0 "$(cat "$dir/pid")" 2>/dev/null; do sleep 30; done
+}
+
+# Stop the coordinator and everything still in its process group. A process that
+# started after $dir/pid was written only has the same number, so it is left alone.
+stop_detached() {
+  pid=$(cat "${dir:?set dir to the run folder}/pid") || return
+  if [ -e "/proc/$pid" ]; then
+    age=$(ps -o etimes= -p "$pid" | tr -d ' ')
+    written=$(($(date +%s) - $(stat -c %Y "$dir/pid")))
+    [ -n "$age" ] && [ "$((written - age))" -le 5 ] ||
+      { echo "stop_detached: PID $pid may be another process now; check it with ps" >&2; return 1; }
+  fi
+  kill -s TERM -- "-$pid"
+}
+```
+
+| To launch with | Call |
+| --- | --- |
+| agroute | `detach agr exec --output-file "$dir/worker.jsonl" --stderr-file "$dir/worker.err" <route_id>` |
+| Claude Code | `detach claude -p --verbose --output-format stream-json -- "$(cat "$dir/brief.md")"` |
+| Codex | `detach codex exec --json -- "$(cat "$dir/brief.md")"` |
+| Antigravity | `detach agy --output-format stream-json -p "$(cat "$dir/brief.md")"` |
+
+With agroute, plan with `--prompt-file "$dir/brief.md"`: `agr exec` with no `--`
+runs the route's stored worker command, brief included. Keep any `--config`,
+`--state-dir` or `--no-user-config` flags of the planned `agr exec` argv. A headless
+session cannot answer a permission prompt: rely on the permissions the owner
+configured and never add permission-bypass flags yourself.
+
+### After the launch
+
+1. **It started:** `ps -o pid=,pgid=,sid=,args= -p "$(cat "$dir/pid")"` prints one
+   number three times. If it is gone, read `$dir/launch.log` and `$dir/worker.err`.
+   A host that sandboxes commands passes the sandbox to the child (no network, or a
+   private PID namespace that ends with the command): launch with the host's approval
+   to leave the sandbox, or use the fallback.
+2. **It registered:** `portula org --json` shows a `project-coordinator` row for
+   `<project>` under `baton:<name>`, which its `session-start` hook adds from the four
+   registration variables. With no hook (plugin not installed or not trusted), call
+   `register_detached <host>`.
+3. **Record and watch:** put `$dir`, the route ID and the row ID in the portfolio
+   registry. Then start the watcher as the host's background task and end your turn.
+   That task is a new shell: give it the whole block again, with `dir` set, and then
+   `watch_detached`. It fails rather than returns when `dir` or the PID is missing.
+
+### Wake-ups, replies and liveness
+
+- `watch_detached` returns when the process exits. It belongs to this TUI and dies with
+  it; the coordinator does not. After a handoff, the successor starts it again (the
+  block, that entry's `dir`, `watch_detached`) for every registry entry whose PID is alive.
+- A detached coordinator is alive while `kill -0 "$(cat "$dir/pid")"` succeeds. Its org
+  row stays `active` after a crash, and agroute may list its route as stale once the
+  launching conversation has ended, so neither shows liveness.
+- On a wake-up, read its org row (`waiting` means a question), the owning ticket's
+  latest comment and the end of its output.
+- Reply with `as_project agr send <route_id> "<ruling>"`: it reaches the running worker
+  or resumes a finished one. When the result says `"mode": "resumed"`, write its
+  `exec_pid` to `$dir/pid` and watch again. Without agroute, once the process has
+  exited, resume its conversation with the session ID from its org row (a row added by
+  `register_detached` has none: take it from the JSON output in `$dir/launch.log`):
+  `detach claude -p --resume <session_id> --verbose --output-format stream-json -- "<ruling>"`,
+  `detach codex exec resume --json <session_id> "<ruling>"`, or
+  `detach agy --conversation <session_id> --output-format stream-json -p "<ruling>"`.
+
+### Codex shared server
+
+On a Codex that has no `--no-daemon`, the portfolio can also be woken by its thread.
+Resolve the thread from `CODEX_THREAD_ID`, `PORTULA_SESSION_ID` or
+`portula status --json`, export `PORTULA_PARENT_SESSION_ID="<portfolio_thread_id>"`
+in the launch command, and put this wakeup on questions or completion in the brief.
+The child runs it only while `portula status --json` still shows that session ID on
+the baton: after a handoff the old thread must not be woken.
+
+```sh
+codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <question or completion>" --resume
+```
+
+### Native subagent fallback
+
+Call Codex `spawn_agent`, Claude Code `Agent` or Antigravity `swarm` /
+`invoke_subagent` with the exact `invocation.parameters`. Native tools accept no
+shell `env` map, so the launch sets no `PORTULA_*` variables on the native session.
+The brief carries the role, project scope, repositories and parent baton. The
+portfolio coordinator records the project row with `project=<project>` in its
+first-class `project` column and uses native messages for replies.
+
+- On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
+  `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
+- On Claude Code and Antigravity, `portula hook session-start` registers the
+  tracked subagent under the parent baton in `org_nodes`. The portfolio coordinator
+  runs `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`.
+  If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --project "<project>" --label "<project>: <goal>"`.
+
+### Dedicated child baton (opt-in only)
+
+- Run `(cd <launch-repo-dir> && portula coord --name <project> --parent
+  "${PORTULA_BATON_NAME:-portfolio}" --no-attach)` (so `start_dir` records
+  `<launch-repo-dir>`) only when the owner explicitly wants a separate child
+  tmux pane with its own independent cross-host baton handoffs.
+- `portula coord --name <project>` strips the caller's `PORTULA_PROJECT`,
+  `PORTULA_PARENT_NODE` and `PORTULA_LABEL` from new baton panes. The baton
+  starts unassigned; run `portula org update baton:<project> --project "<project>"`
+  before dispatching children that should inherit its project.
 
 ## 4. Bubble-up Q&A, cross-project relay, and pause/stop hygiene
 
@@ -320,12 +470,19 @@ keep running.
 ```sh
 # Hard stop ("Stop working on usage-billing"):
 # 1. Interrupt background project-coordinator + in-flight workers and close worker routes.
+#    Detached: first check that the PID is still that command, with
+#    `ps -o args= -p "$(cat "$dir/pid")"`. Then `agr interrupt <route_id>` ends its turn and
+#    the template's `stop_detached` ends its process group (it also leaves alone a process
+#    that only took over the number). Stop separately any worker in a session of its own.
 # 2. Post partial state on this project's interrupted tickets and clear their assignees.
 # 3. Finish the entire active/waiting org subtree in one transaction:
 portula org done <node_id> --recursive --label "usage-billing: stopped by owner"
 
 # Graceful pause ("Pause usage-billing"):
 # 1. Stop starting new items; let a running safe landing gate finish or detach external CI.
+#    Detached: `as_project agr send <route_id> "Pause: finish the step in flight, record
+#    resumable state, end your turn."`, then wait for its watcher. Without agroute a
+#    running coordinator cannot be messaged: let it finish its step, or stop it.
 # 2. Save resumable ticket comments + portfolio registry pointer; retain charter ownership.
 # 3. Finish the active/waiting org subtree while keeping the paused charter resumable:
 portula org done <node_id> --recursive --label "usage-billing: paused (resumable)"
@@ -347,8 +504,10 @@ remaining non-baton delegated org subtrees beneath `baton:<baton>` via
 
 ## 5. Resumable portfolio registry across `portula handoff`
 
-Maintain a compact JSON or Markdown registry in private session/state scratch
-space (never in tracked repository files), reconciled against `portula org --json`:
+Maintain a compact JSON or Markdown registry in a private file outside every
+repository and outside any host's session scratch, such as
+`${XDG_STATE_HOME:-$HOME/.local/state}/portula-coordinator/portfolio.json`, so that a
+successor on another provider can read it. Reconcile it against `portula org --json`:
 
 ```json
 {
@@ -358,10 +517,11 @@ space (never in tracked repository files), reconciled against `portula org --jso
       "scope": "Usage-based invoice line items: metering aggregation and invoice webhook",
       "repo_dirs": ["<workspace>/billing-api"],
       "launch_repo_dir": "<workspace>/billing-api",
-      "tickets": ["billing-api#12", "billing-api#13"],
+      "tickets": ["example-org/billing-api#12", "example-org/billing-api#13"],
       "status": "waiting_owner",
       "org_node_id": "claude:proj-billing-01",
-      "handle": {"kind": "claude-session", "id": "proj-billing-01"},
+      "handle": {"kind": "agr-route", "id": "route-0123456789ab"},
+      "run_dir": "<home>/.local/state/portula-coordinator/usage-billing",
       "charter": {
         "goal": "Ship usage-based invoice line items",
         "done_when": "Metering aggregator + webhook PRs landed with green gate",
@@ -374,7 +534,7 @@ space (never in tracked repository files), reconciled against `portula org --jso
       "scope": "429 retry handling: Retry-After and idempotency headers",
       "repo_dirs": ["<workspace>/sdk"],
       "launch_repo_dir": "<workspace>/sdk",
-      "tickets": ["sdk#21"],
+      "tickets": ["example-org/sdk#21"],
       "status": "active",
       "org_node_id": "codex:proj-sdk-02",
       "handle": {"kind": "codex-thread", "id": "proj-sdk-02"},
@@ -390,7 +550,7 @@ space (never in tracked repository files), reconciled against `portula org --jso
       "scope": "Trace ID from sdk requests into billing-api logs",
       "repo_dirs": ["<workspace>/sdk", "<workspace>/billing-api"],
       "launch_repo_dir": "<workspace>/sdk",
-      "tickets": ["sdk#24", "billing-api#15"],
+      "tickets": ["example-org/sdk#24", "example-org/billing-api#15"],
       "status": "active",
       "org_node_id": "claude:proj-trace-03",
       "handle": {"kind": "claude-session", "id": "proj-trace-03"},
@@ -408,7 +568,15 @@ space (never in tracked repository files), reconciled against `portula org --jso
 
 When `portula handoff --check --json` recommends a cross-host handoff at a clean
 turn boundary (with no unsettled owner question or unsafe session-bound command
-open), follow [coordinator-handoff](../../coordinator-handoff/SKILL.md): write a
-short successor prompt pointing to the portfolio registry file, active
-`org_nodes` IDs (`portula org --json`), and any detached background handles so
-the incoming host resumes portfolio supervision without losing a project.
+open), follow [coordinator-handoff](../../coordinator-handoff/SKILL.md). Detached
+coordinators keep running through it. Keep all state on the owning tickets and in the
+portula store, never only in a provider's private board, task list or memory, and write
+a short successor prompt with literal URLs, `owner/repo#N` refs and raw paths, never
+`[label](target)` links or `file://` URIs:
+
+```text
+Take over the portfolio. Registry: <home>/.local/state/portula-coordinator/portfolio.json
+Open owner question: example-org/billing-api#13,
+https://tracker.example.com/example-org/billing-api/issues/13
+Detached coordinators keep running: check each registry PID and watch the live ones again.
+```

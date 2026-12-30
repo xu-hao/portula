@@ -7,6 +7,9 @@ pane list for a caller with a terminal or inherited pane identity. It reads
 the client list as well when it identifies a caller in another session on
 that server.
 
+This report covers `portula coord` and `portula attach` with tmux. On native Windows they use
+Zellij, where the check is simpler; see [Zellij on Windows](#zellij-on-windows).
+
 The check assumes the caller's file descriptors or inherited environment
 identify the pane it came from, and that the pane and client lists describe
 the layout when Portula attaches.
@@ -56,6 +59,17 @@ search running.
 Detaching the client that creates A → B removes that edge. The next check
 reads tmux again, so a request from B to A can proceed if there is no other
 path back to B. No history is needed when the server starts.
+
+## Zellij on Windows
+
+Nothing above runs on native Windows. There, portula refuses to attach when the inherited
+`ZELLIJ_SESSION_NAME` equals the destination session, that is, from inside the coordinator's
+own session. It builds no graph of clients, so a longer cycle is not detected. Take
+A → B from the table: a request from B to A is refused with tmux, but with Zellij the caller
+is in B, B is not A, and the attachment goes ahead. In both cases `--no-attach` and
+`--print-command` skip the check. See
+[the Zellij backend](mux-backend.md#the-zellij-backend-on-native-windows) for the rest of
+that backend.
 
 ## Limits and verification
 
