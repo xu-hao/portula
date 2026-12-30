@@ -211,11 +211,15 @@ host_priority = ["agy", "claude", "codex"]
 low_headroom_pct = 10.0
 min_target_headroom_pct = 25.0
 cooldown_seconds = 1800
+# Live quota refresh (see "Live refresh and hard exhaustion" below).
+quota_stale_after_seconds = 600
+quota_probe_timeout_seconds = 60
 ```
 
 In a `pyproject.toml` given with `--config` the same keys live under `[tool.portula]` and
 `[tool.portula.coord]`. Unknown keys, invalid types, duplicate `host_priority`
-entries, out-of-range percentages (`[0, 100]`), and negative cooldowns fail closed.
+entries, out-of-range percentages (`[0, 100]`), negative cooldowns, and refresh times that
+are not above `0` and at most `86400` seconds fail closed.
 
 ## Commands
 
@@ -771,6 +775,37 @@ current folder:
   bypasses cooldown and hysteresis). When no target meets hysteresis, `--auto`
   returns a structured `no_eligible_target` result without releasing the active
   baton.
+
+#### Live refresh and hard exhaustion
+
+`portula.quota` has two functions for a coordinator supervisor. No command calls them
+yet, so `coord`, `handoff --check` and `handoff --auto` behave as described above.
+[How portula decides that a host has nothing left](quota-exhaustion.md) derives the
+rules, with worked cases and limits.
+
+- `refresh_usage_snapshot` reads a snapshot as above. An enabled host's evidence is
+  outdated when it was measured more than `quota_stale_after_seconds` ago, when a window's
+  `reset_at` has passed, or when it is missing. A window without a percentage counts as
+  missing, which is how `agr usage show` prints one that has reset, unless the provider
+  reported it empty. Then portula runs `agr usage probe --json`, found on `PATH` like the
+  default quota command, and reads the snapshot again. A probe that agroute recorded, or that
+  the caller made, within `quota_stale_after_seconds` is not repeated. The probe gets no
+  input and is ended after `quota_probe_timeout_seconds` (on Linux and macOS with its process
+  group).
+- A caller passes its last snapshot back as `previous`. It dates a reset that `agr` has since
+  blanked, so that an earlier probe does not delay the next one, and it restores the
+  percentage that `agr` drops from an old, unexpired window after a failed probe. A window that
+  `agr` marks `allowed` is not restored, so that a lifted refusal does not stay at 100%.
+- With `quota_cmd` set, portula never probes, even if it names the default command. A skip
+  or failed probe is reported with its reason and does not raise. With no snapshot source at
+  all (`agr` absent, or `quota_cmd = []`) no snapshot is returned. A quota command that
+  fails is still an error.
+- `evaluate_hard_exhaustion` reports the active host as exhausted when its `session_5h` or
+  `weekly_7d` window is at 100% used and has not reset, or when it is `rate_limited`. Unknown
+  usage and low but nonzero headroom are not exhaustion. An eligible target passes the
+  availability rules above, has known headroom above 0% and at least
+  `min_target_headroom_pct`, and is ordered by `host_priority` (not by headroom). It does not
+  apply `cooldown_seconds`.
 
 ## Session hooks
 
