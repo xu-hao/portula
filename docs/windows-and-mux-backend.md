@@ -210,18 +210,22 @@ chart.
 ### Handoff and teardown
 
 A handoff replaces the host *inside* the coordinator's pane. The loop that runs there watches the
-baton while the host runs. When the baton was handed off or released, the loop ends the old host;
-[the baton protocol](baton-protocol.md) explains when and with which time limits. The pane, its
-session, and the org chart beside it are not restarted, so after a switch from generation 1 to 2
-the chart is still the same pane. The session ends in one of 3 ways:
+baton while the host runs. When the baton was handed off or released, the old host has a few
+seconds to leave by itself, and then the loop ends it; [the baton protocol](baton-protocol.md)
+explains the time limits. The pane, its session, and the org chart beside it are not restarted, so
+after a switch from generation 1 to 2 the chart is still the same pane. The session ends in one of
+3 ways:
 
 - **The host exits without a successor.** The loop then stops its own session.
 - **The baton was released.** `portula handoff --release` itself changes only the baton. The loop
-  notices, ends the host, and then stops the session, which closes the chart and removes the
-  files. Nobody has to type `/exit`. A pane started with `--no-loop` does not end its host, so
-  there the session stays until the host exits.
+  notices, ends the host if it does not leave by itself, and then stops the session, which closes
+  the chart and removes the files. Nobody has to type `/exit`.
 - **A new start replaces it.** `portula coord --force-new` stops a session that still runs, and
   so does a `portula coord` after a release.
+
+A pane started with `--no-loop` does not end its host after a handoff or a release. When that host
+exits after a release, the session is stopped as above. When it exits after a handoff, no successor
+starts in the pane, and portula does not stop the session.
 
 `stop` checks ownership once more, kills the session by its exact
 name, waits up to 10 seconds for it to leave the listing, and then removes its files.
@@ -470,14 +474,24 @@ of an honest coordinator.
 
 ### Ending the host on Windows
 
-The loop also uses the chain in the other direction. Before a successor starts, the old host and
-what it started must be gone. Linux and macOS do this with process groups and signals, which [the
-baton protocol](baton-protocol.md) explains. Windows has no signal that asks one console program to
-leave and spares the others on the same console, so there `terminate_win32_tree` ends the host and
-the processes below it directly.
+The loop also uses the chain in the other direction. A successor starts only when the old host is
+gone. After a handoff or release, the host first has the grace window to leave by itself. If it
+does, the loop ends nothing: what the host started can go on beside the successor. This holds on
+every system. Only a host that stays is ended, together with what is still below it.
 
-The host first has the grace window to leave by itself. With the defaults, a host that stays is
-ended at most about 0.5 + 5 = 5.5 seconds after the handoff. It gets no further warning, and
+| Host after the baton has left | Recorded as | The loop's effect on processes below it |
+| --- | --- | --- |
+| leaves within the grace window | `self-exit` | none |
+| stays | `supervisor-terminated` | ended |
+
+Linux and macOS end a host that stays with process groups and signals, which [the baton
+protocol](baton-protocol.md) explains. On Windows portula does not start the host in a process
+group of its own, so it has no signal that would reach only the host. There
+`terminate_win32_tree` ends the host and the processes below it directly.
+
+With the defaults, a host that stays is ended about 0.5 + 5 = 5.5 seconds after the handoff at the
+latest. That assumes that the baton can be read at once: a read may wait for the store, and one
+that fails is repeated 0.5 seconds later. The host gets no further warning, and
 `handoff_terminate_seconds` has no effect on Windows.
 
 The walk down follows the same rule as the walk up: a child must not be older than its parent. An
@@ -493,9 +507,9 @@ uses, so a PID that was reused in between is spared.
 | `200:20 → 300:gone → 400:40` | `200` |
 
 In the last row, the process that started 400 has already ended. The chain is broken, and 400 goes
-on. This is the only way a background worker survives a handoff on Windows: one whose starter still
-runs below the host is ended with it. On Linux and macOS a worker survives if it has a session of
-its own.
+on. So when a host that stayed is ended on Windows, a background worker whose starter still runs
+below the host is normally ended with it. On Linux and macOS a worker with a session of its own is
+spared.
 
 ## Scenarios
 
@@ -507,13 +521,14 @@ its own.
 | A pane is killed before it read its environment | Its snapshot file stays. The next start for that session deletes it under the start lock, so the new coordinator never gets the old environment. |
 | A scanner holds a file that portula replaces | The replacement is retried for up to 1 second. Access denied is not retried, since waiting does not help. |
 | Zellij is removed while a baton is active | `coord` and `attach` refuse. `portula tui` shows `—` and goes on. |
-| The baton is released while the host runs | The loop ends the host within the time limits, then stops the session. The chart closes with it. |
+| The baton is released while the host runs | The host leaves, or the loop ends it after the grace window. Then the loop stops the session. The chart closes with it. |
 | `claude.cmd` is all there is | The start or handoff is refused. The baton, its generation, and its prompt stay. |
 | **Must not act:** `claude.exe` comes after `claude.cmd` on `PATH` | The `.exe` is started, and nothing is refused. |
 | **Must not act:** another session has a similar name | It is not listed under the exact name, so it is neither reused nor stopped. |
 | **Must not act:** a read before the first write | No folder, lock file, or store is created. |
 | **Must not act:** a parent's PID belongs to a newer process | The walk stops below it, whatever that process is called. |
 | **Must not act:** the baton has not changed, or cannot be read | The loop leaves the host alone and looks again after 0.5 seconds. |
+| **Must not act:** the host leaves by itself in the grace window | The loop ends nothing below it. A worker that should have stopped can go on beside the successor. |
 | **Must not act:** an older process has the host's PID as its parent | It is not ended, and neither is anything below it. |
 | **Must not act:** an existing folder has other users' permissions | It is refused and left as it is. |
 
@@ -533,8 +548,8 @@ None of these keeps a history. After a failure, the next command starts from a n
 | A program's name tells what it is | An `.exe` that itself starts a batch file with its arguments passes the check. | Nothing detects it. |
 | An allowed batch file is harmless | `agr.cmd` runs in the start folder, and `cmd.exe` looks there first for the programs that the file names. | Nothing. A native `agr.exe` avoids it, see [#88](https://github.com/xu-hao/portula/issues/88). |
 | Programs come from `PATH` | portula starts `git` by its bare name, and Windows can look in the current folder first. A `git.exe` in a repository could then run. | Nothing yet, see [#88](https://github.com/xu-hao/portula/issues/88). The hosts, `agr`, `howhard`, and Zellij are looked up on `PATH` only. |
-| The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. A child below the host is then not ended. |
-| One look finds everything below the host | On Windows a process started after that look, or one that cannot be opened, is not ended. | The host itself is ended in any case, or the loop fails after 10 seconds instead of starting a second one. The rest goes on. |
+| The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. If the loop ends the host, such a child is spared. |
+| One look finds everything below the host | When the loop ends a host on Windows, a process started after that look, or one that cannot be opened, is not ended. | The host itself is ended in any case, or the loop fails after 10 seconds instead of starting a second one. The rest goes on. |
 | An ended host leaves the console usable | On Windows the loop does not restore the console after it ended a host. | Nothing. The next host may find modes switched on that the old one left. |
 | Folders do not change while they are checked | A parent folder replaced between the check and its use redirects the path. | The lock file is checked again once it is open. Nothing covers the other paths fully. |
 | Calls return | The budgets include the time spent in calls, but cannot interrupt a call that hangs. | The time limits of Zellij commands below. A file call has no limit. |
@@ -557,7 +572,7 @@ gives that answer. This list has not been run:
 | Permissions | That a new folder has exactly 1 entry, that files inherit it, and that a second account is locked out |
 | Reparse points | That junctions are refused on a real drive, and how folders of file-sync tools are marked |
 | Locks | That two processes exclude each other with `LockFileEx`, and that Windows releases the lock of a killed one |
-| Ending a host | That the host and its children are ended, that the next host gets a usable console, and that a detached worker survives |
+| Ending a host | That a host that stays is ended with its children, that the next host gets a usable console, and which workers go on |
 | Process inspection | That the PEB of a real `codex.exe` can be read, and which origin an ordinary desktop terminal gets |
 | Zellij | That a real `zellij.exe` behaves like the tested Linux builds: start without pipes, stop from inside the pane, and the width of the org chart |
 | Batch files | What `cmd.exe` really does to the prompts above, and that a real `claude.cmd` is refused with the prompt kept |
@@ -567,7 +582,7 @@ gives that answer. This list has not been run:
 `python -m pytest tests/test_windows_report.py` runs the implementation and compares it with
 the table of constants, the tables of calls and time limits, and the tables of versions, names,
 probes, starts, key presses, attributes, grants, locks, passes, batch files, chains, command
-lines, origins, and ended processes. Of the table of operations it checks only the names. It does
+lines, origins, and the ends of hosts and processes. Of the table of operations it checks only the names. It does
 not check the running text, the scenarios, or the limits. Handoff and teardown are tested in
 `tests/test_zellij_backend.py`, the loop in `tests/test_coord_supervisor.py`, and what a refused
 batch file leaves unchanged in `tests/test_windows_batch_hosts.py`.

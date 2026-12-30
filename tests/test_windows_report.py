@@ -7,13 +7,14 @@ import ast
 import functools
 import importlib
 import inspect
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 
-from portula import mux, process, quota, state, win32
+from portula import mux, process, quota, state, supervise, win32
 from portula.validation import PortulaError
 from test_win32_files import OTHER, PRIVATE, SID, FakeWindows, windows  # noqa: F401 (windows is a fixture)
 from test_win32_process import FakeProcessOps
@@ -367,6 +368,32 @@ def test_only_linux_drops_a_trailing_empty_argument() -> None:
     ops.argv[300] = ["codex.exe", ""]
     assert process.process_argv(300, win32_ops=ops) == ["codex.exe", ""]
     assert process._MAX_WIN_CMDLINE_BYTES == 65534
+
+
+@rows("Host after the baton has left")
+def test_what_the_end_of_a_host_does_to_processes_below_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, row: list[str]
+) -> None:
+    host, recorded, below = row
+    walks: list[int] = []
+    monkeypatch.setattr(supervise, "_WINDOWS", True)
+    monkeypatch.setattr(process, "terminate_win32_tree", walks.append)
+    leaves = host.startswith("leaves")
+    # The host's program waits for a file, so it is running when the baton leaves it.
+    left = tmp_path / "left"
+    code = "import pathlib, time\nwhile not pathlib.Path('left').exists(): time.sleep(0.01)"
+
+    def baton_left() -> bool:
+        if leaves:
+            left.touch()
+        return True
+
+    run = supervise.run_host(
+        [sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), should_stop=baton_left,
+        grace_seconds=30 if leaves else 0, terminate_seconds=5, poll_seconds=0,
+    )
+    assert run.ended == recorded
+    assert len(walks) == {"none": 0, "ended": 1}[below]
 
 
 @rows("Processes from the host down, as PID:creation time")
