@@ -148,7 +148,7 @@ It rejects NULs and non-string arguments. Because the CRT treats `argv[0]`
 specially, literal quotes inside `argv[0]` do not round-trip the same way. This
 is not shell escaping: `.cmd`/`.bat` files require a separate shell invocation,
 and neither `cmd.exe` nor PowerShell quoting is supplied here. `is_batch_file` tells
-such files; [the multiplexer report](mux-backend.md#host-programs-and-batch-files) says
+such files; "Host programs and batch files" in [the multiplexer report](mux-backend.md) says
 where portula refuses them.
 
 ## Limits and safeguards

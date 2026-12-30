@@ -667,7 +667,7 @@ parts of it as commands, so portula never starts a host that way:
 `agr` may be a batch file, because its arguments are fixed. `[coord].quota_cmd` may be
 one unless its path or an argument holds a character that `cmd.exe` acts on. This has
 been tested with an injected Windows lookup, not on a Windows host. See
-[host programs and batch files](mux-backend.md#host-programs-and-batch-files).
+"Host programs and batch files" in [the multiplexer boundary](mux-backend.md).
 
 ### Conversations
 
