@@ -211,6 +211,8 @@ class Zellij:
             if not pane["is_plugin"] and target.org_title in pane["title"]
         ]
 
+SELF_EXIT = coord.supervise.HostRun(returncode=0, ended=coord.supervise.ENDED_SELF)
+
 
 @pytest.fixture
 def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
@@ -1013,15 +1015,17 @@ def test_the_org_pane_survives_handoffs_and_a_permanent_exit_ends_the_session(
     zellij.press_org_key(target)
     hosts: list[tuple[str, list[int], str]] = []
 
-    def run_host(run_argv, *, attach_name, cwd, env):
+    def run_host(run_argv, *, attach_name, cwd, env, config, should_stop):
         baton = store.get_baton("ops")
+        assert should_stop() is False  # the supervisor leaves a host with an unchanged baton alone
         hosts.append((attach_name, zellij.org_panes(target), zellij.fake.sessions[target.session]["tab"]))
         if baton["generation"] < 3:  # hand off twice, then `/exit` without a handoff
             store.handoff_baton(
                 name="ops", to_host="claude" if baton["host"] == "codex" else "codex",
                 launch_mode="zellij", trigger="manual", expected_generation=baton["generation"],
             )
-        return 0, 60.0
+            assert should_stop() is True  # and ends one whose baton has left
+        return SELF_EXIT, 60.0
 
     monkeypatch.setattr(coord, "_run_host", run_host)
     status = io.StringIO()
@@ -1050,9 +1054,10 @@ def test_a_released_baton_ends_the_session_but_a_no_loop_handoff_keeps_it(
     zellij.keep_open = True
     zellij.press_org_key(target)
 
-    def hand_off(run_argv, *, attach_name, cwd, env):
+    def hand_off(run_argv, *, attach_name, cwd, env, config, should_stop):
         store.handoff_baton(name="ops", to_host="claude", launch_mode="zellij", trigger="manual")
-        return 0, 60.0
+        assert should_stop is None  # a single attachment is not supervised for a successor
+        return SELF_EXIT, 60.0
 
     monkeypatch.setattr(coord, "_run_host", hand_off)
     result = coord.run_coord_loop(
@@ -1061,9 +1066,10 @@ def test_a_released_baton_ends_the_session_but_a_no_loop_handoff_keeps_it(
     assert result["exited_reason"] == "handoff_pending_no_loop"
     assert zellij.fake.commands("kill-session") == [] and len(zellij.org_panes(target)) == 1
 
-    def release(run_argv, *, attach_name, cwd, env):
+    def release(run_argv, *, attach_name, cwd, env, config, should_stop):
         store.release_baton(name="ops")
-        return 0, 60.0
+        assert should_stop() is True
+        return SELF_EXIT, 60.0
 
     monkeypatch.setattr(coord, "_run_host", release)
     result = coord.run_coord_loop(store=store, config=config, name="ops", env=zellij.env, tmux_target=target)
