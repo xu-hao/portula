@@ -237,10 +237,12 @@ command decides what the key meant:
 With zero org panes a press leaves one; with one, a press leaves zero. A second
 chart is never stacked, and nothing floats. The org pane is a sibling of the
 coordinator's pane, so a handoff, which restarts only the host inside the
-coordinator's pane, does not touch it. `portula handoff --release` alone changes only
-the baton: the session, the org chart, and the session's files stay until the host
-exits. When the host exits after a release, or without a handoff (`/exit`), the
-coordinator loop stops the session with the exact-name `kill-session` above, which
+coordinator's pane, does not touch it. After `portula handoff --release` the
+coordinator loop notices the release and
+[ends the host within seconds](baton-protocol.md#ending-the-host-whose-baton-has-left);
+only with `portula attach --no-loop` do the session, the org chart, and the session's
+files stay until the host exits by itself. When the host has ended after a release, or
+exited without a handoff (`/exit`), the loop stops the session with the exact-name `kill-session` above, which
 closes the org pane too, and the session's files are removed.
 
 ### Coordinator wiring
@@ -257,7 +259,85 @@ the same never-unlinked lock file, with the same 20 second timeout. JSON results
 carry the session under `mux` (with `backend: "zellij"`) on Windows and under
 `tmux`, unchanged, on POSIX.
 
+### Host programs and batch files
+
+The host in the pane gets the successor prompt as an argument. The objective here is
+that a prompt reaches the host unchanged or the host does not start: zero prompts
+through `cmd.exe`. The cost is that a host installed only as a script, as npm
+does with `claude.cmd`, is refused until its native `.exe` is installed.
+
+A *batch file* is a `.cmd` or `.bat`. Windows does not run one itself: it starts
+`cmd.exe`, which reads the whole command line again under its own rules. Outside double
+quotes, `&` and `|` separate commands and `^` escapes the next character. Inside or
+outside them, `%PATH%` is replaced by the variable's value and a newline ends the command.
+
+An argument with a space is passed in double quotes, so the `&` in the prompt
+`fix it & del notes.txt` does nothing. A quote inside the prompt undoes that. The
+prompt `say "fix & del notes.txt"` is passed as
+
+```text
+"say \"fix & del notes.txt\""
+```
+
+The backslash marks an inner quote for the C runtime, but `cmd.exe` does not know that
+rule: every `"` switches quoting on or off. The first turns it on and the second, before
+`fix`, turns it off, so the `&` is outside quotes and `del notes.txt` begins a second
+command.
+
+On `win32`, `find_executable` therefore looks for `<host>.exe` in every `PATH` folder
+first and only then in `PATHEXT` order. If what it finds is a batch file, portula
+refuses with an error that names the file and asks for the native `.exe`:
+
+| `PATH` holds, in order | Decision for `claude` |
+| --- | --- |
+| `C:\Shims\claude.cmd`, `C:\Native\claude.exe` | Run `C:\Native\claude.exe` |
+| `C:\Shims\claude.cmd` only | Refuse, naming `C:\Shims\claude.cmd` |
+| neither | The existing "not found on PATH" error |
+| anything, on Linux or macOS | Unchanged: the first `claude` on `PATH` |
+
+The check runs before anything would be lost:
+
+| Command | When it refuses | What stays as it was |
+| --- | --- | --- |
+| `portula coord`, new or `--force-new` | Before the store is created or a baton written | No state directory; an open baton keeps its generation and prompt |
+| `portula coord` or `portula attach` on an open baton | Before a session starts | The baton and its pending prompt. A running session is re-attached without this check; one whose coordinator has exited is stopped before the refusal |
+| `portula handoff --to` | Before a pre-create or the handoff is committed | The baton stays with its holder |
+| `portula handoff --auto`, `--check`, and `coord` without `--host` | The host is skipped and the error above is its reason; `--force` does not override this | With no other host, `no_eligible_target`, or an error from `coord` |
+| The host loop in the pane, also when it starts a successor after a handoff | Before the pending prompt is cleared | The prompt. The pane shows the error and waits for Enter; once it is closed and the `.exe` is there, the next `portula attach` delivers the prompt |
+
+The other programs portula starts on Windows follow the same rule:
+
+| Program | Text from outside in its arguments | Rule |
+| --- | --- | --- |
+| `codex --help`, `codex queue` | The prompt, for `queue` | Refused as a batch file, like the host |
+| `zellij.exe` | Folder names; the tab title, with the repository name | Only a `.exe` is ever looked up |
+| Pane commands | Folder names | They run `sys.executable`, the native Python |
+| `agr` | None: always `usage show --json` or `usage probe --json` | A batch file is allowed unless its path holds a character that `cmd.exe` acts on (listed below); see [#88](https://github.com/xu-hao/portula/issues/88) |
+| `[coord].quota_cmd` | Only what the user configured | A batch file is allowed unless its path or an argument holds a character that `cmd.exe` acts on (listed below) |
+| `howhard` | Never started, only looked up | A batch file is allowed |
+| `git` | The repository path | Started by its bare name, which Windows completes with `.exe` only; the folders searched are the subject of [#88](https://github.com/xu-hao/portula/issues/88) |
+
+Those characters are `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, and control characters.
+`tests/test_windows_batch_hosts.py` asserts the lookup, each refusal with the state
+before and after it, the prompt example above, and the rule for `agr` and `quota_cmd`.
+
 ## Limits
+
+The batch file rule was derived from how Windows starts batch files. Neither the
+problem nor the refusal has been run on a Windows host: the tests inject the Windows
+lookup and record what would have been started. Only the file name is judged, so a
+native `.exe` that itself starts a batch file with its arguments (as some shim
+generators produce) is not detected, and nothing bounds that case. A handoff judges the
+`PATH` of the terminal that runs it; if the pane has another `PATH`, the check in the
+host loop still stops the launch and keeps the prompt. By then the baton has moved, so
+the outgoing host has already left or been ended by the pane, as after [any
+handoff](baton-protocol.md#ending-the-host-whose-baton-has-left). On Windows it does not restore the console mode of a host it
+ended, so that error can be hard to read, and `Enter` may not close the pane (not verified). Only a
+handoff to `codex` with `--pre-create` checks that the host is installed; for the others
+a missing one is reported in the pane. An
+allowed batch file such as `agr.cmd` runs in the start folder, where `cmd.exe` looks for
+the programs that the file names before it searches `PATH`; a native `agr.exe`
+avoids that, and [#88](https://github.com/xu-hao/portula/issues/88) tracks it.
 
 The Zellij backend has been exercised through an injected command runner
 (`tests/test_zellij_backend.py`) and tested on Linux builds of Zellij 0.44.0, 0.45.1,
@@ -279,7 +359,9 @@ session by name, and the launch record is the same for every start of a baton, s
 a session re-created under the name between the ownership check and the kill
 would be killed. tmux does not have this gap: it kills by a session ID that is
 never reused. The per-baton start lock keeps portula's own starts out of that
-window. The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
+window when a start stops the old session, but the loop's own stop after its host has
+ended does not take the lock: a `portula coord --force-new` at that moment can lose its
+new session ([#85](https://github.com/xu-hao/portula/issues/85)). The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
 the inherited Zellij variables cleared, in the shell that runs it.
 
 The protocol isolates multiplexer behavior behind two implementations. The batch
@@ -301,7 +383,7 @@ replacement on the poll after it starts. An empty store is the cold start.
 
 Run the focused checks with
 `python -m pytest -q tests/test_mux_backend.py tests/test_zellij_backend.py
-tests/test_coord_tmux.py tests/test_coord_handoff.py
+tests/test_windows_batch_hosts.py tests/test_coord_tmux.py tests/test_coord_handoff.py
 tests/test_conversation_resume.py tests/test_tui.py`. The version table, probe
 states, call counts, timeouts, and key bindings above are asserted in
 `tests/test_zellij_backend.py`.

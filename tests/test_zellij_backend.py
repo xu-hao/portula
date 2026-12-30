@@ -412,7 +412,7 @@ def test_windows_never_runs_a_host_or_agr_from_the_repository(tmp_path: Path, mo
     for planted in ("claude.cmd", "codex.exe", "agr.exe", "howhard.cmd"):
         (repo / planted).write_text("planted", encoding="utf-8")
     monkeypatch.chdir(repo)  # where `_coord-run` runs
-    on_path = {r"C:\Hosts\claude.cmd", r"C:\Hosts\agr.exe"}
+    on_path = {r"C:\Hosts\claude.exe", r"C:\Hosts\agr.exe"}
 
     def is_file(candidate: str) -> bool:
         return candidate in on_path or os.path.isfile(candidate)
@@ -423,7 +423,7 @@ def test_windows_never_runs_a_host_or_agr_from_the_repository(tmp_path: Path, mo
     monkeypatch.setattr(quota, "find_executable", windows)
     env = {"PATH": r"C:\Empty;C:\Hosts"}
 
-    assert coord._resolve_executable("claude", env, action="attach") == r"C:\Hosts\claude.cmd"
+    assert coord._resolve_executable("claude", env, action="attach") == r"C:\Hosts\claude.exe"
     with pytest.raises(PortulaError, match="host executable 'codex' was not found on PATH"):
         coord._resolve_executable("codex", env, action="attach")
     config = load_config(start_dir=repo, state_dir=tmp_path / "state")

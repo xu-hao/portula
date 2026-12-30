@@ -223,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     attach_parser = subparsers.add_parser(
         "attach",
         parents=[common],
-        help="Attach to the coordinator tmux session, recreating it from the persisted baton if needed.",
+        help="Attach to the coordinator's tmux session (Zellij on Windows), recreating it from the persisted baton if needed.",
     )
     attach_parser.add_argument(
         "--name",
@@ -234,13 +234,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-loop",
         action="store_true",
         default=False,
-        help="When (re)creating the tmux session, exit after the current TUI instead of switching across handoffs.",
+        help="When (re)creating the tmux or Zellij session, exit after the current TUI instead of switching across handoffs.",
     )
     attach_parser.add_argument(
         "--print-command",
         action="store_true",
         default=False,
-        help="Print the resolved `tmux -L <socket> attach-session -t =<session>` command without launching.",
+        help=(
+            "Print the resolved attach command (`tmux -L <socket> attach-session -t =<session>`, or a "
+            "PowerShell line for Zellij on Windows) without launching."
+        ),
     )
 
     # portula _coord-run (internal: the coordinator loop executed inside the tmux pane)
