@@ -39,6 +39,18 @@
 
 ### Added
 
+- Switch hosts automatically on `portula handoff`: the coordinator pane now supervises
+  the host as a child process, polls the baton every 0.5 seconds, and once the baton
+  was handed off or released gives the outgoing TUI a grace window, ends its process
+  group (`SIGTERM`, then `SIGKILL`), restores the terminal, and launches the successor
+  without anyone typing `/exit`. Detached background workers survive, an unchanged
+  baton or a failed read never ends a host, and `--no-loop` attachments are left alone.
+  New validated `[coord]` settings `handoff_grace_seconds` and
+  `handoff_terminate_seconds` (default 5 seconds each); each attachment of
+  `portula _coord-run --json` reports `ended` as `self-exit` or
+  `supervisor-terminated`; signals sent to the loop no longer orphan the host
+  (#76).
+
 - Declare native Windows in the package metadata and document it across the README,
   quickstart, CLI reference, and contributor guide: the accepted Zellij versions (0.44.0 or
   newer except 0.46.0), the absence of any tmux, WSL, or foreground fallback, the

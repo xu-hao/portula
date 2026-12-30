@@ -359,7 +359,11 @@ def loop_with_outcomes(
         assert timeline is not None
         timeline.append(("status", note))
 
+    def fake_host(argv: list[str], **kwargs: object) -> Any:
+        return coord.supervise.HostRun(returncode=fake_run(argv).returncode, ended=coord.supervise.ENDED_SELF)
+
     monkeypatch.setattr(coord.subprocess, "run", fake_run)
+    monkeypatch.setattr(coord.supervise, "run_host", fake_host)
     monkeypatch.setattr(coord, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     if timeline is not None:
         monkeypatch.setattr(coord, "tmux_set_status", record_status)

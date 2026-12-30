@@ -22,6 +22,8 @@ _COORD_KEYS = frozenset(
         "low_headroom_pct",
         "min_target_headroom_pct",
         "cooldown_seconds",
+        "handoff_grace_seconds",
+        "handoff_terminate_seconds",
         "quota_stale_after_seconds",
         "quota_probe_timeout_seconds",
     }
@@ -30,6 +32,12 @@ _MAX_QUOTA_SECONDS = 86400
 DEFAULT_QUOTA_STALE_AFTER_SECONDS = 600
 DEFAULT_QUOTA_PROBE_TIMEOUT_SECONDS = 60
 DEFAULT_HOST_PRIORITY: tuple[str, ...] = ("agy", "claude", "codex")
+# How long a host whose baton has moved may go on before `portula coord` asks it to leave, and how
+# long it then has to leave before it is killed. Both are bounded, so that a switch always ends.
+DEFAULT_HANDOFF_GRACE_SECONDS = 5.0
+DEFAULT_HANDOFF_TERMINATE_SECONDS = 5.0
+MAX_HANDOFF_SECONDS = 60.0
+MIN_HANDOFF_TERMINATE_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -41,6 +49,8 @@ class CoordConfig:
     low_headroom_pct: float = 10.0
     min_target_headroom_pct: float = 25.0
     cooldown_seconds: int | float = 1800
+    handoff_grace_seconds: float = DEFAULT_HANDOFF_GRACE_SECONDS
+    handoff_terminate_seconds: float = DEFAULT_HANDOFF_TERMINATE_SECONDS
     quota_stale_after_seconds: int | float = DEFAULT_QUOTA_STALE_AFTER_SECONDS
     quota_probe_timeout_seconds: int | float = DEFAULT_QUOTA_PROBE_TIMEOUT_SECONDS
 
@@ -51,6 +61,8 @@ class CoordConfig:
             "low_headroom_pct": self.low_headroom_pct,
             "min_target_headroom_pct": self.min_target_headroom_pct,
             "cooldown_seconds": self.cooldown_seconds,
+            "handoff_grace_seconds": self.handoff_grace_seconds,
+            "handoff_terminate_seconds": self.handoff_terminate_seconds,
             "quota_stale_after_seconds": self.quota_stale_after_seconds,
             "quota_probe_timeout_seconds": self.quota_probe_timeout_seconds,
         }
@@ -88,6 +100,18 @@ def _parse_pct(value: object, *, key: str, path: Path) -> float:
     if num < 0.0 or num > 100.0:
         raise PortulaError(f"config: coord.{key} in {path} must be between 0 and 100 (got {value!r})")
     return num
+
+
+def _parse_seconds(value: object, *, key: str, path: Path, low: float) -> float:
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+        or not low <= value <= MAX_HANDOFF_SECONDS
+    ):
+        raise PortulaError(
+            f"config: coord.{key} in {path} must be a number of seconds from {low:g} to "
+            f"{MAX_HANDOFF_SECONDS:g} (got {value!r})"
+        )
+    return float(value)
 
 
 def _parse_quota_seconds(value: object, *, key: str, path: Path) -> int | float:
@@ -164,6 +188,19 @@ def _parse_coord(raw: object, path: Path) -> CoordConfig:
             )
         cooldown_seconds = val
 
+    handoff_grace_seconds = (
+        _parse_seconds(raw["handoff_grace_seconds"], key="handoff_grace_seconds", path=path, low=0.0)
+        if "handoff_grace_seconds" in raw
+        else DEFAULT_HANDOFF_GRACE_SECONDS
+    )
+    handoff_terminate_seconds = (
+        _parse_seconds(
+            raw["handoff_terminate_seconds"], key="handoff_terminate_seconds", path=path,
+            low=MIN_HANDOFF_TERMINATE_SECONDS,
+        )
+        if "handoff_terminate_seconds" in raw
+        else DEFAULT_HANDOFF_TERMINATE_SECONDS
+    )
     refresh_seconds = {
         key: _parse_quota_seconds(raw[key], key=key, path=path)
         for key in ("quota_stale_after_seconds", "quota_probe_timeout_seconds")
@@ -176,6 +213,8 @@ def _parse_coord(raw: object, path: Path) -> CoordConfig:
         low_headroom_pct=low_headroom_pct,
         min_target_headroom_pct=min_target_headroom_pct,
         cooldown_seconds=cooldown_seconds,
+        handoff_grace_seconds=handoff_grace_seconds,
+        handoff_terminate_seconds=handoff_terminate_seconds,
         **refresh_seconds,
     )
 
