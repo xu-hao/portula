@@ -1,0 +1,227 @@
+# How portula decides that a host has nothing left
+
+This report explains two rules in `portula.quota`: when to ask `agroute` for new usage
+figures, and when the host that runs the coordinator has no quota left. It is for engineers
+who have not worked with provider rate limits. The settings and the command reference are in
+[CLI, state, and hooks](cli.md), under "Live refresh and hard exhaustion".
+
+Both rules are implemented and tested. No `portula` command calls them yet: they are the
+inputs of a supervisor that moves the baton, which this version does not have.
+
+## Objective and tradeoffs
+
+**Objective:** make the time that a coordinator spends on a host that can do nothing, in
+seconds, as small as possible, without ever reporting that state for a host that still has
+quota.
+
+**What it gives up:**
+
+- A host with 1% left is left alone, although it will stop soon. Leaving early is the job of
+  `portula handoff --auto`, which acts at 10% by default.
+- Unknown usage counts as "not exhausted", so a host that reports nothing is never
+  left automatically.
+- New figures are not free: a **probe** (`agr usage probe`, which asks each enabled host for
+  its usage now) takes seconds and may itself use quota. portula limits how often it happens,
+  so by default it may learn of a change only after 600 seconds, a poll and a probe.
+
+**Assumptions:**
+
+1. A percentage in a snapshot is the provider's own figure, and its `measured_at` or
+   `observed_at` says when it was taken.
+2. The two shared windows, 5 hours and 7 days, are what stops a host.
+3. Within one window, usage only grows. It falls only when the window resets.
+4. `agroute` and portula run on one machine, with one clock.
+5. The caller polls, and passes the time of its last probe back.
+
+## Terms
+
+| Term | Plain meaning | Number to show |
+| --- | --- | --- |
+| Window | A period with its own allowance: `session_5h` or `weekly_7d` | 2 per host |
+| `used_pct` | The share of a window's allowance already spent | 40 means 60% is left |
+| `reset_at` | When the window starts again from 0% | A 100% window that reset 1 second ago no longer counts |
+| Headroom | 100 minus the largest `used_pct` of the windows that count | Windows at 40% and 30%: headroom 60% |
+| Hard exhaustion | The host can do nothing now | A window at 100%, or `rate_limited` |
+| `rate_limited` | The provider is refusing requests, whatever the percentages say | `true` alone is enough |
+| Snapshot | One report of every host's windows, from `agr usage show --json` | Read in at most 30 s |
+| Staleness bound, $T$ | The age beyond which a figure is asked for again | 600 s: 600 s old is current, 601 s is not |
+| Hysteresis | A gap between the level that makes you leave and the level you accept | Leave at 0% left, accept at 25% |
+| `host_priority` | The order in which eligible hosts are preferred | `agy`, `claude`, `codex` |
+
+## From one window to a decision
+
+Take one host with one window. Let $u$ be its `used_pct`. The headroom is $100 - u$, and the
+host has nothing left exactly when $u \ge 100$. At $u = 99$ it still has 1%, so nothing
+happens.
+
+Three things spoil this simple test, and each adds one condition.
+
+- **The figure may be unknown** (`null`). Reading it as 100 would leave every host that has
+  not reported yet; reading it as 0 would accept it as a target with 100% headroom. So it is
+  neither: an unknown window does not count.
+- **The window may have reset.** A figure of 100 whose `reset_at` has passed describes a
+  window that no longer exists. Without this condition, portula would switch hosts 1 second
+  after the quota came back. Such a window does not count until a new figure arrives.
+- **There are two windows.** Either one stops the host, so the headroom is set by the fuller
+  one. With $W$ the set of windows that have a known $u_w$ and have not reset:
+
+$$ h = 100 - \max_{w \in W} u_w $$
+
+When $W$ is empty, $h$ is unknown. The active host is hard-exhausted when some $w$ in $W$ has
+$u_w \ge 100$, or when `rate_limited` is true. This part is exact.
+
+| 5h used | 7d used | Rate-limited | 5h window | Exhausted | Reasons |
+| --- | --- | --- | --- | --- | --- |
+| 40 | 30 | no | resets in 1 h | no | — |
+| 99 | 30 | no | resets in 1 h | no | — |
+| 100 | 30 | no | resets in 1 h | yes | `session_5h_exhausted` |
+| 30 | 100 | no | resets in 1 h | yes | `weekly_7d_exhausted` |
+| 100 | 30 | no | reset 1 s ago | no | — |
+| unknown | unknown | no | — | no | — |
+| unknown | unknown | yes | — | yes | `rate_limited` |
+| 100 | 100 | yes | resets in 1 h | yes | `session_5h_exhausted`, `weekly_7d_exhausted`, `rate_limited` |
+
+## Which host can take over
+
+A **target** must be enabled, not rate-limited, not in a cooldown, and
+`eligible_as_host_native` (the rules of a handoff). Its headroom must also be known, above 0,
+and at least `min_target_headroom_pct`, $m$, 25 by default. The gap between leaving at 0% and
+accepting at 25% is the hysteresis: a target at 1% left would be exhausted again almost at
+once. The separate "above 0" matters only when $m = 0$, where $h \ge m$ alone would accept a
+host that has nothing left.
+
+Eligible targets follow `host_priority`, not headroom. In the table the active host is
+`claude`, which is exhausted, and each cell is 5h used / 7d used.
+
+| `agy` | `codex` | $m$ | Eligible targets |
+| --- | --- | --- | --- |
+| 20 / 20 | 20 / 20 | 25 | `agy`, `codex` |
+| 80 / 20 | 20 / 20 | 25 | `codex` |
+| 75 / 75 | 0 / 0 | 25 | `agy`, `codex` |
+| 100 / 20 | 80 / 20 | 0 | `codex` |
+| 76 / 20 | unknown | 25 | none |
+
+With no eligible target the host is still reported as exhausted, but none is recommended.
+The third row shows the cost of following priority: `agy` with 25% left comes before `codex`
+with 100% left.
+
+## When to ask for new figures
+
+Only enabled hosts are considered, because a probe asks no other. A host's evidence is
+**outdated** when
+
+- it is missing: no window has a percentage (and there is no refusal), or a percentage has no
+  time; or
+- it is older than $T$, the `quota_stale_after_seconds` setting (a refusal without
+  percentages is as old as the host's `updated_at`); or
+- a window's `reset_at` has passed.
+
+A single empty window beside a measured one is not outdated: hosts often have no 5-hour
+figure while no session runs, and a probe need not create one.
+
+Probing whenever something is outdated has a flaw. A host that is enabled but signed out
+never produces a figure, so every poll would probe it again. So a probe within the last $T$
+seconds, recorded by agroute for that host (`probe.attempted_at`) or remembered by the caller
+(`last_probe_at`), suppresses the next. One exception: a window that reset after that attempt
+is news it could not have reported.
+
+| Evidence | Measured | Last probe | Probe now |
+| --- | --- | --- | --- |
+| 5h 40, 7d 30 | 600 s ago | never | no |
+| 5h 40, 7d 30 | 601 s ago | never | yes |
+| none | — | never | yes |
+| none | — | 599 s ago | no |
+| none | — | 600 s ago | yes |
+| 5h 100, reset 60 s ago | 60 s ago | 120 s ago | yes |
+| 5h 100, reset 60 s ago | 60 s ago | 30 s ago | no |
+
+The gain over probing at every poll, for one host that can never report, polled every 60
+seconds for one hour:
+
+| Staleness bound | Probes with the limit | Probes without |
+| --- | --- | --- |
+| 600 s | 6 | 60 |
+| 300 s | 12 | 60 |
+
+The limit on repeats is a heuristic about cost, not a correctness rule.
+
+## How long one call and one detection can take
+
+A call reads the snapshot (at most 30 s), runs the probe (at most
+`quota_probe_timeout_seconds`, 60 s), ends it (at most 2 s for it to stop cleanly and 2 s
+after the kill), and reads the snapshot again (at most 30 s): at most 124 seconds with the
+defaults. A healthy call is one read. A caller that must stay responsive has to make the call
+away from its main loop.
+
+If a host runs out just after it was measured, and nothing records that on its own, the
+figure stays current for 600 s. With a 60 s poll, the call that probes starts within 660 s,
+and its result is in by 784 s. This bound holds only when the probe succeeds.
+
+The probe runs in its own session, so it cannot read from or be interrupted by the
+coordinator's terminal. At the time limit portula first asks `agr` to stop, so that it can
+end what it started, and then kills the process group. Its error output goes to a file, so a
+process that stays behind cannot keep the call waiting.
+
+## Scenarios
+
+| Scenario | What happens |
+| --- | --- |
+| Healthy steady operation | One read per poll; no probe while figures are under 600 s old; not exhausted |
+| Sudden exhaustion | The first snapshot that shows 100%, or a refusal, reports it |
+| Usage moving near the limit | By assumption 3 it only grows, so the answer flips once per window, at 100, not back and forth |
+| Recovery | At `reset_at` the old figure stops counting at once, with no probe needed for that |
+| Cold start, no usage anywhere | One probe; if still nothing, not exhausted, and no other probe for 600 s |
+| Must **not** act | Exhaustion: unknown usage, 99% used, a reset window, low credit only. A switch: no eligible target. A probe: a disabled host |
+
+## When a probe or a source fails
+
+| Situation | Result | Reason reported |
+| --- | --- | --- |
+| Nothing outdated | `fresh` | — |
+| Probe succeeded | `refreshed` | — |
+| `quota_cmd` is set | `skipped`, snapshot returned | `custom_quota_cmd` |
+| Probe already made within $T$ | `skipped`, snapshot returned | `recently_attempted` |
+| Probe exits with an error | `skipped`, snapshot read again | `probe_failed` |
+| Probe exceeds its time | `skipped`, snapshot read again | `probe_timeout` |
+| Second read fails | `skipped`, first snapshot returned | `snapshot_reread_failed`, or the probe's reason |
+| `agr` absent, no `quota_cmd` | `skipped`, no snapshot | `agr_not_found` |
+| `quota_cmd = []` | `skipped`, no snapshot | `quota_disabled` |
+
+The first snapshot command failing is an error, as it is for `handoff --check`: there is then
+nothing to evaluate.
+
+## Limits
+
+- **Provider figures (assumption 1)** can lag or be rounded: a host may refuse at a reported
+  99%. It is then reported only if agroute records the refusal as `rate_limited`. Otherwise
+  nothing detects it, and `portula handoff` by hand is the way out.
+- **Other limits (assumption 2).** Per-model limits, which agroute lists under `tiers`, are
+  not read, for the active host or for a target. Nothing bounds this.
+- **Old figures.** `evaluate_hard_exhaustion` does not look at age. A 100% window stays
+  exhausted until its `reset_at`, which is right by assumption 3; without a `reset_at` it
+  stays until a new figure replaces it. If a provider's usage can fall before `reset_at`,
+  against assumption 3, the old 100% lasts until the next successful probe. An old, low figure
+  can make a full host look like a good target. While probes succeed, a figure is at most $T$ old when polled; while they
+  fail, nothing bounds its age.
+- **Back and forth.** The function does not apply `cooldown_seconds`. If two hosts' figures
+  are wrong or old, a caller that acts on every answer could move between them repeatedly.
+  Only the caller can bound that.
+- **A refusal after its end.** `rate_limited: true` counts even if `cooldown_until` has
+  passed. agroute clears both together; a custom quota command must do the same.
+- **One clock (assumption 4).** A clock moved back makes figures look current for longer and
+  a recorded attempt in the future is ignored.
+- **A forgetful caller (assumption 5).** Without `last_probe_at`, a probe that was stopped
+  before agroute recorded it is repeated at the next poll, so each poll can take the full
+  time above. No lock stops two callers from probing at once.
+- **Processes left behind.** A process that moved to a session of its own survives the kill,
+  unless `agr` ended it while stopping. If portula itself is killed during a probe, nothing in
+  portula ends that probe. Without process groups (Windows), only `agr` itself is killed; the
+  probe is not verified there.
+
+## Checking this report
+
+The decision, target, probe and polling tables and the 124 s total are recomputed by:
+
+```sh
+python -m pytest -q tests/test_quota_refresh.py tests/test_quota_refresh_report.py
+```

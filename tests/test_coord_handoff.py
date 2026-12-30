@@ -280,6 +280,8 @@ def test_coord_config_defaults_overrides_and_fail_closed_validation(tmp_path: Pa
         "low_headroom_pct": 10.0,
         "min_target_headroom_pct": 25.0,
         "cooldown_seconds": 1800,
+        "quota_stale_after_seconds": 600,
+        "quota_probe_timeout_seconds": 60,
     }
 
     code, text_out, err = run_cli(["config", "show"], cwd=repo)
@@ -306,6 +308,8 @@ def test_coord_config_defaults_overrides_and_fail_closed_validation(tmp_path: Pa
         "low_headroom_pct": 12.5,
         "min_target_headroom_pct": 30.0,
         "cooldown_seconds": 900,
+        "quota_stale_after_seconds": 600,
+        "quota_probe_timeout_seconds": 60,
     }
 
     # Explicit empty list disables quota_cmd.

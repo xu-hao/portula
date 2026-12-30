@@ -16,6 +16,17 @@
 
 ### Added
 
+- Add a live quota refresh and a hard-exhaustion evaluation to `portula.quota`, for a
+  coordinator supervisor to call. `refresh_usage_snapshot` runs `agr usage probe` when an
+  enabled host's usage is missing, older than the new `[coord].quota_stale_after_seconds`
+  (default 600) or past its reset, and reports why it skipped a probe. It does not repeat a
+  probe within that bound unless a window has reset since, and ends one that runs longer
+  than `[coord].quota_probe_timeout_seconds` (default 60).
+  `evaluate_hard_exhaustion` reports a host at 0% of its 5h or 7d window, or rate-limited,
+  and the hosts that could take over. No command calls them yet; `handoff --check` and
+  `--auto` are unchanged, and `config show` lists the two settings. Document the rules and
+  limits in `docs/quota-exhaustion.md` (#75).
+
 - Add injectable, stdlib-only Win32 process inspection with nonblocking liveness,
   Toolhelp ancestry verified by process creation times, executable image lookup,
   bounded PEB command-line reads and Windows argument parsing, process-based launch
