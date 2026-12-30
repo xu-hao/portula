@@ -24,6 +24,7 @@ quickstart
 cli
 baton-protocol
 detached-coordinators
+quota-exhaustion
 causal-ledger
 mux-backend
 windows-files
