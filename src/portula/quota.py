@@ -182,6 +182,8 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
                 observed_at = observed_at or updated_at
             agents[lower_name][f"{window_name}_reset_at"] = _optional_utc(window.get("reset_at"))
             agents[lower_name][f"{window_name}_observed_at"] = observed_at
+            status = window.get("status")
+            agents[lower_name][f"{window_name}_status"] = status if isinstance(status, str) else None
         probe = entry.get("probe")
         agents[lower_name]["updated_at"] = updated_at
         agents[lower_name]["probe_attempted_at"] = (
@@ -244,7 +246,9 @@ def _keep_known_usage(
     """Give a window that lost its percentage, but not its reset time, the one seen before.
 
     agroute stops printing an old percentage after a failed probe. Within one window usage
-    only grows, so the earlier figure remains a lower bound until that window resets.
+    only grows, so the earlier figure remains a lower bound until that window resets. A
+    window marked ``allowed`` is left unknown: a refusal that the provider lifts early looks
+    like that, and its old 100% would report a host with access as exhausted.
     """
     if earlier is None:
         return
@@ -256,6 +260,7 @@ def _keep_known_usage(
             used, reset_at = f"{window}_used_pct", f"{window}_reset_at"
             if (
                 info[used] is None
+                and info[f"{window}_status"] != "allowed"
                 and info[reset_at] is not None
                 and info[reset_at] == before[reset_at]  # the same window, not its successor
                 and before[used] is not None
@@ -409,7 +414,8 @@ def refresh_usage_snapshot(
 
     Pass the ``snapshot`` of the last result back as ``previous``. ``agr`` erases the reset
     time of a window that has reset, and the percentage of an old window after a failed
-    probe; *previous* dates the first and, for the same unexpired window, restores the second.
+    probe; *previous* dates the first and, for the same unexpired window not marked
+    ``allowed``, restores the second.
 
     At most one probe runs, for ``coord.quota_probe_timeout_seconds`` plus a short time to
     end it, between at most two snapshot reads of ``snapshot_timeout`` each.

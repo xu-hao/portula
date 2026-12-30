@@ -794,7 +794,8 @@ rules, with worked cases and limits.
   group).
 - A caller passes its last snapshot back as `previous`. It dates a reset that `agr` has since
   blanked, so that an earlier probe does not delay the next one, and it restores the
-  percentage that `agr` drops from an old, unexpired window after a failed probe.
+  percentage that `agr` drops from an old, unexpired window after a failed probe. A window that
+  `agr` marks `allowed` is not restored, so that a lifted refusal does not stay at 100%.
 - With `quota_cmd` set, portula never probes, even if it names the default command. A skip
   or failed probe is reported with its reason and does not raise. With no snapshot source at
   all (`agr` absent, or `quota_cmd = []`) no snapshot is returned. A quota command that

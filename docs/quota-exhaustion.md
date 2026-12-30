@@ -113,13 +113,14 @@ with 100% left.
 ## Figures that the tool takes back
 
 `agr usage show` does not print everything it has measured. A window can lose its figure in
-two ways, and can also never have had one:
+three ways, and can also never have had one:
 
 | What happened | `used_pct` | `reset_at` | Observation time | Probe | Figure kept from before |
 | --- | --- | --- | --- | --- | --- |
 | The window has reset | `null` | `null` | none | yes | no |
 | An old figure after a failed probe | `null` | kept | kept | yes | yes |
 | The provider says it has no figure | `null` | `null` | kept | no | no |
+| A refusal is lifted early (window marked `allowed`) | `null` | kept | new | yes | no |
 
 The first shape is also how a window that was never reported looks. The second is the
 dangerous one: a 100% figure disappears while its window is still running, and a full host
@@ -128,6 +129,10 @@ seen for the same `reset_at` is still a lower bound, so `refresh_usage_snapshot`
 It takes it from its own first read, or from `previous`, the snapshot of the caller's last
 call. This applies after every read, because a probe of all hosts exits successfully even
 when one host's check failed.
+
+The exception is the fourth shape. A provider can lift a refusal before the window ends,
+against assumption 3, and `agr` then marks the window `allowed`. Putting 100% back would
+report a host that has access as exhausted, so a window with that mark stays unknown.
 
 ## When to ask for new figures
 
@@ -230,10 +235,14 @@ nothing to evaluate.
 - **Other limits (assumption 2).** Per-model limits, which agroute lists under `tiers`, are
   not read, for the active host or for a target. Nothing bounds this.
 - **Old figures.** `evaluate_hard_exhaustion` does not look at age. A 100% window stays
-  exhausted until its `reset_at`, which is right by assumption 3. If a provider's usage can
-  fall before `reset_at`, against that assumption, the old 100% lasts until a probe succeeds.
-  An old, low figure can make a full host look like a good target. A figure that was put back
-  can be as old as its window.
+  exhausted until its `reset_at`, which is right by assumption 3. If a provider lifts a
+  refusal earlier, against that assumption, the old 100% lasts until a probe reports
+  something else for the window. For a figure that was put back, a report with no percentage
+  and the same `reset_at` counts only if it marks the window `allowed`, so a refusal lifted
+  without that mark keeps 100% until `reset_at`. The mark also has a cost: a figure that a
+  failed probe drops from a window already marked `allowed` is not put back, and that window
+  reads as unknown. An old, low figure can make a full host look like a good target. A figure
+  that was put back can be as old as its window.
 - **Figures that cannot be put back.** A figure that `agr` dropped before the caller's first
   call, or while the caller passed no `previous`, is lost: the window reads as unknown, and a
   full host may be reported as not exhausted until a probe succeeds. The same holds for a

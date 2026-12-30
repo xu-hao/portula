@@ -531,6 +531,56 @@ def test_an_earlier_figure_is_not_carried_to_another_window(
     assert result["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"] is None
 
 
+def lifted(entry: dict[str, object]) -> dict[str, object]:
+    """What `agr usage show` prints when a refused window is later reported allowed, no figure."""
+    return {
+        "used_pct": None,
+        "reset_at": entry["reset_at"],
+        "status": "allowed",
+        "observed_at": at(-30),
+    }
+
+
+def test_a_lifted_refusal_does_not_get_its_old_figure_back(agr: FakeAgr) -> None:
+    full = {**window(100.0), "status": "rejected"}
+    previous = parse_usage_snapshot(raw_snapshot(claude=agent(weekly_7d=full)))
+    agr.show(raw_snapshot(claude=agent(weekly_7d=lifted(full))))
+
+    result = refresh(agr, previous=previous)
+
+    assert result["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"] is None
+    verdict = evaluate_hard_exhaustion(
+        result["snapshot"], active_host="claude", coord=CoordConfig(), now=NOW
+    )
+    assert verdict["exhausted"] is False
+
+
+def test_a_refusal_that_the_probe_finds_lifted_is_not_restored(agr: FakeAgr) -> None:
+    full = {**window(100.0, age=2000), "status": "rejected"}
+    agr.show(
+        raw_snapshot(claude=agent(weekly_7d=full)),
+        after_probe=raw_snapshot(claude=agent(weekly_7d=lifted(full))),
+    )
+
+    result = refresh(agr)
+
+    assert agr.commands() == ["show", "probe", "show"]
+    assert result["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"] is None
+
+
+@pytest.mark.parametrize("status", ["rejected", "reported"])
+def test_a_dropped_figure_is_still_restored_unless_the_window_is_allowed(
+    agr: FakeAgr, status: str
+) -> None:
+    full = {**window(100.0), "status": status}
+    previous = parse_usage_snapshot(raw_snapshot(claude=agent(weekly_7d=full)))
+    agr.show(raw_snapshot(claude=agent(weekly_7d=dropped(full))))
+
+    result = refresh(agr, previous=previous)
+
+    assert result["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"] == 100.0
+
+
 def test_a_previous_value_that_is_not_a_snapshot_is_an_error(agr: FakeAgr) -> None:
     with pytest.raises(PortulaError, match="previous"):
         refresh(agr, previous={"snapshot": None})

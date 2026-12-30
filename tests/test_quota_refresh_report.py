@@ -111,6 +111,8 @@ def test_window_shapes(agr: FakeAgr, row: list[str]) -> None:  # noqa: F811
     shown["reset_at"] = full["reset_at"] if reset_at == "kept" else None
     if observed == "kept":
         shown["observed_at"] = full["observed_at"]
+    elif observed == "new":  # a lifted refusal: a later report that marks the window allowed
+        shown.update(observed_at=at(-30), status="allowed")
     previous = quota.parse_usage_snapshot(raw_snapshot(claude=agent(weekly_7d=full)))
     agr.show(raw_snapshot(claude=agent(weekly_7d=shown)))
 
