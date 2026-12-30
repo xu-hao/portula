@@ -4,7 +4,7 @@ description: >-
   Use inside a `portula coord` session holding a `portfolio-coordinator` baton
   (the default global `portfolio` baton) to act as the owner's single
   conversational front door across projects: clarify or confirm a compact
-  Project Charter, launch at most one non-blocking background
+  Project Charter, launch at most one non-blocking, detached background
   `project-coordinator` per semantic project (a cohesive feature, improvement,
   or fix, not a repository) and end the turn immediately, relay owner
   questions and live approvals (`portula org update`), route cross-project
@@ -115,7 +115,8 @@ Enforce **at most one active `project-coordinator` per semantic project**:
    - **Overlaps a running project** (its `project-coordinator` or dedicated child
      baton is `active` or `waiting`): forward the new instruction or scope update
      to that coordinator. Never start a second one on overlapping scope or
-     tickets.
+     tickets. A detached one runs while `kill -0` of its recorded PID succeeds;
+     its org row and `agr list` do not show that.
    - **Overlaps a paused project:** resume that project.
    - **Overlaps two or more projects:** launch and forward nothing yet; ask the
      owner to merge the projects or define disjoint scopes and ticket ownership.
@@ -138,13 +139,24 @@ Enforce **at most one active `project-coordinator` per semantic project**:
 3. Launch the resolved plan **in the background** in that repository.
    Save the route, handle, launch checkout and project row’s `org_nodes` ID as
    `<project_node_id>`.
-   - For `execution_mode == "native"`, call `spawn_agent`, `Agent`, `swarm` or
-     `invoke_subagent` with the plan's exact `invocation.parameters`.
-     Native tools accept no shell `env` map, so this launch sets no `PORTULA_*`
-     variables on the native session. Before planning, put `Role: project-coordinator`,
-     `Project: <project>`, `Project scope: <scope and tickets>`,
-     `Repositories: <repo-dir>, …` and `Parent baton node: baton:<baton-name>`
-     in the brief. As portfolio coordinator, record the project node yourself.
+   - **Default in a managed session (`PORTULA_COORD_MANAGED=1`): a detached CLI
+     process,** so that it outlives this TUI and a `portula handoff`. It runs the
+     plan's `agr exec` (`invocation.argv`, or `fallback.argv` for a native plan;
+     without agroute, `claude -p`, `codex exec` or `agy -p`). Use the
+     [detached launch template](references/project-charter-and-relay.md): it gives
+     the process its own session, sets `PORTULA_ROLE`, `PORTULA_PARENT_NODE`,
+     `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes this pane's identity. The
+     child's `session-start` hook adds `<project_node_id>` (`<host>:<session_id>`)
+     under `baton:<name>`; confirm it in `portula org --json` and arm the watcher.
+   - **Fallback, outside a managed session or with no CLI route:** call
+     `spawn_agent`, `Agent`, `swarm` or `invoke_subagent` with the plan's exact
+     `invocation.parameters`. A native subagent **stops when this TUI exits**,
+     handoffs included: tell the owner. Native tools accept no shell `env`
+     map, so this launch sets no `PORTULA_*` variables on the native session. Put
+     `Role: project-coordinator`, `Project: <project>`,
+     `Project scope: <scope and tickets>`, `Repositories: <repo-dir>, …` and
+     `Parent baton node: baton:<baton-name>` in the brief, and record the project
+     node yourself.
      - Codex hooks share the parent's `session_id`; register explicitly with
        `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
      - On Claude Code and Antigravity, `portula hook session-start` registers the
@@ -152,15 +164,8 @@ Enforce **at most one active `project-coordinator` per semantic project**:
        `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`
        (or if no subagent hook fired, run the `portula org register` command above
        with `--host <host>`).
-   - For `execution_mode == "cli"`, run `export PORTULA_ROLE=project-coordinator`,
-     `export PORTULA_PROJECT="<project>"`,
-     `export PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}"`, and
-     `export PORTULA_LABEL="<project>: <goal>"` in the same background command
-     that runs `agr exec`. The child CLI's `portula hook session-start` receives
-     them and registers `<project_node_id>` (`<host>:<session_id>`) under
-     `baton:<name>` automatically. On Codex's shared server, also export
-     `PORTULA_PARENT_SESSION_ID` and include the `codex queue` wakeup in the
-     brief before planning (see the
+   - On Codex's shared server, also export `PORTULA_PARENT_SESSION_ID` and include
+     the `codex queue` wakeup in the brief before planning (see the
      [wakeup recipe](references/project-charter-and-relay.md)).
    - Only if the owner explicitly requests a dedicated tmux pane with independent
      cross-host handoffs, use a child baton instead of background delegation via
@@ -205,37 +210,20 @@ history, make every launch brief self-contained:
   `<project_node_id>` (from the brief or `portula org --json`) exists with
   `project=<project>` (resolve with the portfolio coordinator if missing or
   ambiguous). Never reuse the `project-coordinator` role or baton parent for a
-  worker.
-  - **Subtree `project` inheritance:** new `epic-coordinator`, `leaf-worker`,
-    and `reviewer` rows attached under `<project_node_id>` inherit its `project`
-    automatically (and reparenting an unassigned worker inherits too); omit
-    redundant `PORTULA_PROJECT` / `--project` unless overriding. Changing a
-    parent's project does not retag existing descendants.
-  - **CLI workers & `/proc` leak repair:** export `PORTULA_ROLE="<sub-worker-role>"`,
-    `PORTULA_PARENT_NODE="<project_node_id>"`, and `PORTULA_LABEL="<sub-worker-task>"`
-    wrapping `agr exec`. When a nested CLI subprocess passively inherits parent
-    `PORTULA_ROLE`, `PORTULA_PARENT_NODE`, and `PORTULA_LABEL` matching the
-    nearest live tracked non-baton ancestor, `session-start` repairs the leak
-    using `/proc` ancestry—attaching the child under that ancestor as
-    `leaf-worker`, clearing the inherited label, and preserving a valid distinct
-    `PORTULA_PROJECT` while otherwise inheriting the ancestor's current project
-    (including `null`). Explicit child delegation naming the ancestor preserves
-    its requested role, label, and project.
-  - **Native workers (`Agent`, `swarm`, `invoke_subagent`, `spawn_agent`):**
-    accept no per-call `env`. On Claude Code and Antigravity, hooks under a live
-    delegated CLI parent attach the worker under `<project_node_id>` with the
-    parent's stored project; refine with
-    `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
-    Native Antigravity attaches via `parentConversationId`; native Claude Code
-    workers initially appear under `baton:<name>` and must be updated/registered
-    with `--parent "<project_node_id>"` (or returned to portfolio if Claude
-    restricts nested subagents); Codex native workers share the parent
-    `session_id` and require explicit
-    `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
-    Verify worker parents in `portula org --json` before relying on
-    `portula org done <project_node_id> --recursive` (full host-by-host rules
-    and repeat-hook details are in the
-    [child brief template](references/project-charter-and-relay.md)).
+  worker. New rows attached under `<project_node_id>` inherit its `project`; omit
+  redundant `PORTULA_PROJECT` / `--project`.
+  - **CLI workers:** export `PORTULA_ROLE="<sub-worker-role>"`,
+    `PORTULA_PARENT_NODE="<project_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"`
+    wrapping `agr exec`.
+  - **Native workers:** they take no per-call `env`; hooks attach some of them,
+    and Codex needs an explicit `portula org register`. Verify worker parents in
+    `portula org --json` before relying on
+    `portula org done <project_node_id> --recursive`. Copy the host-by-host rules,
+    and the `/proc` repair of leaked variables, from the
+    [child brief template](references/project-charter-and-relay.md).
+- **Detached sessions:** a detached coordinator has no parent turn to return to.
+  On any trigger below it marks its own row `waiting` and comments on the owning
+  ticket before it exits (the brief template has the wording).
 - **Strict wakeup triggers:** emit no periodic progress chatter; wake or return
   to `portfolio-coordinator` **only** on:
   1. an unsettled product or policy decision not covered by the charter;
@@ -250,15 +238,16 @@ history, make every launch brief self-contained:
 - **No status spam:** never post recurring status banners while projects run.
 - **Owner question & approval relay:**
   1. When a `project-coordinator` wakes you with a question or live-approval
-     gate, mark its org node `waiting`:
+     gate, mark its org node `waiting` (a detached one already has):
      `portula org update <node_id> --status waiting --label "<project>: awaiting owner input on <topic>"`
   2. Ask the owner concisely in chat, stating the project, context, and options
      (batching questions cleanly by project when more than one project is
      waiting).
   3. Once the owner answers, flip the node back to `active`:
      `portula org update <node_id> --status active --label "<project>: <goal>"`
-     and forward/resume the `project-coordinator` in the background (`agr send`
-     or a native subagent message), ending your turn immediately.
+     and forward/resume the `project-coordinator` in the background (detached:
+     `agr send` or a resume, as the reference shows; native: a subagent message),
+     ending your turn immediately.
 - **Cross-project bugs & dependencies:** `<project-A>` does not take on an
   unexpected prerequisite that another live project owns (active, waiting, or
   paused) or that its own
@@ -308,7 +297,8 @@ project, ask which project (or all of them) before interrupting anything.
 - **"Stop working on `<project>`" (hard stop):**
   1. Immediately interrupt and stop `<project>`'s background
      `project-coordinator` and any in-flight workers, closing any open worker
-     route or background job.
+     route or background job. For a detached one: `agr interrupt <route_id>`,
+     then the template's `stop_detached`.
   2. Record partial progress (branch, worktree, unmerged state) on `<project>`'s
      interrupted tracker tickets and clear their assignees so no ticket stays
      claimed by a stopped worker.
@@ -316,7 +306,8 @@ project, ask which project (or all of them) before interrupting anything.
      `portula org done <node_id> --recursive --label "<project>: stopped by owner"`
      (where `<node_id>` is `<project>`'s non-baton `project-coordinator` node).
 - **"Pause `<project>`" (graceful park):**
-  1. Stop starting new items in `<project>`; let an already-running safe landing
+  1. Stop starting new items in `<project>` (send a detached coordinator that
+     request with `agr send`); let an already-running safe landing
      gate finish or detach external CI/gate jobs cleanly.
   2. Record resumable state on the owning ticket(s) and in the portfolio
      registry (`paused`, with branch/PR/next-step pointers). The paused project
@@ -338,11 +329,22 @@ project, ask which project (or all of them) before interrupting anything.
 
 Keep a compact resumable **portfolio registry** (active and paused projects,
 locked charters with their scope, tickets, and `repo_dirs`, launch checkouts,
-root `org_nodes` IDs, session/route handles, cross-project dependency edges, and
-pending owner questions) in private session/state scratch
-notes—reconciled against `portula org --json`, `portula status --json`, and live
-trackers—and carry it across cross-host baton transfers following
-[coordinator-handoff](../coordinator-handoff/SKILL.md).
+root `org_nodes` IDs, session/route handles, run folders, cross-project
+dependency edges, and pending owner questions) in a private file outside every
+repository and outside host scratch—reconciled against `portula org --json`,
+`portula status --json`, and live trackers—and carry it across cross-host baton
+transfers following [coordinator-handoff](../coordinator-handoff/SKILL.md).
+Detached coordinators keep running through a handoff: the successor checks each
+recorded PID, arms new watchers, and relaunches only native ones.
+
+**Portable handoff surfaces** (the successor may be another vendor's program):
+
+- Never post handoff summaries or state to a provider-internal board or channel
+  that another provider cannot read: use the owning tracker tickets and the
+  `portula` store.
+- In handoff prompts and messages, write literal copy-pasteable URLs
+  (`https://...`), `owner/repo#N` refs and raw filesystem paths, never
+  `[label](target)` links or `file://` / IDE-only URI schemes.
 
 See [project charter, child brief, and relay patterns](references/project-charter-and-relay.md)
 for copy-ready templates, background launch commands, and worked multi-project

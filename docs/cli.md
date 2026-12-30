@@ -115,6 +115,23 @@ Most owners need one baton, the global `portfolio`, and let that coordinator del
 project and epic coordinators as ordinary agent sessions. Start another baton only for a
 coordinator that needs its own tmux session and its own handoffs between hosts.
 
+### Project coordinators launched from the portfolio
+
+In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordinator` skill
+launches each `project-coordinator` as a detached background CLI process by default: the
+planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
+process group, so it keeps running when the coordinator TUI exits or the baton moves to
+another host. The launch sets `PORTULA_ROLE=project-coordinator`,
+`PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
+pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
+along with the hosts' conversation IDs, so the process does not pose as the portfolio's
+session. Outside a managed session, or with no CLI route, the skill falls back to a native
+subagent, which stops with the TUI.
+
+This launch is an instruction in the skill, not a portula command: portula records the
+process in the org chart, and neither supervises nor stops it. See
+[how project coordinators outlive the portfolio TUI](detached-coordinators.md).
+
 ### Batons, names, roles, and start folders
 
 A baton stands for one coordinator: whoever holds it coordinates, and only one session
@@ -527,6 +544,12 @@ Every other command works without it.
 
 [How the baton protocol keeps one coordinator](baton-protocol.md) explains the rules below and
 their limits.
+
+A successor may be another vendor's program. The `coordinator-handoff` skill therefore keeps
+handoff state on tracker tickets and in this store, never on a provider-internal board, and
+writes literal URLs, `owner/repo#N` references and plain paths rather than `[label](target)`
+or `file://` links. A handoff stops no detached
+[project coordinator](#project-coordinators-launched-from-the-portfolio).
 
 Running `claude`, `codex`, or `agy` directly continues to work normally with
 manual handoffs. When you opt into `portula coord`, `portula.sqlite3` tracks each baton in `coordinator_baton`

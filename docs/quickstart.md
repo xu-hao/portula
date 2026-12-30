@@ -81,9 +81,15 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   (cursor pagination in `sdk` while the retry fix is still running). See
   [Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
 - **Responsive single chat:** it delegates at most one background `project-coordinator`
-  per semantic project (`PORTULA_ROLE=project-coordinator`,
-  `PORTULA_PARENT_NODE=baton:portfolio`, `PORTULA_LABEL="<project>: <goal>"`) and ends its
-  turn right away so you can steer several projects concurrently from one prompt.
+  per semantic project and ends its turn right away so you can steer several projects
+  concurrently from one prompt. Inside `portula coord` each one is by default a detached
+  CLI process (the planned `agr exec`, or the host's headless CLI without agroute),
+  registered with `PORTULA_ROLE=project-coordinator`,
+  `PORTULA_PARENT_NODE=baton:portfolio`, `PORTULA_PROJECT="<project>"` and
+  `PORTULA_LABEL="<project>: <goal>"`, so it keeps running when the chat's TUI exits or
+  moves to another host. Where no CLI launch is possible it is a native subagent, which
+  stops with the TUI. See
+  [how project coordinators outlive the portfolio TUI](detached-coordinators.md).
 - **Coordinators Coordinate (No Long Work Inline):** `portfolio-coordinator`,
   `project-coordinator`, and `epic-coordinator` keep coordination and communication
   fast and unblocked. Only short, 1-turn coordination work stays inline:
@@ -181,6 +187,12 @@ The pane relaunches the successor in place, even while detached. With a quota
 command available, `portula handoff --check` reports whether the active host is
 low on credit and `portula handoff --auto` transfers the baton only when it is.
 When the work is finished, run `portula handoff --release`.
+
+Detached project coordinators keep running through a handoff; the successor checks their
+recorded PIDs and watches them again. The successor may be another vendor's program, so
+keep state on tracker tickets and in the portula store, never on a provider-internal
+board, and write literal URLs, `owner/repo#N` references and plain paths, not
+`[label](target)` or `file://` links.
 
 `portula status` shows every baton and its start folder from any folder. See
 [CLI, state, and hooks](cli.md) for the full reference.

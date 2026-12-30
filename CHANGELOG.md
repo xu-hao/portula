@@ -4,6 +4,18 @@
 
 ### Changed
 
+- The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
+  background CLI process by default in a managed `portula coord` session (the planned
+  `agr exec`, or the host's headless CLI without agroute), so it keeps running when the
+  coordinator TUI exits or the baton moves to another host. The launch sets the four
+  registration variables, removes the pane's identity, refuses a second coordinator from
+  the same run folder, and falls back to a native subagent, which stops with the TUI, only
+  outside a managed session or without a CLI route. The `portfolio-coordinator` and
+  `coordinator-handoff` skills now require portable handoff surfaces: state on tracker
+  tickets and in the portula store, never on a provider-internal board, with literal URLs,
+  `owner/repo#N` references and raw paths. `docs/detached-coordinators.md` explains the
+  design and its limits (#74).
+
 - Show the live org chart (`portula tui`, falling back to `portula org` without Textual)
   in a right-hand tmux split pane (`~45%` width, keeping focus in the coordinator chat
   pane) instead of a floating `display-popup`. `Ctrl+] o` toggles the tagged
