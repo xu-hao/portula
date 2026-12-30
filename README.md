@@ -111,8 +111,8 @@ foreground coordinator, and no `--no-mux` option.
 | Sessions | private tmux server | private Zellij sessions |
 
 The `Ctrl+]` keys are the same on both. **Windows support is new and has not been run on a
-Windows machine:** its tests run on Linux with simulated Windows calls, and a review ran the
-Zellij part on Linux builds of Zellij. See
+Windows machine:** its tests run on Linux with simulated Windows calls, and the Zellij part was
+tested on Linux builds of Zellij with stand-in hosts. See
 [native Windows](docs/cli.md#native-windows) for the known limits.
 
 ## Documentation

@@ -656,14 +656,15 @@ is never a floating pane, and a second one never stays open.
 | `Ctrl+] Esc` | Cancel after `Ctrl+]`. |
 
 An open chart survives a handoff, which restarts only the host in the coordinator's pane. It
-closes with the session when the coordinator exits without a handoff or the baton is released.
+closes with the session when the host exits without a handoff. After
+`portula handoff --release`, both stay open until the host exits.
 Without Textual the pane prints `portula org` and closes when you press Enter.
 
 **Known limits:**
 
 - None of this has been run on a Windows machine. The tests simulate the Windows calls and
-  the Zellij commands on Linux, and a review ran the Zellij part on Linux builds of Zellij
-  0.44.0 to 0.46.2.
+  the Zellij commands on Linux, and the Zellij part was tested on Linux builds of Zellij
+  0.44.0, 0.45.1, 0.46.1, and 0.46.2 with stand-in hosts.
 - A Zellij release newer than those is accepted without having been tried.
 - If Zellij refuses to resize the new pane, the org chart keeps half the width. Pressing
   `Ctrl+] o` several times within a moment can leave no chart or a very narrow one.
@@ -674,6 +675,7 @@ Without Textual the pane prints `portula org` and closes when you press Enter.
 - The text forms of `portula org` contain characters that some Windows code pages lack. When
   the output goes to a pipe or a file in such a code page, the command fails with
   `UnicodeEncodeError`. Set `$env:PYTHONUTF8 = "1"` first, or use `--json`, which is plain ASCII.
+  [Issue #84](https://github.com/xu-hao/portula/issues/84) tracks this.
 - If a host starts through a launcher that is itself a host process, portula can take the
   coordinator for a nested agent, which gets no role and cannot hand off. See
   [Windows process identity](win32-process.md#limits-and-safeguards).

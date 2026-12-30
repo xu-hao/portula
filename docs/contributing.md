@@ -77,7 +77,9 @@ been run on Windows:
   `zellij.exe` without creating state.
 - Git for Windows usually has `core.symlinks` set to `false` and then writes the link
   `CLAUDE.md` as a file containing `AGENTS.md`. The sdist check accepts exactly that file
-  where Git has this setting, and still requires the link everywhere else. An sdist built on
+  where Git has this setting, and still requires the link everywhere else. The full check on
+  Linux or macOS needs real symlinks (`core.symlinks` not set to `false`): the suite of the
+  unpacked sdist requires `CLAUDE.md` to have the content of `AGENTS.md`. An sdist built on
   Windows cannot mark `scripts/check` as executable, so build releases on Linux.
 - The plugin check needs native `claude.exe` and `agy.exe` validators. A `.cmd` shim is not
   used, because `cmd.exe` would interpret characters in the checkout's path.

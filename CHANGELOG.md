@@ -24,7 +24,9 @@
   `scripts/verify-wheel.py` and `scripts/check-plugins.py` handle the Windows virtual
   environment layout, user folders, native validators, and a `CLAUDE.md` that Git wrote as a
   plain file, and the wheel check now requires every tracked file of the package instead of
-  a hand-kept list that had missed `mux.py` and `win32.py` (#66).
+  a hand-kept list that had missed `mux.py` and `win32.py`. The plugin descriptions and
+  `portula coord --help` name Zellij too, and documentation pages can link to each
+  other's headings (#66).
 
 - Add `ZellijBackend`, the native Windows multiplexer, behind `MuxBackend`. On
   `win32`, `portula coord` and `portula attach` require native `zellij.exe >= 0.44.0`
@@ -33,9 +35,11 @@
   turned off; there is no tmux, WSL, or foreground fallback. Each baton gets
   an isolated session with its own `config.kdl`, `layout.kdl`, and launch record under
   `<state-root>/zellij/`, a private `ZELLIJ_SOCKET_DIR`, no session serialization, a
-  live tab title, and the same keys as tmux: `Ctrl+] d` detaches, `Ctrl+] o` toggles
+  live tab title, and tmux's key bindings: `Ctrl+] d` detaches, `Ctrl+] o` toggles
   the org chart in a right-hand split pane (never floating, never duplicated),
-  and `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus. The org pane
+  and `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus. Unlike in tmux,
+  punctuation, capitals, and other `Ctrl` combinations after `Ctrl+]` leave the key
+  mode on until `Esc` or a bound key. The org pane
   survives handoffs and closes with the session on permanent exit or release. Batons
   record the new `zellij` launch mode (older stores are upgraded on their first write
   without losing rows), the session-start lock uses `LockFileEx` on Windows, and
