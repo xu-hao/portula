@@ -237,9 +237,11 @@ command decides what the key meant:
 With zero org panes a press leaves one; with one, a press leaves zero. A second
 chart is never stacked, and nothing floats. The org pane is a sibling of the
 coordinator's pane, so a handoff, which restarts only the host inside the
-coordinator's pane, does not touch it. On a permanent exit (`/exit` without a
-handoff, or `portula handoff --release`) the coordinator loop stops the session
-with the exact-name `kill-session` above, which closes the org pane too.
+coordinator's pane, does not touch it. `portula handoff --release` alone changes only
+the baton: the session, the org chart, and the session's files stay until the host
+exits. When the host exits after a release, or without a handoff (`/exit`), the
+coordinator loop stops the session with the exact-name `kill-session` above, which
+closes the org pane too, and the session's files are removed.
 
 ### Coordinator wiring
 
@@ -257,9 +259,9 @@ carry the session under `mux` (with `backend: "zellij"`) on Windows and under
 
 ## Limits
 
-The Zellij backend has been exercised only through an injected command runner
-(`tests/test_zellij_backend.py`), not against a live `zellij.exe` on Windows; a
-review ran it on Linux builds of Zellij 0.44.0 to 0.46.2. A difference in a real
+The Zellij backend has been exercised through an injected command runner
+(`tests/test_zellij_backend.py`) and tested on Linux builds of Zellij 0.44.0, 0.45.1,
+0.46.1 and 0.46.2 with stand-in hosts; never run on Windows. A difference in a real
 build is not always a clean failure: the 0.46 setup screen left a session that
 started and read `alive` while its keys did nothing, which is why 0.46.0 is
 refused and the option is set. A later release can change behavior in the same

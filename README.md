@@ -1,8 +1,8 @@
 # portula
 
 portula keeps one agent coordinator going across Codex, Claude Code, and
-Antigravity. It runs the coordinator TUI in an isolated tmux server, gives each
-coordinator a baton that one session holds at a time, and hands off to another
+Antigravity. It runs the coordinator TUI in an isolated tmux server (an isolated
+Zellij session on native Windows), gives each coordinator a baton that one session holds at a time, and hands off to another
 host by relaunching it in the same pane with a short successor prompt. By default
 it picks the host from agroute's quota snapshot and can hand off automatically
 when the active host runs low.
@@ -15,7 +15,7 @@ when the active host runs low.
   terminals and mobile/web chat clients (including Claude Mobile).
 - **`portula tui`**, an interactive, read-only terminal view of that org chart and of
   every baton, refreshed as they change. `Ctrl+] o` toggles it in a right-hand
-  split pane beside a running coordinator. It is the one command that uses
+  split pane, never a floating one, beside a running coordinator. It is the one command that uses
   [Textual](https://textual.textualize.io/), which is installed with portula.
 - **Plugin** for all three hosts with a `session-start` hook (plus Antigravity
   `pre-invocation`) that tells a session its role and baton state while recording
@@ -24,7 +24,8 @@ when the active host runs low.
   Project Charters, runs one background `project-coordinator` per semantic project, relays
   questions/approvals, and pauses or stops project subtrees) and
   `coordinator-handoff` (low-credit handoff at clean turn boundaries).
-- Requires Linux and `tmux`. Every `portula coord` invocation checks for agroute
+- Requires Linux and `tmux`, or native Windows and a native `zellij.exe` 0.44.0 or
+  newer except 0.46.0 (see [Windows](#windows)). Every `portula coord` invocation checks for agroute
   (`agr`) and howhard (`howhard`) on `PATH`, including reattachment and explicit
   `--host`. Enable both companion skills in the host. Portfolio routing runs
   in a participating project Git checkout, and each worker is routed in the repository
@@ -91,9 +92,29 @@ session and `portula org done <node_id> --recursive` for whole project subtrees)
 command available, `portula handoff --check` and `portula handoff --auto` decide from host
 headroom, hysteresis, and cooldown.
 
-portula keeps its own state in `${XDG_STATE_HOME:-~/.local/state}/portula/`. It does not
+portula keeps its own state in `${XDG_STATE_HOME:-~/.local/state}/portula/`
+(`%LOCALAPPDATA%\portula` on Windows). It does not
 import state from [portula 0.1.0](docs/cli.md#state-from-portula-010) or
 [agrein](docs/cli.md#state-from-agrein).
+
+## Windows
+
+On native Windows, portula runs each coordinator in [Zellij](https://zellij.dev/) instead
+of tmux. `portula coord` and `portula attach` accept `zellij.exe` 0.44.0 or newer, but not
+0.46.0, whose floating setup screen cannot be turned off. If no such version is on `PATH`,
+they stop with an error before creating any state. There is no fallback to tmux, WSL, or a
+foreground coordinator, and no `--no-mux` option.
+
+| | Linux | Native Windows |
+| --- | --- | --- |
+| State | `${XDG_STATE_HOME:-~/.local/state}/portula/` | `%LOCALAPPDATA%\portula` |
+| Configuration | `${XDG_CONFIG_HOME:-~/.config}/portula/portula.toml` | `%APPDATA%\portula\portula.toml` |
+| Sessions | private tmux server | private Zellij sessions |
+
+The `Ctrl+]` keys are the same on both. **Windows support is new and has not been run on a
+Windows machine:** its tests run on Linux with simulated Windows calls, and the Zellij part was
+tested on Linux builds of Zellij with stand-in hosts. See
+[native Windows](docs/cli.md#native-windows) for the known limits.
 
 ## Documentation
 
