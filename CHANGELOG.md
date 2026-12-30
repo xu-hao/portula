@@ -23,6 +23,18 @@
   and macOS process behavior is unchanged. Document the Windows inspection contract
   and limits in `docs/win32-process.md` (#64).
 
+- Add the stdlib-only Windows filesystem boundary: AppData defaults with
+  known-folder fallback, lexical reparse-point and junction refusal (including
+  SQLite sidecars), SID/DACL privacy checks and private creation, shared/exclusive
+  `LockFileEx` helpers, and bounded atomic-replace retries. Preserve POSIX behavior
+  and the first-writer read protocol; add injected Linux tests and a technical
+  report. Full Windows command support remains part of #48 (#63).
+
+- Add an immutable multiplexer backend boundary with a POSIX tmux implementation,
+  preserving coordinator attachment, status, stop, legacy sessions, CLI output, and
+  batched TUI polling. Document its ownership and query rules in
+  `docs/mux-backend.md` (#62).
+
 - Add the first-principles technical report `docs/causal-ledger.md` covering the
   append-only causal ledger, `/proc` lineage and passive `PORTULA_*` env-leak detection,
   `(S x S) \ T` conformance grading across all 9 `ANOMALY_CODES`,

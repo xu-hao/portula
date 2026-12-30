@@ -3,7 +3,6 @@
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,8 +12,12 @@ import subprocess
 import time
 from typing import TypeVar
 
+from . import win32
 from .files import atomic_write, refuse_symlink
 from .validation import PortulaError
+
+if not win32.is_windows():
+    import fcntl
 
 STORE_FORMAT = "portula-store-v2"
 # portula 0.1.0 kept one store per project and recorded the project's identity in it.
@@ -66,6 +69,9 @@ class StateRoots:
 def _check_non_symlink_path(raw_path: Path, *, label: str = "state") -> Path:
     """Reject symlinks in lexical prefixes, including those traversed before `..`."""
     abs_path = raw_path if raw_path.is_absolute() else Path.cwd() / raw_path
+    if win32.is_windows():
+        refuse_symlink(abs_path, label=label)
+        return abs_path.resolve()
     for component in (*reversed(abs_path.parents), abs_path):
         refuse_symlink(component, label=label)
     return abs_path.resolve()
@@ -160,13 +166,13 @@ def find_project_roots(
 
 def expand_home(raw: str, env: Mapping[str, str]) -> Path:
     """Expand a leading ``~`` from *env*, so a caller's HOME always decides where its state is."""
-    if raw == "~" or raw.startswith("~/"):
+    if raw == "~" or raw.startswith("~/") or (win32.is_windows() and raw.startswith("~\\")):
         return _home(env) / raw[2:]
     return Path(raw).expanduser()
 
 
 def _home(env: Mapping[str, str]) -> Path:
-    home = Path(env.get("HOME") or "")
+    home = Path(env.get("HOME") or (env.get("USERPROFILE") if win32.is_windows() else "") or "")
     if not home.is_absolute():
         raise PortulaError("state: HOME is not set to an absolute path; set it or pass --state-dir PATH")
     return home
@@ -174,12 +180,17 @@ def _home(env: Mapping[str, str]) -> Path:
 
 def user_directory(env: Mapping[str, str], variable: str, fallback: str) -> Path:
     """Return ``$variable/portula``, ignoring an empty or relative value as the XDG rules require."""
+    if win32.is_windows():
+        return win32.default_directory(env, config=variable == "XDG_CONFIG_HOME")
     base = Path(env.get(variable) or "")
     return (base if base.is_absolute() else _home(env) / fallback) / "portula"
 
 
 def _make_private_directory(path: Path) -> None:
     """Create *path* and its missing parents as 0700, whatever the umask allows others."""
+    if win32.is_windows():
+        win32.make_private_directory(path)
+        return
     for component in (*reversed(path.parents), path):
         if not component.exists():
             component.mkdir(mode=0o700, exist_ok=True)
@@ -216,13 +227,22 @@ def store_locked(roots: StateRoots, *, write: bool = False) -> Iterator[None]:
         if store.exists() and not store.is_dir():
             raise PortulaError(f"state: expected a directory at {store}")
         refuse_symlink(lock_path, label="state")
-        if not write and not lock_path.exists():
+        if win32.is_windows():
+            lock = win32.acquire_file_lock(lock_path, exclusive=write, timeout=roots.lock_timeout)
+            fd = None
+        elif not write and not lock_path.exists():
             fd = None
         else:
             flags = os.O_RDWR | os.O_CREAT if write else os.O_RDONLY
             fd = os.open(lock_path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     except OSError as exc:
         raise PortulaError(f"state: cannot open the store at {store}: {exc}") from exc
+    if win32.is_windows():
+        try:
+            yield
+        finally:
+            win32.release_file_lock(lock)
+        return
     if fd is None:
         yield
         return
@@ -265,6 +285,9 @@ def _consistent_read(
 
 def _check_private(store: Path, *, is_project_store: bool) -> None:
     """Refuse a store that another user owns or could change."""
+    if win32.is_windows():
+        win32.check_private(store)
+        return
     info = store.stat()
     if info.st_uid != os.geteuid():
         raise PortulaError(f"state: {store} belongs to another user")
@@ -301,6 +324,8 @@ def validate_store(roots: StateRoots) -> None:
         raise PortulaError(f"state: refusing unclaimed store at {store} (missing store.json)")
     for entry_name in sorted(names & _STORE_ENTRIES | locks):
         refuse_symlink(store / entry_name, label="state")
+        if win32.is_windows():
+            win32.check_private(store / entry_name)
     # Familiar filenames alone are insufficient evidence of a portula store.
     store_format = read_store_format(store)
     _check_private(
