@@ -334,7 +334,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   [how the project ended](#how-a-projects-ending-is-recorded) at `NODE_ID` itself, never on
   its descendants. `org done` refuses it together with `--failed`. `org update` records it on a
   node that is `done` or `released` after the update, a released baton's included, and leaves
-  `finished_at` as it is unless `--status` finishes the node anew. Both JSON formats
+  `finished_at` as it is unless `--status` finishes the node anew; it refuses a node that has
+  no `finished_at`. Both JSON formats
   have each node's current `outcome` (or `null`); the text formats do not show it.
   `org update --project` assigns a project, while `--clear-project` clears it; combining
   them is an error. Reparenting a node with no project inherits its new parent's project
@@ -546,7 +547,8 @@ Tagging a coordinator thus places its whole subtree.
 
 **A project's state** comes from its coordinator sessions: its `project-coordinator` nodes or,
 if it has none, its nodes without an ancestor in the same project. What an epic or a worker
-records decides nothing. The first rule that applies gives the state:
+records decides nothing, and neither does its failure: a project with a failed worker is
+completed if its coordinator says so. The first rule that applies gives the state:
 
 1. A node of the project, whatever its role, is `active` or `waiting`: **running**.
 2. No coordinator session failed or has a record, even a voided one, other than
@@ -554,7 +556,9 @@ records decides nothing. The first rule that applies gives the state:
 3. The latest finish decides among the sessions that failed, that have an outcome
    other than `handed-over`, or that had one and ran again since (**restarted**). At the same
    instant, anything else wins over `completed`.
-4. If that is `completed` but a node of the project was created after it: **restarted**.
+4. If that is `completed`, but a node of the project was created after it, or a coordinator
+   session without a current outcome finished after it: **restarted**. A session closed as
+   `handed-over` after the completion changes nothing, if it was created before.
 
 For example, with `a` and `b` as coordinator sessions of one project (`tests/test_completed_view.py`
 checks these and more):
@@ -566,17 +570,26 @@ checks these and more):
 | `a` 9:00–10:00 `paused`, `b` 11:00–12:00 `completed` | completed 12:00 | the latest finish decides |
 | `a` 9:00–10:00 `completed`, `b` 11:00–12:00 `handed-over` | restarted | `b` was created after 10:00 |
 | `a` 9:00–10:00 `completed`, runs again 11:00–12:00, no new outcome | restarted | the record is of the 10:00 finish |
+| `a` 9:00–10:00 `handed-over`, `b` 10:00–11:00 `completed`, `a` runs again 12:00–13:00, no new outcome | restarted | `a` finished after 11:00 and does not say how |
+| `a` 9:00–12:00, no outcome, `b` 10:00–11:00 `completed` | running, then restarted | the same |
+| `a` 9:00–12:00 `handed-over`, `b` 10:00–11:00 `completed` | running, then completed 11:00 | `a` was only left open |
 | `a` 9:00–10:00 `completed`, `b` 9:00–11:00 failed | failed | the failure is later |
+| a worker of `a` failed at 11:00, `a` 9:00–12:00 `completed` | completed 12:00 | a worker decides nothing |
 | `a` 9:00–10:00, no outcome or `handed-over` only | no recorded outcome | nobody said how it ended |
 
 To correct sessions that finished before outcomes were recorded, find them with
 `portula org --all` and update each coordinator session of the project. Put the outcome on the
-one that finished **last**: on an earlier one, a later session makes the project "restarted".
+one that finished **last**, and `handed-over` on the others: after the completion, a session
+without an outcome makes the project "restarted".
 
 ```sh
 portula org update claude:first-session --project usage-billing --outcome handed-over
 portula org update codex:last-session --project usage-billing --outcome completed
 ```
+
+Close a session that was left open when its project completed with `--outcome handed-over`
+too, or record that afterwards with `org update`; the project then stays completed. If the
+session did more work on the project, record how the project ended on it instead.
 
 Limits:
 
@@ -584,8 +597,6 @@ Limits:
   someone records another.
 - A short session of the project that starts after its completion, even a helper, makes it
   "restarted" until the project's outcome is recorded on that session too.
-- An earlier session without an outcome of its own, or `handed-over`, that is resumed after
-  the completion and ends again leaves the project completed: it was created before.
 - Two coordinator sessions of one project with different `project` values are two projects.
 
 ## Interactive view: `portula tui`

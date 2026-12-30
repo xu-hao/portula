@@ -3878,6 +3878,11 @@ class BatonStore:
                 next_finished = timestamp
             else:
                 next_finished = None
+            if norm_outcome is not None and next_finished is None:
+                raise PortulaError(
+                    f"org update: {norm_id!r} has no finish time, which an --outcome belongs to; "
+                    "a delegated node gets one with --status done"
+                )
 
             next_label = norm_label if norm_label is not None else existing["label"]
             next_role = norm_role if norm_role is not None else str(existing["role"])

@@ -344,7 +344,8 @@ def _project_ending(
     """How a project stands, and the coordinator session that decides it.
 
     ``running`` while any node lives, else the latest ``completed``, ``stopped``, ``paused`` or
-    ``failed`` among *sessions*. ``restarted``: work went on after that without a new outcome.
+    ``failed`` among *sessions*. ``restarted``: work went on after that without a new outcome, in
+    a node created later or in a session that finished later and does not say how.
     ``unrecorded``: no session has any of these. A handover ends a session, never the project.
     """
     latest = max(sessions, key=lambda node: (_finish_time(node), str(node["node_id"])))
@@ -366,8 +367,9 @@ def _project_ending(
     if not verdicts:
         return "unrecorded", latest
     finished, _other, _node_id, state, decisive = max(verdicts, key=lambda entry: entry[:3])
-    if state == "completed" and any(
-        _parse_stored_timestamp(node["created_at"]) > finished for node in nodes
+    if state == "completed" and (
+        any(_parse_stored_timestamp(node["created_at"]) > finished for node in nodes)
+        or any(node["outcome"] is None and _finish_time(node) > finished for node in sessions)
     ):
         state = "restarted"
     return state, decisive

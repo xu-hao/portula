@@ -280,7 +280,9 @@ history, make every launch brief self-contained:
   from the label. When a coordinator session ends because another one takes its project over,
   close the old row with
   `portula org done <old_node_id> --outcome handed-over`, without `--recursive` while its
-  workers go on. For a row that is already `done`, use
+  workers go on. Close every earlier or leftover session of the project as `handed-over` too, and
+  record `completed` last: a session that ends after it without an outcome takes the project off
+  the completed list. For a row that is already `done`, use
   `portula org update <node_id> --outcome <outcome>`, which keeps its finish time. Answer *"what's running?"* or org-chart requests on demand
   with `portula org --format mobile` (fenced as `text` for narrow phone screens
   such as Claude Mobile), `markdown`, or `mermaid` (plus `--all` when history is

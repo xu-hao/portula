@@ -48,7 +48,8 @@
   only told in the label: `portula org done --outcome {completed,stopped,paused,handed-over}`
   records it on the named node, and `portula org update --outcome` on a node that has already
   finished, without changing its finish time, so that older projects can be corrected. Running,
-  stopped, paused, failed, handed-over, and restarted projects are never shown as completed.
+  stopped, paused, failed, handed-over, and restarted projects are never shown as completed; a
+  coordinator session that ends after the completion without an outcome counts as a restart.
   Outcomes are in a new table, `org_outcomes`, which an older installed `portula` ignores; a
   restart or a new finish voids them, whichever version wrote it. The JSON formats of
   `portula org` gain `outcome` on each node; the text formats are unchanged. The

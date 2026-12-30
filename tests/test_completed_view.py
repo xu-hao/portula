@@ -144,6 +144,19 @@ def test_an_outcome_is_refused_where_it_would_contradict_the_row(repo: Path) -> 
     }
 
 
+def test_an_outcome_is_refused_on_a_finished_row_without_a_finish_time(repo: Path) -> None:
+    register(repo, "pj", 9)
+    done(repo, "pj", 10)
+    with sqlite3.connect(store_for(repo).db_path) as conn:
+        conn.execute("UPDATE org_nodes SET finished_at = NULL WHERE node_id = 'pj'")
+    conn.close()
+    code, out, err = run(repo, "org", "update", "pj", "--outcome", "completed")
+    assert (code, out) == (1, "") and "'pj' has no finish time" in err and "--status done" in err, err
+    assert nodes(repo)["pj"]["outcome"] is None
+    node = org(repo, "update", "pj", "--status", "done", "--outcome", "completed", "--now", at(12))["node"]
+    assert (node["finished_at"], node["outcome"]) == (at(12), "completed")
+
+
 def test_a_released_baton_node_takes_an_outcome(repo: Path) -> None:
     store = store_for(repo)
     store.start_baton(name="alpha", host="claude", start_dir=repo, status="active", now=at(9))
@@ -371,6 +384,30 @@ SCENARIOS: dict[str, tuple[list[tuple[str, ...]], str | None]] = {
         [("start", "a", "9"), ("start", "b", "9"), ("done", "a", "10", "completed"),
          ("done", "b", "11", "stopped"), ("older", "b", "12", "active"), ("older", "b", "13", "done")],
         None,
+    ),
+    "an earlier session that had handed over ran again": (
+        [("start", "a", "9"), ("done", "a", "10", "handed-over"), ("start", "b", "10"),
+         ("done", "b", "11", "completed"), ("older", "a", "12", "active"), ("done", "a", "13")],
+        None,
+    ),
+    "an earlier session that never had an outcome ran again": (
+        [("start", "a", "9"), ("done", "a", "10"), ("start", "b", "10"),
+         ("done", "b", "11", "completed"), ("older", "a", "12", "active"), ("older", "a", "13", "done")],
+        None,
+    ),
+    "a session open at the completion was closed later without an outcome": (
+        [("start", "a", "9"), ("start", "b", "10"), ("done", "b", "11", "completed"), ("done", "a", "12")],
+        None,
+    ),
+    "a session without an outcome finished at the same time": (
+        [("start", "a", "9"), ("start", "b", "10"), ("done", "b", "11", "completed"), ("done", "a", "11")],
+        "completed",
+    ),
+    "a session that ran again was then closed as handed over": (
+        [("start", "a", "9"), ("done", "a", "10", "handed-over"), ("start", "b", "10"),
+         ("done", "b", "11", "completed"), ("older", "a", "12", "active"),
+         ("done", "a", "13", "handed-over")],
+        "completed",
     ),
     "started again and completed again": (
         [("start", "a", "9"), ("done", "a", "10", "completed"), ("older", "a", "11", "active"),

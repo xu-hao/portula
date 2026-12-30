@@ -471,6 +471,7 @@ route from the repository that planned it. Close its non-baton subtree with
 | The owner stops it | `portula org done <node_id> --recursive --outcome stopped --label "<project>: stopped by owner"` |
 | The owner pauses it | `portula org done <node_id> --recursive --outcome paused --label "<project>: paused (resumable)"` |
 | Another session takes it over | `portula org done <old_node_id> --outcome handed-over` (no `--recursive` while its workers go on) |
+| An earlier or leftover session is still open | `portula org done <old_node_id> --recursive --outcome handed-over` |
 | It failed | `portula org done <node_id> --recursive --failed` (takes no `--outcome`) |
 | A dedicated child baton was released | `portula org update baton:<baton> --project "<project>" --outcome <outcome>` |
 
@@ -478,6 +479,9 @@ route from the repository that planned it. Close its non-baton subtree with
   worker decides nothing.
 - A row that starts again loses its outcome: record a new one when it ends, and before that,
   start no helper `project-coordinator` for a completed project.
+- Close earlier and leftover sessions first and record `completed` last. One that ends after the
+  completion without an outcome makes the project "restarted"; `handed-over` on it, also
+  afterwards, keeps the project completed.
 - To add what is missing on a row that has already finished, use
   `portula org update <node_id> --project "<project>" --outcome <outcome>`, which keeps its
   finish time. Of several sessions, the one that finished last takes the project's outcome, and
