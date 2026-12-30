@@ -4,6 +4,7 @@ Nothing here needs Windows or Zellij: both are the in-memory stand-ins of the ot
 """
 
 import ast
+import functools
 import importlib
 import inspect
 from pathlib import Path
@@ -12,7 +13,7 @@ import sys
 
 import pytest
 
-from portula import mux, process, state, win32
+from portula import mux, process, quota, state, win32
 from portula.validation import PortulaError
 from test_win32_files import OTHER, PRIVATE, SID, FakeWindows, windows  # noqa: F401 (windows is a fixture)
 from test_win32_process import FakeProcessOps
@@ -281,6 +282,46 @@ def test_first_writer_passes(windows: FakeWindows, tmp_path: Path, row: list[str
         assert result == used
     assert len(seen) == int(passes)
     assert roots.state_root.exists() == (after == "present")  # a reader alone creates nothing
+
+
+@rows("Prompt")
+def test_what_cmd_exe_would_act_on(row: list[str]) -> None:
+    prompt, line, acts = row
+    assert process.quote_win_cmdline(["claude.cmd", prompt]) == line
+    # The report's rule: every quote switches, `&` acts outside quotes and `%` everywhere.
+    outside = any(char == "&" and line[:at].count('"') % 2 == 0 for at, char in enumerate(line))
+    assert ("yes" if outside or "%" in line else "no") == acts
+
+
+@rows("Files on `PATH`, in order")
+def test_batch_hosts(row: list[str]) -> None:
+    files, found, starts = row
+    executable = process.find_executable(
+        "claude", path=r"C:\Shims;C:\Native", platform="win32", is_file=files.split(", ").__contains__
+    )
+    assert (executable or "—") == found
+    startable = executable is not None and not process.is_batch_file(executable, platform="win32")
+    assert ("yes" if startable else "no") == starts
+
+
+@rows("System")
+def test_batch_quota_commands(monkeypatch: pytest.MonkeyPatch, row: list[str]) -> None:
+    system, command, decision = row
+    platform = {"Windows": "win32", "Linux": "linux"}[system]
+    monkeypatch.setattr(quota, "is_batch_file", functools.partial(process.is_batch_file, platform=platform))
+    try:
+        assert quota._refuse_altered_arguments(command.split()) == command.split()
+        assert decision == "allowed"
+    except PortulaError:
+        assert decision == "refused"
+
+
+def test_fixed_quota_arguments_and_the_characters_cmd_exe_acts_on() -> None:
+    assert table("System")[0][1].split()[1:] == list(quota.DEFAULT_QUOTA_CMD[1:])
+    (line,) = [line for line in REPORT.read_text(encoding="utf-8").splitlines() if line.startswith("`&` ")]
+    acting = {char for char in map(chr, range(32, 127)) if process.cmd_exe_would_alter([char])}
+    assert {word.strip("`") for word in line.split()} == acting
+    assert all(process.cmd_exe_would_alter([chr(code)]) for code in range(32))
 
 
 @rows("Chain, as PID:creation time")

@@ -1,8 +1,8 @@
 # How portula keeps one coordinator session on tmux and on Windows
 
-This report explains three mechanisms that decide together whether portula may start,
+This report explains four mechanisms that decide together whether portula may start,
 reuse, or stop a coordinator on a machine: the multiplexer backend, the private state
-folder, and the walk up the process tree. It is for engineers who know processes and files
+folder, the choice of the host program, and the walk up the process tree. It is for engineers who know processes and files
 but not Windows internals. The reference pages are [the multiplexer
 boundary](mux-backend.md), [private files](windows-files.md), and [process
 identity](win32-process.md); the rule for who holds a baton is in [the baton
@@ -18,7 +18,8 @@ Windows](#what-still-needs-a-run-on-windows) lists what that leaves open.
 
 **Objective:** the number of times portula acts on something it cannot prove is its own
 should be 0. Acting means reusing or stopping a session, trusting a state folder, or
-calling a process the coordinator.
+calling a process the coordinator. The number of prompts that another program may read as
+commands should be 0 too.
 
 **What it gives up:** availability. A probe that proves nothing answers `unknown`, and a
 folder with an unfamiliar permission is refused, even when both are fine. That costs a
@@ -300,6 +301,82 @@ assumption 2: if someone deleted the lock file, "still absent" would prove nothi
 writers are ordered too. Both may open or create the file, but only one gets the lock. Two
 that create the same *folder* are not: the loser finds it there, and checks it like any other.
 
+## Starting the host without `cmd.exe`
+
+A host such as `claude` gets the successor prompt as an argument. On Windows, npm installs a
+**batch file** for it, `claude.cmd`, a list of commands. Windows does not run a `.cmd` or `.bat`
+itself. It starts the old command interpreter, `cmd.exe`, which reads the whole command line
+again by its own rules.
+
+The aim here is that a prompt arrives unchanged or the host does not start, so portula **fails
+closed**: it refuses a batch file. The cost is that someone who installed only `claude.cmd` must
+install the native `claude.exe` first. The alternative, quoting for `cmd.exe` as well, would
+have to survive a second reading when the batch file passes its arguments on.
+
+### What would happen to a prompt
+
+Arguments are normally quoted for the program that receives them: a space puts the argument in
+double quotes, and a quote inside it becomes `\"`. `cmd.exe` does not know `\"`. For it, *every*
+quote switches between inside and outside. Outside, `&` starts a new command. `%NAME%` is
+replaced by the value of that variable on both sides.
+
+| Prompt | Command line | `&` or `%` acts? |
+| --- | --- | --- |
+| `fix & ship` | `claude.cmd "fix & ship"` | no |
+| `fix&ship` | `claude.cmd fix&ship` | yes |
+| `say "fix & ship"` | `claude.cmd "say \"fix & ship\""` | yes |
+| `show %PATH%` | `claude.cmd "show %PATH%"` | yes |
+
+Count the quotes in the third row. The one before `say` switches to inside, the one before `fix`
+back to outside. The `&` therefore ends the first command, and `ship` would be started as a
+second one. A newline is worse: it ends the command wherever it stands, and a successor prompt
+usually has several lines. This follows from the rules of `cmd.exe`. It was not reproduced on
+Windows.
+
+### What is looked up, and when
+
+`find_executable` first looks for `claude.exe` in *every* folder of `PATH`, and only then for the
+other endings. `is_batch_file` judges what it found by the ending of its name.
+
+| Files on `PATH`, in order | Found | Host starts? |
+| --- | --- | --- |
+| `C:\Shims\claude.cmd`, `C:\Native\claude.exe` | `C:\Native\claude.exe` | yes |
+| `C:\Shims\claude.cmd` | `C:\Shims\claude.cmd` | no |
+| `C:\Shims\claude.bat` | `C:\Shims\claude.bat` | no |
+| nothing | — | no |
+
+The check comes before anything that a refusal would lose, and is repeated because `PATH` can
+change in between:
+
+1. **Choosing a host.** Without `--host` or `--to`, a host with only a batch file is skipped,
+   even with `--force`, and the reason is reported.
+2. **`portula coord`.** The check comes before the store is created and before `--force-new`
+   replaces a baton.
+3. **`portula handoff --to`.** It comes before a conversation is created for the successor and
+   before the generation grows.
+4. **A start for an open baton.** It comes before the session is created.
+5. **The loop in the pane.** It comes before the pending prompt is cleared, so `portula attach`
+   can still deliver the prompt once `claude.exe` is there.
+
+### When a batch file is allowed
+
+The danger is text from outside, not the batch file. `agr` always gets the same words,
+`usage show --json`, so `agr.cmd` may run. The user may set another command as
+`[coord].quota_cmd`. As a batch file it may run unless `cmd_exe_would_alter` finds a control
+character or one of these in its path or arguments:
+
+`&` `|` `<` `>` `^` `%` `!` `"`
+
+| System | Command | Decision |
+| --- | --- | --- |
+| Windows | `agr.cmd usage show --json` | allowed |
+| Windows | `agr.cmd usage a&b` | refused |
+| Windows | `agr.exe usage a&b` | allowed |
+| Linux | `agr.cmd usage a&b` | allowed |
+
+Linux and macOS have no `cmd.exe`, so there the name of a file means nothing and the first
+`claude` on `PATH` is used as before.
+
 ## Which process is above me?
 
 An environment is inherited by every child, so it cannot tell the coordinator from an agent
@@ -382,12 +459,14 @@ of an honest coordinator.
 
 | Scenario | What happens |
 | --- | --- |
-| First start on Windows | Version gate, store, start lock, 3 files, session, pane. Any failure stops the rest. |
+| First start on Windows | Version gate, host check, store, start lock, 3 files, session, pane. Any failure stops the rest. |
 | Two starts at once | One takes the start lock. The other waits up to 20 seconds, then finds `alive` and starts nothing. |
 | The coordinator's pane dies, the chart stays open | The probe says `dead`. The next `coord` stops the session and starts a new one. |
 | A pane is killed before it read its environment | Its snapshot file stays. The next start for that session deletes it under the start lock, so the new coordinator never gets the old environment. |
 | A scanner holds a file that portula replaces | The replacement is retried for up to 1 second. Access denied is not retried, since waiting does not help. |
 | Zellij is removed while a baton is active | `coord` and `attach` refuse. `portula tui` shows `—` and goes on. |
+| `claude.cmd` is all there is | The start or handoff is refused. The baton, its generation, and its prompt stay. |
+| **Must not act:** `claude.exe` comes after `claude.cmd` on `PATH` | The `.exe` is started, and nothing is refused. |
 | **Must not act:** another session has a similar name | It is not listed under the exact name, so it is neither reused nor stopped. |
 | **Must not act:** a read before the first write | No folder, lock file, or store is created. |
 | **Must not act:** a parent's PID belongs to a newer process | The walk stops below it, whatever that process is called. |
@@ -401,10 +480,13 @@ None of these keeps a history. After a failure, the next command starts from a n
 | --- | --- | --- |
 | No attackers | A process of the same user can write a launch record or rename itself to `codex.exe`. | Nothing. None of this separates one user's processes. |
 | Zellij behaves as documented | A later release can start and take no keys, as 0.46.0 did, and still read as `alive`. | Nothing detects it. Only known versions are refused. |
-| A failed listing means no session | Zellij also exits with an error when it has no session, so any error exit reads as `absent`. A timeout reads as `unknown`. | A start then uses the same session name. What Zellij does with it was not tested. After a kill that failed, `stop` reports success and deletes the launch record. The session then reads as `unknown`, and you must end it by hand. |
-| A name stays with its session | A session created again under the name between the check and the kill is killed. tmux kills by an ID that is never reused. | `coord` and `attach` hold the start lock while they stop a session. The stop when a host exits, after a release or not, does not take it, so it can kill a session that `coord --force-new` has just started. Nothing fully closes that window. |
+| A failed listing means no session | Zellij also exits with an error when it has no session, so any error exit reads as `absent`. A timeout reads as `unknown`. | A start then uses the same session name. What Zellij does with it was not tested. After a kill that failed, `stop` reports success and deletes the launch record. The session then reads as `unknown`, and you must end it by hand. Open in [#85](https://github.com/xu-hao/portula/issues/85). |
+| A name stays with its session | A session created again under the name between the check and the kill is killed. tmux kills by an ID that is never reused. | `coord` and `attach` hold the start lock while they stop a session. The stop when a host exits, after a release or not, does not take it, so it can kill a session that `coord --force-new` has just started. Nothing fully closes that window, see [#85](https://github.com/xu-hao/portula/issues/85). |
+| The state folder has a short path | Zellij could not start with a socket path of 120 bytes on Linux; 104 worked. The limit on Windows is unknown. | The start command stops after 30 seconds, but the error does not name the reason, see [#85](https://github.com/xu-hao/portula/issues/85). |
 | The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
-| Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. |
+| Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. Whether it should refuse is open in [#86](https://github.com/xu-hao/portula/issues/86). |
+| A program's name tells what it is | An `.exe` that itself starts a batch file with its arguments passes the check. | Nothing detects it. |
+| An allowed batch file is harmless | `agr.cmd` runs in the start folder, and `cmd.exe` looks there first for the programs that the file names. | Nothing. A native `agr.exe` avoids it. |
 | The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. |
 | Folders do not change while they are checked | A parent folder replaced between the check and its use redirects the path. | The lock file is checked again once it is open. Nothing covers the other paths fully. |
 | Calls return | The budgets include the time spent in calls, but cannot interrupt a call that hangs. | The time limits of Zellij commands below. A file call has no limit. |
@@ -429,13 +511,14 @@ gives that answer. This list has not been run:
 | Locks | That two processes exclude each other with `LockFileEx`, and that Windows releases the lock of a killed one |
 | Process inspection | That the PEB of a real `codex.exe` can be read, and which origin an ordinary desktop terminal gets |
 | Zellij | That a real `zellij.exe` behaves like the tested Linux builds: start without pipes, stop from inside the pane, and the width of the org chart |
-| Hosts installed as `.cmd` files | How a prompt reaches them; see [#78](https://github.com/xu-hao/portula/issues/78) |
+| Batch files | What `cmd.exe` really does to the prompts above, and that a real `claude.cmd` is refused with the prompt kept |
 
 ## Checking this report
 
 `python -m pytest tests/test_windows_report.py` runs the implementation and compares it with
 the table of constants, the tables of calls and time limits, and the tables of versions, names,
-probes, starts, key presses, attributes, grants, locks, passes, chains, command lines, and
-origins. Of the table of operations it checks only the names. It does not check the running
+probes, starts, key presses, attributes, grants, locks, passes, batch files, chains, command
+lines, and origins. Of the table of operations it checks only the names. It does not check the running
 text, the scenarios, or the limits. Handoff and teardown are tested in
-`tests/test_zellij_backend.py`.
+`tests/test_zellij_backend.py`, and what a refused batch file leaves unchanged in
+`tests/test_windows_batch_hosts.py`.
