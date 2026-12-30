@@ -119,7 +119,8 @@ In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordin
 launches each `project-coordinator` as a detached background CLI process by default: the
 planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
 process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. The launch sets `PORTULA_ROLE=project-coordinator`,
+another host. On Windows it survives the end of a host only if the process that started it
+has already ended (see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
@@ -761,7 +762,8 @@ is never a floating pane, and a second one never stays open.
 
 An open chart survives a handoff, which restarts only the host in the coordinator's pane. It
 closes with the session when the host exits without a handoff. After
-`portula handoff --release`, both stay open until the host exits.
+`portula handoff --release`, the loop ends the host within seconds and closes both; only
+with `portula attach --no-loop` do they stay open until the host exits by itself.
 Without Textual the pane prints `portula org` and closes when you press Enter.
 
 **Known limits:**

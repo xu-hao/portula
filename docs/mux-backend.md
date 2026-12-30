@@ -237,10 +237,12 @@ command decides what the key meant:
 With zero org panes a press leaves one; with one, a press leaves zero. A second
 chart is never stacked, and nothing floats. The org pane is a sibling of the
 coordinator's pane, so a handoff, which restarts only the host inside the
-coordinator's pane, does not touch it. `portula handoff --release` alone changes only
-the baton: the session, the org chart, and the session's files stay until the host
-exits. When the host exits after a release, or without a handoff (`/exit`), the
-coordinator loop stops the session with the exact-name `kill-session` above, which
+coordinator's pane, does not touch it. After `portula handoff --release` the
+coordinator loop notices the release and
+[ends the host within seconds](baton-protocol.md#ending-the-host-whose-baton-has-left);
+only with `portula attach --no-loop` do the session, the org chart, and the session's
+files stay until the host exits by itself. When the host has ended after a release, or
+exited without a handoff (`/exit`), the loop stops the session with the exact-name `kill-session` above, which
 closes the org pane too, and the session's files are removed.
 
 ### Coordinator wiring
@@ -357,7 +359,9 @@ session by name, and the launch record is the same for every start of a baton, s
 a session re-created under the name between the ownership check and the kill
 would be killed. tmux does not have this gap: it kills by a session ID that is
 never reused. The per-baton start lock keeps portula's own starts out of that
-window. The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
+window when a start stops the old session, but the loop's own stop after its host has
+ended does not take the lock: a `portula coord --force-new` at that moment can lose its
+new session ([#85](https://github.com/xu-hao/portula/issues/85)). The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
 the inherited Zellij variables cleared, in the shell that runs it.
 
 The protocol isolates multiplexer behavior behind two implementations. The batch
