@@ -119,8 +119,10 @@ In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordin
 launches each `project-coordinator` as a detached background CLI process by default: the
 planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
 process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. On Windows it survives the end of a host only if the process that started it
-has already ended (see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
+another host. On Windows, a host that is still there after the grace window is ended together
+with every live process below it; the detached process then survives only if the process that
+started it has already ended. When the host leaves by itself, the loop ends nothing below it
+(see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
