@@ -47,19 +47,23 @@
   the new trigger `quota-exhausted`, ends the exhausted TUI without a grace window, and
   launches the successor in the same pane with a recovery prompt. The prompt is written
   from the store alone (the baton, the active org nodes under it, its latest ledger
-  events), is the same text for the same store, has at most 8000 characters, and tells
-  the successor to reconcile the tickets first. The loop does not fail over a host that
-  is only low, while a node under the baton is `waiting` (the status bar names it),
-  without an eligible target, when a handoff or release got there first, within
-  `failover_min_interval_seconds` (default 1800) of the last failover of the baton, or
-  for a `--no-loop` attachment. Without a quota command, or when it fails, the check
-  is skipped and the session runs as before. Each attachment of the `--json` result
-  says why its host was ended (`stopped_for`), and `supervisor.log` holds what the loop
-  said. Existing stores gain the trigger, with every row kept, the first time a command
-  of this version writes to them. The quota command no longer inherits the terminal of its caller. The `coordinator-handoff` and `portfolio-coordinator` skills
-  now say that the managed pane switches hosts by itself after a handoff or release,
-  with a manual exit only as the fallback outside a supervised session.
-  `docs/baton-protocol.md` derives the rules, the timing, and the limits (#77).
+  events), is the same text for the same store, has at most 8000 characters, prints
+  paths, labels and references exactly as recorded (what does not fit is left out as a
+  whole line), and tells the successor to reconcile the tickets first. The loop does
+  not fail over a host that is only low, while a node under the baton is `waiting` (the
+  status bar names it), without an eligible target, when a handoff or release got there
+  first, within `failover_min_interval_seconds` (default 1800) of the last failover of
+  the baton, or for a `--no-loop` attachment. Without a quota command, or when it
+  fails, the check is skipped and the session runs as before. Each attachment of the
+  `--json` result says why its host was ended (`stopped_for`), and `supervisor.log`
+  holds what the loop said. Existing stores gain the trigger, with every row kept, the
+  first time a command of this version writes to them. The quota command no longer
+  inherits the terminal of its caller, and a live refresh that finds `agr` only as a
+  batch file that it must refuse reports `agr_refused`, no longer `agr_not_found`. The
+  `coordinator-handoff` and `portfolio-coordinator` skills now say that the managed
+  pane switches hosts by itself after a handoff or release, with a manual exit only as
+  the fallback outside a supervised session. `docs/baton-protocol.md` derives the
+  rules, the timing, and the limits (#77).
 
 - On Windows, never start a coordinator host through a `.cmd` or `.bat` file, because
   `cmd.exe` could cut the prompt at a newline or run parts of it as commands. A native

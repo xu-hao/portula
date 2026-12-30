@@ -223,7 +223,8 @@ process that stays behind cannot keep the call waiting.
 | Probe exits with an error | `skipped`, snapshot read again | `probe_failed` |
 | Probe exceeds its time | `skipped`, snapshot read again | `probe_timeout` |
 | Second read fails | `skipped`, first snapshot returned | `snapshot_reread_failed`, or the probe's reason |
-| `agr` absent, or a Windows batch file whose path `cmd.exe` would alter (`detail` says which); no `quota_cmd` | `skipped`, no snapshot | `agr_not_found` |
+| `agr` absent; no `quota_cmd` | `skipped`, no snapshot | `agr_not_found` |
+| `agr` is a Windows batch file whose path `cmd.exe` would alter; no `quota_cmd` | `skipped`, no snapshot | `agr_refused` |
 | `quota_cmd = []` | `skipped`, no snapshot | `quota_disabled` |
 
 The first snapshot command failing is an error, as it is for `handoff --check`: there is then

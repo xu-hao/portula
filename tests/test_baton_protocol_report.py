@@ -11,6 +11,7 @@ import sys
 import pytest
 
 from portula import config as portula_config, failover, quota, supervise
+from portula.store import BatonStore
 from portula.validation import PortulaError
 from test_hooks import hook, repo, run, start_baton, store_for  # noqa: F401 (repo is a fixture)
 from test_quota_refresh import agent, at, evaluate, window
@@ -294,7 +295,7 @@ def test_recovery_prompt_limits() -> None:
         ["characters", str(failover.RECOVERY_PROMPT_MAX_CHARS)],
         ["nodes listed", str(failover.RECOVERY_PROMPT_MAX_NODES)],
         ["ledger events listed", str(failover.RECOVERY_PROMPT_MAX_EVENTS)],
-        ["characters of one label", str(failover.RECOVERY_LABEL_MAX_CHARS)],
+        ["characters of the listed events", str(failover.RECOVERY_EVENTS_MAX_CHARS)],
     ]
 
 
@@ -318,6 +319,29 @@ def test_the_recovery_prompt_of_the_report(repo: Path) -> None:  # noqa: F811
             node_id=f"worker-{index:02d}", role="leaf-worker", parent_node_id="billing",
             label=f"example/shop#{100 + index} " + "x" * 200, now="2026-12-15T09:06:00Z",
         )
+        assert len(store.get_org_node(f"worker-{index:02d}")["label"]) == 217
     long = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
     heading = next(line for line in long.splitlines() if line.startswith("Active nodes"))
     assert f"`{heading}`" in text and len(long) <= failover.RECOVERY_PROMPT_MAX_CHARS
+
+
+def test_the_limits_that_the_report_gives_for_one_line(tmp_path: Path) -> None:
+    text = REPORT.read_text(encoding="utf-8")
+    config = portula_config.load_config(start_dir=tmp_path, state_dir=tmp_path / "state")
+    store = BatonStore(config.roots)
+    folder = "/" + "d" * 8999
+    store.start_baton(name="portfolio", host="agy", start_dir=Path(folder), status="active")
+    prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
+    line = next(line for line in prompt.splitlines() if line.startswith("- start folder"))
+    assert len(folder) == 9000 and f"`{line}`" in text
+
+    # The longest values that the store takes, as the report gives them.
+    longest = {"node_id": "n" * 576, "parent_node_id": "p" * 576, "label": "l" * 512, "project": "j" * 128}
+    store.upsert_org_node(node_id=longest["parent_node_id"], role="project-coordinator", baton="portfolio")
+    store.upsert_org_node(role="leaf-worker", host="claude", status="waiting", **longest)
+    for key, value in longest.items():
+        with pytest.raises(PortulaError):
+            store.upsert_org_node(**{"node_id": "x", "role": "leaf-worker", key: value + "x"})
+    node = failover.build_recovery_prompt(store, name="portfolio", to_host="codex").splitlines()
+    assert 1800 < max(len(line) for line in node if line.startswith("- nnn")) <= 1900
+    assert "512 characters and no node ID of more than 576" in " ".join(text.split())

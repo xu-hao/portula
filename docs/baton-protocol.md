@@ -411,8 +411,11 @@ The successor gets one prompt, written from three things in the store that are r
 single transaction: the baton's row, the live nodes under the baton, and the baton's
 latest ledger events. It holds no time of its own and nothing from the usage snapshot, so
 **the same store gives the same text, byte for byte**. It is plain text. References,
-labels and paths are copied as they were recorded, never turned into links. For a baton
-`portfolio` that moves from Antigravity to Codex with one project under it:
+labels and paths are copied as they were recorded: never turned into links, never
+shortened, and with every space and tab kept, so that the successor can paste a path
+into `cd`. Only a character that would end the line is taken out, and the prompt then
+says so below the path. For a baton `portfolio` that moves from Antigravity to Codex with
+one project under it:
 
 ```text
 You now hold portula baton portfolio (role portfolio-coordinator, generation 2) on codex.
@@ -447,13 +450,24 @@ The size is bounded, because the prompt is one argument of the successor's comma
 | characters | 8000 |
 | nodes listed | 40 |
 | ledger events listed | 12 |
-| characters of one label | 160 |
+| characters of the listed events | 2000 |
 
-Nodes are listed oldest first until the next one would not fit, and the heading then
-says how many there are and how many are shown. Put 60 workers with labels of
-200 characters below the project above, and the heading reads
-`Active nodes under this baton (61, the first 25 shown):`. The two commands at the end
-print everything.
+The bound is kept by leaving out whole lines, never by cutting one, because half a path
+or half a ticket reference is worse than none. The room is given out in this order:
+
+1. The baton's own lines. A start folder that does not fit is replaced by one line that
+   gives its length and the command that prints it. A folder of 9000 characters gives
+   `- start folder: too long to print here (9000 characters); portula status --json prints it`.
+2. The latest events, newest first, in at most 2000 characters, so that the longest
+   events still leave room for the nodes.
+3. The nodes, oldest first, until the next one would not fit. The heading then says how
+   many there are and how many are shown. Put 60 workers with labels of 217 characters
+   below the project above, and the heading reads
+   `Active nodes under this baton (61, the first 20 shown):`.
+
+The two commands at the end print everything. The store itself takes no label of more
+than 512 characters and no node ID of more than 576, so one node line is at most about
+1900 characters long.
 
 ## Scenarios
 

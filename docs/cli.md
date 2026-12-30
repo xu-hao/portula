@@ -740,8 +740,10 @@ whose program is on the pane's `PATH` (on Windows as a native `.exe`), the loop:
 1. writes a recovery prompt from the store alone: the baton (name, role, generation,
    hosts, start folder), the active and waiting org nodes under it, and its latest
    ledger events. The same store gives the same text byte for byte, at most 8000
-   characters of plain text with literal references and paths. It tells the successor
-   that it resumes after quota exhaustion and has to reconcile the tickets first;
+   characters of plain text. References, labels and paths are printed exactly as
+   recorded, with their spaces and tabs; what does not fit is left out as a whole line
+   and never shortened. It tells the successor that it resumes after quota exhaustion
+   and has to reconcile the tickets first;
 2. hands the baton to the first eligible target in `host_priority` order with the
    trigger `quota-exhausted`, expecting the generation that the host was attached
    under; and

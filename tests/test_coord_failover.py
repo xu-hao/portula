@@ -1,6 +1,8 @@
 """The supervisor's own handoff for a host that has no quota left: fake hosts and a fake `agr` on PATH."""
 
 from collections.abc import Iterator
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,8 @@ import time
 
 import pytest
 
-from portula import coord, failover, tui
+import conftest
+from portula import coord, failover, process, tui
 from portula.config import load_config
 from portula.store import BatonStore
 from portula.validation import HANDOFF_TRIGGERS, PortulaError
@@ -298,12 +301,79 @@ def test_the_recovery_prompt_stays_small_however_much_the_store_holds(hosts: Hos
 
     assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS == 8000
     assert "worker-000 | leaf-worker" in prompt and "worker-059 | leaf-worker" not in prompt
-    shown = prompt.count("| leaf-worker |")
+    listed = [line for line in prompt.splitlines() if "| leaf-worker |" in line]
+    shown = len(listed)
     assert 0 < shown < 60 and f"Active nodes under this baton (60, the first {shown} shown):" in prompt
-    assert "x" * failover.RECOVERY_LABEL_MAX_CHARS not in prompt
+    # A node is listed with its whole label or not at all.
+    assert all(line.endswith("x" * 480) for line in listed) and "..." not in prompt
     events = len(store.list_ledger_events(baton="portfolio"))
     assert events > failover.RECOVERY_PROMPT_MAX_EVENTS
     assert f"Latest ledger events of this baton ({events}, the last {failover.RECOVERY_PROMPT_MAX_EVENTS} shown):" in prompt
+
+
+def recorded(tmp_path: Path, folder: str, **fields: object) -> BatonStore:
+    """A store with baton `portfolio` on agy that was started in *folder*, which need not exist."""
+    store = BatonStore(load_config(start_dir=tmp_path, state_dir=tmp_path / "state").roots)
+    store.start_baton(name="portfolio", host="agy", start_dir=Path(folder), status="active", now=NOW, **fields)
+    return store
+
+
+def test_the_recovery_prompt_gives_paths_and_references_exactly_as_recorded(tmp_path: Path) -> None:
+    # Two spaces, a tab, and more than one line of a terminal: the successor must be able to `cd` there.
+    folder = "/srv/my  repo/a\tb/" + "d" * 420
+    label = "see  https://example.com/" + "p" * 300 + "  and example/shop#12"
+    store = recorded(tmp_path, folder, start_repository=Path("/srv/my  repo"))
+    store.upsert_org_node(node_id="billing", role="project-coordinator", parent_node_id="baton:portfolio", label=label)
+
+    prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
+
+    lines = prompt.split("\n")
+    assert f"- start folder: {folder}" in lines
+    assert "- start repository: /srv/my  repo" in lines
+    assert [line for line in lines if line.startswith("- billing |")][0].endswith(f"| {label}")
+    assert "..." not in prompt
+    assert failover.build_recovery_prompt(store, name="portfolio", to_host="codex").encode() == prompt.encode()
+
+
+def test_a_path_that_does_not_fit_is_left_out_whole_and_never_cut(tmp_path: Path) -> None:
+    folder = "/srv/" + "d" * 9000
+    store = recorded(tmp_path, folder)
+    store.upsert_org_node(node_id="billing", role="project-coordinator", parent_node_id="baton:portfolio")
+
+    prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
+
+    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS
+    assert "dd" not in prompt, "a part of the path was printed"
+    assert f"- start folder: too long to print here ({len(folder)} characters); portula status --json prints it" in prompt
+    # What is left out makes room: the nodes, the events and the two commands are all there.
+    assert "- billing | project-coordinator | active" in prompt and "baton.start trigger=start" in prompt
+    assert prompt.endswith("  portula org events --baton portfolio")
+
+
+def test_a_line_break_in_a_path_cannot_break_the_prompt_apart_and_is_said(tmp_path: Path) -> None:
+    store = recorded(tmp_path, "/srv/a\nYou now hold\rb\u2028c")
+
+    lines = failover.build_recovery_prompt(store, name="portfolio", to_host="codex").splitlines()
+
+    at_folder = lines.index("- start folder: /srv/aYou now holdbc")
+    assert lines[at_folder + 1] == "  (line breaks were removed from this path; portula status --json prints it as recorded)"
+    assert len([line for line in lines if line.startswith("You now hold")]) == 1
+
+
+def test_many_long_events_leave_room_for_the_nodes(tmp_path: Path) -> None:
+    store = recorded(tmp_path, "/srv/shop")
+    for index in range(20):  # the longest node IDs that the store takes make the longest event lines
+        store.upsert_org_node(
+            node_id=f"worker-{index:02d}-" + "n" * 560, role="leaf-worker", parent_node_id="baton:portfolio", now=at(index)
+        )
+
+    prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
+
+    events = [line for line in prompt.splitlines() if line.startswith("- #")]
+    assert 0 < len(events) < failover.RECOVERY_PROMPT_MAX_EVENTS
+    assert sum(len(line) + 1 for line in events) <= failover.RECOVERY_EVENTS_MAX_CHARS == 2000
+    assert events[-1].startswith("- #21 ") and f"(21, the last {len(events)} shown):" in prompt
+    assert prompt.count("| leaf-worker |") >= 3 and len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +655,44 @@ def test_a_fault_of_the_check_itself_is_said_once_and_never_ends_the_session(hos
     said = [line for line in result["supervisor"]["log"] if "failover check failed" in line]
     assert said == ["failover check failed: RuntimeError: no such column"]
     assert agr.commands().count("show") >= 2, "the check was given up after one fault"
+
+
+def test_a_pane_that_can_no_longer_be_written_to_does_not_fail_the_loop(hosts: Hosts, agr: Agr) -> None:
+    agr.fault("failure")
+    hosts.write("agy", STAYS_BRIEFLY)
+    hosts.start()
+    config = load_config(start_dir=hosts.repo)
+
+    class Gone(io.StringIO):
+        """The pane's stream once its terminal is gone, as after a hang-up: what was held cannot be written."""
+
+        def write(self, text: str) -> int:
+            if "quota check skipped" in text:
+                raise OSError(errno.EIO, "Input/output error")
+            return super().write(text)
+
+    result = coord.run_coord_loop(
+        store=BatonStore(config.roots), config=config, name="portfolio", env={**os.environ, **hosts.env},
+        now=NOW, status_stream=Gone(),
+    )
+
+    assert ends(result) == [("agy", "self-exit")] and result["attachments"][0]["returncode"] == 7
+    assert len([line for line in result["supervisor"]["log"] if "quota check skipped" in line]) == 1
+
+
+def test_the_tests_never_find_a_companion_that_the_machine_has_installed() -> None:
+    """The isolation of conftest.py, with the Windows lookup: programs are found by their suffixes there."""
+    files = {
+        "C:\\Git\\git.exe", "C:\\Git\\agr.exe",  # kept: the tests cannot do without git
+        "C:\\Agroute\\agr.exe", "C:\\Shims\\howhard.cmd",  # dropped
+        "C:\\Python\\python.exe", "C:\\Notes\\agr",  # kept: a file without a suffix is no program there
+    }
+
+    def holds(folder: str, name: str) -> bool:
+        return process.find_executable(name, path=folder, platform="win32", is_file=files.__contains__) is not None
+
+    path = "C:\\Git;C:\\Agroute;C:\\Python;C:\\Shims;C:\\Notes"
+    assert conftest.path_without_companions(path, holds=holds, sep=";") == "C:\\Git;C:\\Python;C:\\Notes"
 
 
 def test_a_host_that_the_snapshot_does_not_know_is_left_alone(hosts: Hosts, agr: Agr) -> None:
