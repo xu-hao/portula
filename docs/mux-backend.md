@@ -82,7 +82,8 @@ create state for a coordinator that cannot start. The cost is one extra
 
 The backend assumes:
 
-1. `zellij.exe` on `PATH` behaves as Zellij 0.44.0 documents its command line.
+1. `zellij.exe` on `PATH` behaves as Zellij 0.44.0 documents its command line,
+   and a pane keeps the name portula gave it whatever its program prints.
 2. Only portula writes inside `<state-root>/zellij/`.
 3. A session name that ends in a hash of the state root and baton name is not
    chosen by anything else.
@@ -97,7 +98,10 @@ compares it as a tuple of integers with `(0, 44, 0)`. Tuple comparison matters:
 `0.100.0` is newer than `0.44.0` although the string sorts lower, and `0.9.12` is
 older although `9 > 4` as characters. A missing executable, an unreadable version,
 and an older version each raise an error that names `zellij.exe >= 0.44.0` and
-`PATH`. `portula coord` resolves its target before it creates the store or commits
+`PATH`. Exactly `0.46.0` is refused as well: it opens a floating setup screen
+that takes the keys and blocks the org chart's split, and only 0.46.1 added the
+`show_setup_screen` option that the generated configuration sets to `false`. Its
+error recommends 0.44.x, 0.45.x, or 0.46.1 or newer. `portula coord` resolves its target before it creates the store or commits
 a baton, so a refused start leaves no state directory behind.
 
 | `zellij --version` | Parsed | Decision |
@@ -106,6 +110,9 @@ a baton, so a refused start leaves no state directory behind.
 | `zellij 0.43.1` | `(0, 43, 1)` | Refuse: older than `(0, 44, 0)` |
 | `zellij 0.9.12` | `(0, 9, 12)` | Refuse |
 | `zellij 0.44.0` | `(0, 44, 0)` | Accept |
+| `zellij 0.45.1` | `(0, 45, 1)` | Accept |
+| `zellij 0.46.0` | `(0, 46, 0)` | Refuse: its setup screen cannot be turned off |
+| `zellij 0.46.1` | `(0, 46, 1)` | Accept |
 | `zellij 0.100.0-rc1` | `(0, 100, 0)` | Accept |
 | `something else` | none | Refuse: no version reported |
 
@@ -121,7 +128,8 @@ through `atomic_write`, which refuses symbolic links and, on Windows, junctions
 and other reparse points in every path prefix:
 
 - `config.kdl` sets `session_serialization false`, so Zellij saves nothing to
-  resurrect, and replaces every default key binding.
+  resurrect, sets `show_setup_screen false`, and replaces every default key
+  binding.
 - `layout.kdl` holds a one-line tab bar and the coordinator's pane with its
   command.
 - `launch.json` is the launch record: the baton name in hex, the session name,
@@ -134,7 +142,12 @@ its own Zellij cannot redirect it.
 
 A session is the baton's own when it is listed under exactly that name, the
 launch record on disk equals the one recomputed for the target, and, if it has
-terminal panes, at least one carries the session name in its title or command. A
+terminal panes, at least one is titled exactly `portula-coord:<session>` or
+`portula-org:<session>`, the names the layout and the org key give their panes.
+Only the title is compared. A pane's command is never read, because it holds the
+host's prompt and the repository's path, which may contain any text: a prompt
+that mentions `portula-org:<session>`, or a repository under a folder named
+`_org-pane`, leaves the coordinator's pane the coordinator's pane. A
 probe costs one `list-sessions` call when the session is absent and two calls,
 adding `action list-panes --json --state --command`, when it is present.
 
@@ -153,9 +166,16 @@ adding `action list-panes --json --state --command`, when it is present.
 
 `start` writes the three files, then runs
 `zellij --config-dir <dir> --config <config.kdl> --layout <layout.kdl> attach
---create-background <session>`. It polls `list-panes` every 0.1 seconds until the
-coordinator's pane appears. After 15 seconds without one it kills the session,
-removes the three files, and raises. `attach` first requires an owned session,
+--create-background <session>`. This one command gets the null device as its
+input and a temporary file in the session's folder as its output, never a pipe:
+Zellij 0.44.0 to 0.45.1 on Windows start the server with the client's own
+handles, so a pipe would stay open for the session's lifetime and reading it to
+its end would never return. The last 4096 bytes of the file become the error
+text, and the file is removed (by `stop` if a server still holds it open). The
+start then polls `list-panes` every 0.1 seconds until the coordinator's pane
+appears. After 15 seconds without one it kills the session and, only once the
+listing confirms the session is gone, removes the three files; if the session
+survives, the files stay so that a retry still recognizes and stops it. `attach` first requires an owned session,
 refuses to run from inside that same session, rewrites `config.kdl` so that a
 session from an earlier release gets current keys, and runs
 `attach <session>` with the terminal's own input and output. The print-only plan
@@ -166,7 +186,10 @@ with `action rename-tab --tab-id <id>`; the tab bar then shows the baton, role,
 repository, generation, host, an optional `saved chat not reopened` note, and the
 key hints. `stop` checks ownership again, runs `kill-session <session>`, polls
 the listing for up to 10 seconds until the name is gone (deleting a saved entry
-if one is left), and only then removes that session's three files. Other
+if one is left), and only then removes that session's three files. A stop from
+inside the session's own pane, as on a permanent exit, cannot wait: the kill ends
+the process that asked. There the files are removed first, and the launch record
+is written back if the session, and so the process, survives. Other
 sessions' folders, the socket folder, and the rest of the state root are not
 touched.
 
@@ -180,7 +203,12 @@ never raises.
 Zellij has no prefix key. The session therefore stays in Zellij's `locked` mode,
 in which the only bound key is `Ctrl+]`; every other key, `Ctrl+o` included,
 reaches the host. `Ctrl+]` enters a mode that holds portula's keys, and each of
-them returns to `locked`:
+them returns to `locked`. `Ctrl+]` is bound twice, as `"Ctrl ]"` and as the byte
+`"\u{1d}"`: a terminal with the kitty keyboard protocol reports the first, and
+every other terminal sends the second, which `"Ctrl ]"` alone does not match.
+Zellij has no binding for "any other key", so the letters, digits, `Enter`,
+`Space`, `Tab`, `Backspace`, `Up`, and `Down` are bound to leave the mode without
+doing anything, as an unbound key after the tmux prefix does:
 
 | Keys | Action |
 | --- | --- |
@@ -230,17 +258,27 @@ carry the session under `mux` (with `backend: "zellij"`) on Windows and under
 ## Limits
 
 The Zellij backend has been exercised only through an injected command runner
-(`tests/test_zellij_backend.py`), not against a live `zellij.exe` on Windows. Its
-command lines, KDL, and JSON field names follow Zellij's published 0.44
-interface; a difference in a real build would surface as a failed start (the
-readiness check stops the session) or as `unknown` states, not as a hijacked
-session. The org pane's width relies on one resize step being about 5% of the
-width; if Zellij refuses the resize, the pane stays at half. The focus moves to
-the new pane for a moment before it returns. Two presses within that moment can
-close each other's panes, leaving none. Ownership rests on the launch record,
-which any process running as the same user can write; the socket folder and
-hashed name bound accidents, not a same-user adversary. `kill-session` and the
-listing that confirms it are separate commands, as on tmux.
+(`tests/test_zellij_backend.py`), not against a live `zellij.exe` on Windows; a
+review ran it on Linux builds of Zellij 0.44.0 to 0.46.2. A difference in a real
+build is not always a clean failure: the 0.46 setup screen left a session that
+started and read `alive` while its keys did nothing, which is why 0.46.0 is
+refused and the option is set. A later release can change behavior in the same
+way, and nothing here detects that. The org pane's width relies on one resize
+step being about 5% of the width; if Zellij refuses the resize, the pane stays
+at half. The focus moves to the new pane for a moment before it returns. Presses
+within that moment race: two can close each other's panes, leaving none, and
+three about 0.1 seconds apart have left one chart far narrower than 45%.
+Punctuation, capitals, and `Ctrl` combinations other than `Ctrl+]` are not bound
+after the prefix: such a key is swallowed and the key mode stays on until `Esc`
+or a bound key, and nothing on screen shows the mode. Ownership rests on the
+launch record, which any process running as the same user can write; the socket
+folder and hashed name bound accidents, not a same-user adversary. Zellij kills a
+session by name, and the launch record is the same for every start of a baton, so
+a session re-created under the name between the ownership check and the kill
+would be killed. tmux does not have this gap: it kills by a session ID that is
+never reused. The per-baton start lock keeps portula's own starts out of that
+window. The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
+the inherited Zellij variables cleared, in the shell that runs it.
 
 The protocol isolates multiplexer behavior behind two implementations. The batch
 listing treats an untagged session with a matching legacy

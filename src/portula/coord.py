@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -39,7 +38,7 @@ from .mux import (
     write_tmux_conf,
     zellij_status_text,
 )
-from .process import Origin, launch_origin
+from .process import Origin, find_executable, launch_origin
 from .quota import evaluate_handoff, fetch_usage_snapshot, select_initial_host
 from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format
 from .store import BatonStore, DamagedBatonError
@@ -379,7 +378,7 @@ def build_attach_plan(
 
 
 def _resolve_executable(name: str, env: Mapping[str, str], *, action: str) -> str:
-    resolved = shutil.which(name, path=env.get("PATH"))
+    resolved = find_executable(name, path=env.get("PATH"))
     if resolved is None:
         raise PortulaError(f"{action}: host executable {name!r} was not found on PATH")
     return resolved
@@ -1262,7 +1261,7 @@ def coord_start(
     norm_prompt = normalize_prompt(prompt, field="--prompt") if prompt is not None else None
     state_root = config.roots.state_root
     for command in ("agr", "howhard"):
-        if shutil.which(command, path=env.get("PATH", "")) is None:
+        if find_executable(command, path=env.get("PATH", "")) is None:
             raise PortulaError(
                 f"coord: required executable {command!r} was not found on PATH; "
                 "run gardenia host setup or install agroute and howhard on PATH"

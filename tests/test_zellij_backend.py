@@ -4,19 +4,23 @@ Nothing here starts Zellij or needs Windows: the backend's platform, executable 
 command runner, and clock are injected, and Win32 locking goes through ``Win32Ops``.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+import functools
 import io
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
+import time
 
 import pytest
 
-from portula import coord, mux, tui, win32
+from portula import coord, mux, process, quota, tui, win32
 from portula.cli import main
 from portula.config import load_config
 from portula.mux import MuxBackend, TmuxBackend, ZellijBackend, ZellijTarget, select_mux_backend
@@ -33,6 +37,7 @@ class Call:
     argv: list[str]
     env: dict[str, str]
     capture: bool
+    output_dir: Path | None = None
 
     @property
     def command(self) -> list[str]:
@@ -64,6 +69,7 @@ class FakeZellij:
     now: float = 0.0
     sleeps: list[float] = field(default_factory=list)
     next_pane: int = 0
+    on_kill: Callable[[], None] | None = None
 
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
@@ -75,6 +81,8 @@ class FakeZellij:
         self.sessions[session]["panes"].append({
             "id": pane_id, "is_plugin": False, "is_focused": False, "is_floating": False,
             "title": title, "exited": exited, "exit_status": None, "terminal_command": command,
+            # As Zellij reports them: the program and folder, which can hold any text.
+            "pane_command": command.split(" ")[0], "pane_cwd": "/work",
             "tab_id": 0, "tab_position": 0, "tab_name": self.sessions[session]["tab"],
         })
         return pane_id
@@ -82,8 +90,8 @@ class FakeZellij:
     def commands(self, *prefix: str) -> list[Call]:
         return [call for call in self.calls if call.command[: len(prefix)] == list(prefix)]
 
-    def __call__(self, argv, *, env, capture=True, timeout=30.0):
-        call = Call(list(argv), dict(env), capture)
+    def __call__(self, argv, *, env, capture=True, timeout=30.0, output_dir=None):
+        call = Call(list(argv), dict(env), capture, output_dir)
         self.calls.append(call)
 
         def done(status: int = 0, out: str = "", err: str = ""):
@@ -123,6 +131,8 @@ class FakeZellij:
         if command[0] == "attach":
             return done(self.attach_status)
         if command[0] == "kill-session":
+            if self.on_kill is not None:
+                self.on_kill()
             if command[1] not in self.sessions or self.sessions[command[1]]["exited"]:
                 return done(1, err="no such session")
             if self.kill_leaves_exited:
@@ -272,6 +282,7 @@ def test_windows_never_falls_back_to_a_tmux_or_a_script_on_path(tmp_path: Path) 
     [
         ("zellij 0.43.1", r"zellij\.exe >= 0\.44\.0 is required, but .* on PATH is 0\.43\.1"),
         ("zellij 0.9.12", r"on PATH is 0\.9\.12"),
+        ("zellij 0.46.0", r"is Zellij 0\.46\.0, which cannot turn off its floating setup screen"),
         ("something else", r"zellij\.exe >= 0\.44\.0 is required, but .* did not report a version"),
     ],
 )
@@ -282,7 +293,8 @@ def test_an_outdated_zellij_fails_closed_before_any_state_or_baton(
     zellij.fake.version = version
     code, out, err = cli(zellij, "coord", "--name", "ops", "--host", "codex", "--no-attach", cwd=repo)
     assert (code, out) == (1, "")
-    assert re.search(problem, err) and "PATH" in err and "0.44.0 or newer" in err
+    assert re.search(problem, err) and "PATH" in err
+    assert "0.44.0 or newer" in err or "install Zellij 0.44.x, 0.45.x, or 0.46.1 or newer" in err
     assert not zellij.state_root.exists()
     assert [call.command for call in zellij.fake.calls] == [["--version"]]
 
@@ -303,9 +315,128 @@ def test_a_zellij_that_cannot_run_is_reported_with_the_requirement(zellij: Zelli
     with pytest.raises(PortulaError, match=r"zellij\.exe >= 0\.44\.0 is required, but .* could not report"):
         zellij.target()
     zellij.fake.raising.clear()
-    for version in ("zellij 0.44.0", "zellij 0.44.3", "zellij 1.0.0", "zellij 0.100.0-rc1"):
+    for version in ("zellij 0.44.0", "zellij 0.44.3", "zellij 0.45.1", "zellij 0.46.1", "zellij 1.0.0",
+                    "zellij 0.100.0-rc1"):
         zellij.fake.version = version
         assert zellij.target().executable == EXE
+
+
+def test_the_windows_lookup_finds_a_native_zellij_exe_on_path() -> None:
+    files = {r"C:\Tools\zellij.exe", r"C:\Shims\zellij.cmd", "zellij.exe"}  # the last: the current folder
+    resolve = mux._default_resolver("win32", is_file=files.__contains__)
+    assert resolve({"PATH": r"C:\Other;C:\Shims;C:\Tools"}) == r"C:\Tools\zellij.exe"
+    assert resolve({"PATH": r"C:\Other;C:\Shims"}) is None
+    assert resolve({}) is None
+
+
+# ---------------------------------------------------------------------------
+# A started server never holds a pipe
+# ---------------------------------------------------------------------------
+
+
+def test_the_start_command_gets_no_pipes_and_returns_while_its_server_lives(tmp_path: Path) -> None:
+    """A stand-in for Zellij 0.44 on Windows: the client leaves a server holding its handles."""
+    pid_file, output_dir = tmp_path / "server.pid", tmp_path / "session"
+    output_dir.mkdir()
+    client = (
+        "import subprocess, sys\n"
+        "server = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(server.pid))\n"
+        "print('to stdout'); print('server said no', file=sys.stderr); sys.exit(3)\n"
+    )
+    env = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"]}
+    started = time.monotonic()
+    try:
+        proc = mux._subprocess_runner([sys.executable, "-c", client], env=env, timeout=30.0, output_dir=output_dir)
+        elapsed = time.monotonic() - started
+    finally:
+        os.kill(int(pid_file.read_text()), 9)
+    # With pipes this would wait for the server (120 s here, a session's lifetime in Zellij).
+    assert elapsed < 20
+    assert proc.returncode == 3 and proc.stdout == ""
+    assert "to stdout" in proc.stderr and "server said no" in proc.stderr
+    assert list(output_dir.iterdir()) == []  # the output file is removed
+
+
+def test_the_start_command_is_given_the_null_device_and_one_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def run(argv, **options):
+        seen.update(options)
+        seen["files"] = [path.name for path in tmp_path.glob(".start.*")]
+        seen["regular"] = stat.S_ISREG(os.fstat(options["stdout"].fileno()).st_mode)
+        options["stdout"].write(b"x" * 10000 + b"the end")
+        if seen.get("fail"):
+            raise subprocess.TimeoutExpired(argv, options["timeout"])
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(mux.subprocess, "run", run)
+    proc = mux._subprocess_runner(["zellij"], env={}, timeout=7.0, output_dir=tmp_path)
+    assert seen["stdin"] is subprocess.DEVNULL and seen["stdout"] is seen["stderr"]
+    assert seen["stdout"] not in (subprocess.PIPE, None) and seen["regular"]  # a file, not a pipe
+    assert len(seen["files"]) == 1 and seen["files"][0].endswith(".log")
+    assert "capture_output" not in seen and (seen["timeout"], seen["check"]) == (7.0, False)
+    assert len(proc.stderr) == 4096 and proc.stderr.endswith("the end")  # only the end is kept
+    assert list(tmp_path.glob(".start.*")) == []
+
+    seen["fail"] = True
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
+        mux._subprocess_runner(["zellij"], env={}, timeout=7.0, output_dir=tmp_path)
+    assert raised.value.stderr.endswith("the end") and list(tmp_path.glob(".start.*")) == []
+    backend = ZellijBackend(resolver=lambda env: EXE)
+    target = ZellijTarget(name="ops", executable=EXE, state_root=tmp_path, session="portula-ops-0123456789ab")
+    with pytest.raises(PortulaError, match=r"zellij attach failed: .*timed out after 30.*: x+the end"):
+        backend._run(target, ["attach", "--create-background", target.session], env={}, output_dir=tmp_path)
+
+
+def test_stop_removes_an_output_file_a_windows_server_kept_open(zellij: Zellij) -> None:
+    target = zellij.start()
+    kept = target.config_dir / ".start.abc123.log"
+    kept.write_text("held open by the server until it exited", encoding="utf-8")
+    assert zellij.backend.stop(target, env=zellij.env) is True
+    assert not target.config_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# Programs are never taken from the current folder on Windows
+# ---------------------------------------------------------------------------
+
+
+def test_windows_never_runs_a_host_or_agr_from_the_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for planted in ("claude.cmd", "codex.exe", "agr.exe", "howhard.cmd"):
+        (repo / planted).write_text("planted", encoding="utf-8")
+    monkeypatch.chdir(repo)  # where `_coord-run` runs
+    on_path = {r"C:\Hosts\claude.cmd", r"C:\Hosts\agr.exe"}
+
+    def is_file(candidate: str) -> bool:
+        return candidate in on_path or os.path.isfile(candidate)
+
+    assert os.path.isfile("claude.cmd") and is_file("agr.exe")
+    windows = functools.partial(process.find_executable, platform="win32", is_file=is_file)
+    monkeypatch.setattr(coord, "find_executable", windows)
+    monkeypatch.setattr(quota, "find_executable", windows)
+    env = {"PATH": r"C:\Empty;C:\Hosts"}
+
+    assert coord._resolve_executable("claude", env, action="attach") == r"C:\Hosts\claude.cmd"
+    with pytest.raises(PortulaError, match="host executable 'codex' was not found on PATH"):
+        coord._resolve_executable("codex", env, action="attach")
+    config = load_config(start_dir=repo, state_dir=tmp_path / "state")
+    assert quota.resolve_quota_cmd(config.coord, cwd=repo, env=env)[0] == r"C:\Hosts\agr.exe"
+    with pytest.raises(PortulaError, match="'agr' was not found on PATH"):
+        quota.resolve_quota_cmd(config.coord, cwd=repo, env={"PATH": r"C:\Empty"})
+    with pytest.raises(PortulaError, match="required executable 'howhard' was not found on PATH"):
+        coord.coord_start(
+            store=BatonStore(config.roots), config=config, name="ops", host="claude", cwd=repo, env=env,
+        )
+    assert not (tmp_path / "state").exists()
+
+    # POSIX keeps its own lookup, which never searched the current folder.
+    assert process.find_executable("claude.cmd", path=str(tmp_path / "none"), platform="linux") is None
+    assert process.find_executable("sh", path=os.environ["PATH"]) == __import__("shutil").which("sh")
 
 
 # ---------------------------------------------------------------------------
@@ -335,16 +466,25 @@ def test_config_has_no_saved_sessions_and_only_portulas_keys(zellij: Zellij) -> 
     assert "session_serialization false" in config
     assert 'default_mode "locked"' in config
     assert "keybinds clear-defaults=true {" in config
+    assert "show_setup_screen false" in config  # or 0.46.1+ opens a floating setup screen
     binds = dict(re.findall(r'bind "([^"]+)" \{ ([^\n]*) \}\n', config))
     assert binds == {
         "Ctrl ]": 'Write 29; SwitchToMode "locked";',  # the last one: Ctrl+] twice reaches the pane
+        "\\u{1d}": 'Write 29; SwitchToMode "locked";',  # the same key as the byte 0x1d
         "Esc": 'SwitchToMode "locked";',
         "d": 'SwitchToMode "locked"; Detach;',
         "Left": 'MoveFocus "Left"; SwitchToMode "locked";',
         "Right": 'MoveFocus "Right"; SwitchToMode "locked";',
         ";": 'FocusPreviousPane; SwitchToMode "locked";',
     }
-    assert 'locked {\n        bind "Ctrl ]" { SwitchToMode "tmux"; }\n    }' in config
+    assert (
+        'locked {\n        bind "Ctrl ]" { SwitchToMode "tmux"; }\n'
+        '        bind "\\u{1d}" { SwitchToMode "tmux"; }\n    }'
+    ) in config
+    # A key with no meaning after the prefix leaves the key mode, as in tmux; it is not kept on.
+    unbound = re.search(r'bind ((?:"[^"]+" )+)\{ SwitchToMode "locked"; \}\n', config)[1].split()
+    assert {'"a"', '"z"', '"0"', '"9"', '"Enter"', '"Space"'} <= set(unbound)
+    assert not {'"d"', '"o"', '";"', '"Left"', '"Right"', '"Esc"'} & set(unbound)
     # Ctrl+o is not bound, so it reaches Claude Code and Antigravity; `o` works after the prefix.
     assert "Ctrl o" not in config
     org = re.search(r'bind "o" \{\n(.*?)\n        \}\n', config, re.DOTALL)[1]
@@ -408,7 +548,9 @@ def test_detached_start_uses_the_isolated_config_and_waits_for_the_coordinator_p
         EXE, "--config-dir", str(target.config_dir), "--config", str(target.config_path),
         "--layout", str(target.layout_path), "attach", "--create-background", target.session,
     ]
-    assert start.capture
+    # The server it leaves running gets a file in its own folder for output, never a pipe.
+    assert start.output_dir == target.config_dir
+    assert all(call.output_dir is None for call in zellij.fake.calls if call is not start)
     # Every command goes to the private socket folder, whatever Zellij the caller sits in.
     for call in zellij.fake.calls[1:]:
         assert call.env["ZELLIJ_SOCKET_DIR"] == str(target.socket_dir)
@@ -429,6 +571,19 @@ def test_a_session_that_never_shows_its_coordinator_is_stopped_and_its_files_rem
     assert zellij.fake.now == pytest.approx(15.0, abs=0.2)
     assert zellij.fake.commands("kill-session")[0].command == ["kill-session", target.session]
     assert zellij.fake.sessions == {} and not target.config_dir.exists()
+
+
+def test_a_session_that_cannot_be_stopped_keeps_the_files_that_identify_it(zellij: Zellij) -> None:
+    zellij.fake.never_ready = zellij.fake.kill_ignored = True
+    with pytest.raises(PortulaError, match="had no coordinator pane within 15s .* and could not be stopped"):
+        zellij.start()
+    target = zellij.target()
+    assert target.session in zellij.fake.sessions and target.launch_path.is_file()
+    # So it still reads as this baton's own, and a retry can stop it.
+    probe = zellij.backend.probe(target, env=zellij.env)
+    assert probe.instance.owned
+    zellij.fake.never_ready = zellij.fake.kill_ignored = False
+    assert zellij.backend.stop(target, env=zellij.env) is True and zellij.fake.sessions == {}
 
 
 def test_a_start_that_zellij_refuses_is_an_error(zellij: Zellij) -> None:
@@ -613,6 +768,92 @@ def test_stop_confirms_the_exit_and_deletes_a_saved_entry(zellij: Zellij) -> Non
         zellij.backend.stop(target, env=zellij.env)
     assert zellij.fake.now - started == pytest.approx(10.0, abs=0.2)
     assert target.launch_path.is_file()  # still its session: the files stay
+
+
+def test_a_stop_from_inside_the_pane_removes_its_files_before_the_kill_ends_it(zellij: Zellij) -> None:
+    """``kill-session`` ends the process that asked, so nothing after it would run."""
+    target = zellij.start()
+    inside = {**zellij.env, "ZELLIJ_SESSION_NAME": target.session}
+    seen: list[bool] = []
+    zellij.fake.on_kill = lambda: seen.append(target.config_dir.exists())
+    assert zellij.backend.stop(target, env=inside) is True
+    assert seen == [False] and zellij.fake.sessions == {}
+
+    # From outside, the files go only after the session is confirmed gone.
+    target = zellij.start()
+    seen.clear()
+    assert zellij.backend.stop(target, env=zellij.env) is True
+    assert seen == [True] and not target.config_dir.exists()
+
+    # A session that survives the kill from inside keeps its launch record, so it stays its own.
+    target = zellij.start()
+    zellij.fake.on_kill, zellij.fake.kill_ignored = None, True
+    with pytest.raises(PortulaError, match="was still running 10s after"):
+        zellij.backend.stop(target, env=inside)
+    assert json.loads(target.launch_path.read_text(encoding="utf-8")) == target.launch_record()
+    assert zellij.backend.probe(target, env=zellij.env).state == "alive"
+
+
+# ---------------------------------------------------------------------------
+# Panes are told by their exact names, never by the text of their commands
+# ---------------------------------------------------------------------------
+
+
+def test_a_prompt_or_path_that_names_the_org_pane_leaves_a_healthy_session_alive(zellij: Zellij) -> None:
+    target = zellij.target()
+    prompt = f"look at portula-org:{target.session} and _org-pane and {target.org_title}"
+    zellij.backend.start(
+        target, command=[PYTHON, "-m", "portula", "_coord-run", "--prompt", prompt],
+        cwd=Path("/repos/_org-pane/portula-org"), env=zellij.env,
+    )
+    (pane,) = [p for p in zellij.fake.sessions[target.session]["panes"] if not p["is_plugin"]]
+    pane.update(pane_command=f"claude {prompt}", pane_cwd=f"/repos/_org-pane/{target.org_title}")
+    assert target.org_title in pane["terminal_command"] and "_org-pane" in pane["terminal_command"]
+
+    assert zellij.backend.probe(target, env=zellij.env).state == "alive"
+    assert zellij.backend.list_states(zellij.state_root, ["ops"], env=zellij.env)["ops"].state == "alive"
+    coord.tmux_set_status(
+        target, repo="_org-pane", env=zellij.env,
+        baton={"name": "ops", "generation": 1, "host": "claude", "role": "portfolio-coordinator"},
+    )
+
+    # Ctrl+] o opens the chart beside it and, pressed again, closes only the chart.
+    zellij.keep_open = True
+    zellij.press_org_key(target)
+    assert zellij.fake.commands("action", "close-pane") == []
+    zellij.keep_open = False
+    zellij.press_org_key(target)
+    (closed,) = zellij.fake.commands("action", "close-pane")
+    assert closed.command[-1] != f"terminal_{pane['id']}"
+    assert [p["id"] for p in zellij.fake.sessions[target.session]["panes"] if not p["is_plugin"]] == [pane["id"]]
+    assert zellij.backend.probe(target, env=zellij.env).state == "alive"
+    assert zellij.fake.commands("kill-session") == []
+
+
+def test_coord_starts_in_a_repository_whose_path_names_the_org_pane(zellij: Zellij, tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "_org-pane" / "portula-org:repo")
+    prompt = f"portula-org:{zellij.target().session} _org-pane"
+    code, out, err = cli(
+        zellij, "coord", "--name", "ops", "--host", "codex", "--prompt", prompt, "--no-attach", "--json", cwd=repo
+    )
+    assert code == 0, err
+    assert json.loads(out)["mux"]["started"] is True
+    assert "_org-pane" in zellij.fake.sessions[zellij.target().session]["layout"]
+    assert zellij.backend.probe(zellij.target(), env=zellij.env).state == "alive"
+    code, out, err = cli(zellij, "coord", "--name", "ops", "--no-attach", "--json", cwd=repo)
+    assert code == 0 and json.loads(out)["mux"]["started"] is False  # reattached, not restarted
+
+
+def test_a_pane_that_only_mentions_the_names_is_not_the_coordinator_or_the_chart(zellij: Zellij) -> None:
+    target = zellij.start()
+    session = zellij.fake.sessions[target.session]
+    for pane in session["panes"]:
+        if not pane["is_plugin"]:  # someone else's program, which merely prints both names
+            pane.update(title="vim", terminal_command=f"vim {target.coordinator_title} {target.org_title}")
+    assert zellij.backend.probe(target, env=zellij.env).state == "unknown"
+    with pytest.raises(PortulaError, match="was not started for baton 'ops'"):
+        zellij.backend.stop(target, env=zellij.env)
+    assert zellij.fake.commands("kill-session") == []
 
 
 # ---------------------------------------------------------------------------
