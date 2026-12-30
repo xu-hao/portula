@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import math
+from pathlib import Path
 import re
 import shlex
 import sys
@@ -12,7 +13,7 @@ import threading
 from typing import TextIO
 
 from . import frame, process
-from .mux import TMUX_BACKEND
+from .mux import select_mux_backend
 from .org import (
     MOBILE_ROLE_SHORT,
     _format_step_seconds,
@@ -138,6 +139,22 @@ _STATE_STYLES = {
 _TMUX_STYLES = {"alive": "green", "dead": "bold red"}
 
 
+def _mux_line(snapshot: Mapping[str, object], row: Mapping[str, object]) -> str:
+    """One detail line: the baton's session state, where its sessions live, and its session name."""
+    backend = select_mux_backend()
+    session = backend.session_label(Path(str(snapshot["state_root"])), str(row["name"]))
+    return f"{backend.name} {row['tmux']} · socket {snapshot['tmux_socket']} · session {session}"
+
+
+def _baton_columns() -> tuple[tuple[str, int, bool], ...]:
+    """The baton table's columns, with the session column named after the platform's multiplexer."""
+    name = select_mux_backend().name
+    if name == "tmux":
+        return _BATON_COLUMNS
+    return tuple((name.upper(), len(name), numeric) if label == "TMUX" else (label, width, numeric)
+                 for label, width, numeric in _BATON_COLUMNS)
+
+
 def _column_widths(
     columns: Sequence[tuple[str, int, bool]],
     growth: Sequence[tuple[int, int]],
@@ -197,7 +214,12 @@ async def _off_loop(operation: Callable[[], object]) -> object:
 def read_snapshot(
     store: BatonStore, *, env: Mapping[str, str], now: str | None = None
 ) -> dict[str, object]:
-    """Read the store, ledger events, PID liveness, and tmux sessions once, creating nothing."""
+    """Read the store, ledger events, PID liveness, and mux sessions once, creating nothing.
+
+    The session states keep their ``tmux`` key whichever multiplexer the platform uses; a state
+    that cannot be known, as when the multiplexer is not installed, reads ``—``.
+    """
+    backend = select_mux_backend()
     snap, events = store.read_snapshot_with_events()
     open_batons = [
         str(baton["name"])
@@ -207,7 +229,7 @@ def read_snapshot(
     tmux = (
         {
             name: "—" if probe.state == "unknown" else probe.state
-            for name, probe in TMUX_BACKEND.list(
+            for name, probe in backend.list_states(
                 store.roots.state_root, open_batons, env=env
             ).items()
         }
@@ -230,7 +252,8 @@ def read_snapshot(
     return {
         "captured_at": utc_now(now),
         "state_root": str(store.roots.state_root),
-        "tmux_socket": TMUX_BACKEND.socket_name(store.roots.state_root),
+        "mux_backend": backend.name,
+        "tmux_socket": backend.socket_label(store.roots.state_root),
         "store": snap,
         "tmux": tmux,
         "ledger_events": events,
@@ -590,8 +613,7 @@ def baton_detail(row: Mapping[str, object] | None, snapshot: Mapping[str, object
         f" · host {row['host']} · mode {row['launch_mode']}",
         f"role {row['role']} · parent {_shown(row.get('parent_name'))} · session {_shown(row.get('session_id'))}",
         f"folder {_shown(row.get('start_dir'))}",
-        f"tmux {row['tmux']} · socket {snapshot['tmux_socket']}"
-        f" · session {TMUX_BACKEND.session_name(str(row['name']))}",
+        _mux_line(snapshot, row),
     ]
     if row["state"] != "released":
         lines.append(f"attach {_attach_command(row['name'])}")
@@ -635,8 +657,7 @@ def baton_modal(name: str, snapshot: Mapping[str, object]) -> str:
             f"created {_when(row['created_at'])} · updated {_when(row['updated_at'])}",
             f"last handoff {_when(row.get('last_handoff_at'))}",
             "",
-            f"tmux {row['tmux']} · socket {snapshot['tmux_socket']}"
-            f" · session {TMUX_BACKEND.session_name(name)}",
+            _mux_line(snapshot, row),
             f"attach {_attach_command(name)}"
             if row["state"] != "released"
             else f"start again with: portula coord --name {shlex.quote(name)}",
@@ -1000,7 +1021,7 @@ def build_app(
         def on_mount(self) -> None:
             for name, columns, growth, flexible, shrink in (
                 ("org", _ORG_COLUMNS, _ORG_GROWTH, _ORG_FLEXIBLE, _ORG_SHRINK),
-                ("batons", _BATON_COLUMNS, _BATON_GROWTH, _BATON_FLEXIBLE, _BATON_SHRINK),
+                ("batons", _baton_columns(), _BATON_GROWTH, _BATON_FLEXIBLE, _BATON_SHRINK),
             ):
                 table = self.query_one(f"#{name}", RunTable)
                 table.resize_callback = self._render_resized_table
@@ -1226,7 +1247,7 @@ def build_app(
             self._baton_rows = {str(row["name"]): row for row in batons}
             baton_table = self.query_one("#batons", DataTable)
             baton_widths = _fitted_widths(
-                baton_table, _BATON_COLUMNS, _BATON_GROWTH, len(batons), _BATON_FLEXIBLE, shrink=_BATON_SHRINK
+                baton_table, _baton_columns(), _BATON_GROWTH, len(batons), _BATON_FLEXIBLE, shrink=_BATON_SHRINK
             )
             full_baton_roles = baton_widths[2] >= _FULL_ROLE_WIDTH
             self._reconcile(
