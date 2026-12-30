@@ -255,7 +255,69 @@ the same never-unlinked lock file, with the same 20 second timeout. JSON results
 carry the session under `mux` (with `backend: "zellij"`) on Windows and under
 `tmux`, unchanged, on POSIX.
 
+### Host programs and batch files
+
+The host in the pane gets the successor prompt as an argument. The objective here is
+that a prompt reaches the host unchanged or the host does not start: zero prompts
+through `cmd.exe`. The cost is that a host installed only as a script, as npm
+does with `claude.cmd`, is refused until its native `.exe` is installed.
+
+A *batch file* is a `.cmd` or `.bat`. Windows does not run one itself: it starts
+`cmd.exe`, which reads the whole command line again under its own rules. There `&`
+and `|` separate commands, `^` escapes the next character, `%PATH%` is replaced by the
+variable's value, and a newline ends the command. The usual quoting of arguments
+is for the C runtime and does not protect against this. With the prompt
+`fix it & del notes.txt`, `cmd.exe` can treat `del notes.txt` as a second command.
+
+On `win32`, `find_executable` therefore looks for `<host>.exe` in every `PATH` folder
+first and only then in `PATHEXT` order. If what it finds is a batch file, portula
+refuses with an error that names the file and asks for the native `.exe`:
+
+| `PATH` holds, in order | Decision for `claude` |
+| --- | --- |
+| `C:\Shims\claude.cmd`, `C:\Native\claude.exe` | Run `C:\Native\claude.exe` |
+| `C:\Shims\claude.cmd` only | Refuse, naming `C:\Shims\claude.cmd` |
+| neither | The existing "not found on PATH" error |
+| anything, on Linux or macOS | Unchanged: the first `claude` on `PATH` |
+
+The check runs before anything would be lost:
+
+| Command | When it refuses | What stays as it was |
+| --- | --- | --- |
+| `portula coord`, new or `--force-new` | Before the store is created or a baton written | No state directory; an open baton keeps its generation and prompt |
+| `portula coord` or `portula attach` on an open baton | Before a session starts | The baton and its pending prompt |
+| `portula handoff --to` | Before a pre-create or the handoff is committed | The baton stays with its holder |
+| `portula handoff --auto`, `--check`, and `coord` without `--host` | The host is skipped and the error above is its reason; `--force` does not override this | With no other host, `no_eligible_target`, or an error from `coord` |
+| The host loop in the pane | Before the pending prompt is cleared | The prompt; `portula attach` delivers it once the `.exe` is there |
+
+The other programs portula starts on Windows follow the same rule:
+
+| Program | Text from outside in its arguments | Rule |
+| --- | --- | --- |
+| `codex --help`, `codex queue` | The prompt, for `queue` | Refused as a batch file, like the host |
+| `zellij.exe` | Folder names; the tab title, with the repository name | Only a `.exe` is ever looked up |
+| Pane commands | Folder names | They run `sys.executable`, the native Python |
+| `agr` | None: always `usage show --json` | A batch file is allowed |
+| `[coord].quota_cmd` | Only what the user configured | A batch file is allowed unless its path or an argument holds a character that `cmd.exe` acts on (listed below) |
+| `howhard` | Never started, only looked up | A batch file is allowed |
+| `git` | The repository path | Started by its bare name, which Windows completes with `.exe` only |
+
+Those characters are `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, and control characters.
+`tests/test_windows_batch_hosts.py` asserts the lookup, each refusal with the state
+before and after it, and the `quota_cmd` rule.
+
 ## Limits
+
+The batch file rule was derived from how Windows starts batch files. Neither the
+problem nor the refusal has been run on a Windows host: the tests inject the Windows
+lookup and record what would have been started. Only the file name is judged, so a
+native `.exe` that itself starts a batch file with its arguments (as some shim
+generators produce) is not detected, and nothing bounds that case. A handoff judges the
+`PATH` of the terminal that runs it; if the pane has another `PATH`, the check in the
+host loop still stops the launch and keeps the prompt. A handoff does not check that a
+host is installed at all, on any platform; a missing one is reported in the pane. An
+allowed batch file such as `agr.cmd` runs in the start folder, where `cmd.exe` looks for
+the programs that the file names before it searches `PATH`; a native `agr.exe` avoids that.
 
 The Zellij backend has been exercised only through an injected command runner
 (`tests/test_zellij_backend.py`), not against a live `zellij.exe` on Windows; a
@@ -299,7 +361,7 @@ replacement on the poll after it starts. An empty store is the cold start.
 
 Run the focused checks with
 `python -m pytest -q tests/test_mux_backend.py tests/test_zellij_backend.py
-tests/test_coord_tmux.py tests/test_coord_handoff.py
+tests/test_windows_batch_hosts.py tests/test_coord_tmux.py tests/test_coord_handoff.py
 tests/test_conversation_resume.py tests/test_tui.py`. The version table, probe
 states, call counts, timeouts, and key bindings above are asserted in
 `tests/test_zellij_backend.py`.

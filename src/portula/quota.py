@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 from .config import CoordConfig
-from .process import find_executable
+from .process import cmd_exe_would_alter, find_executable, is_batch_file
 from .validation import (
     HOSTS,
     PortulaError,
@@ -20,6 +20,21 @@ from .validation import (
 
 USAGE_SNAPSHOT_FORMAT = "agroute-usage-snapshot-v1"
 DEFAULT_QUOTA_CMD: tuple[str, ...] = ("agr", "usage", "show", "--json")
+
+
+def _refuse_altered_arguments(argv: list[str]) -> list[str]:
+    """Return *argv*, unless it is a Windows batch file with text that ``cmd.exe`` would act on.
+
+    A batch file is allowed otherwise: the default arguments are fixed words, and no prompt, label,
+    or other text from outside the user's own configuration is ever added to them.
+    """
+    if is_batch_file(argv[0]) and cmd_exe_would_alter(argv):
+        raise PortulaError(
+            f"quota: {argv[0]} is a batch file, which Windows runs through cmd.exe, and its path or "
+            "arguments hold characters that cmd.exe acts on (& | < > ^ % ! \" or a control "
+            "character); use a native .exe or remove those characters"
+        )
+    return argv
 
 
 def resolve_quota_cmd(
@@ -48,13 +63,13 @@ def resolve_quota_cmd(
                     candidate = base_dir / candidate
             if not candidate.exists():
                 raise PortulaError(f"quota: configured quota_cmd executable not found: {exe}")
-            return [str(candidate), *coord.quota_cmd[1:]]
+            return _refuse_altered_arguments([str(candidate), *coord.quota_cmd[1:]])
         resolved = find_executable(exe, path=path_str)
         if resolved is None:
             raise PortulaError(
                 f"quota: configured quota_cmd executable {exe!r} was not found on PATH"
             )
-        return [resolved, *coord.quota_cmd[1:]]
+        return _refuse_altered_arguments([resolved, *coord.quota_cmd[1:]])
 
     agr_path = find_executable(DEFAULT_QUOTA_CMD[0], path=path_str)
     if agr_path is None:
@@ -63,7 +78,7 @@ def resolve_quota_cmd(
             "install agroute (for example via gardenia host setup), set [coord].quota_cmd, "
             "or use handoff --to explicitly"
         )
-    return [agr_path, *DEFAULT_QUOTA_CMD[1:]]
+    return _refuse_altered_arguments([agr_path, *DEFAULT_QUOTA_CMD[1:]])
 
 
 def _parse_window_used_pct(raw_window: object, *, field: str) -> float | None:
@@ -208,8 +223,8 @@ def _priority_rank(host: str, host_priority: tuple[str, ...]) -> int:
     return len(host_priority) + HOSTS.index(host)
 
 
-def _hard_availability_reasons(info: Mapping[str, object]) -> list[str]:
-    reasons: list[str] = []
+def _hard_availability_reasons(info: Mapping[str, object], unstartable: str | None) -> list[str]:
+    reasons: list[str] = [unstartable] if unstartable is not None else []
     if info["enabled"] is not True:
         reasons.append("host is disabled")
     if info["rate_limited"] is not False:
@@ -230,8 +245,12 @@ def evaluate_handoff(
     last_handoff_at: str | None = None,
     now: str | None = None,
     force: bool = False,
+    unstartable: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
-    """Evaluate low-credit status, cooldown, and candidate target eligibility."""
+    """Evaluate low-credit status, cooldown, and candidate target eligibility.
+
+    *unstartable* maps each host that this machine cannot start to the reason; none is a target.
+    """
     norm_active = normalize_host(active_host, field="active_host")
     now_iso = utc_now(now)
     now_dt = parse_iso_datetime(now_iso)
@@ -291,7 +310,7 @@ def evaluate_handoff(
 
         info = agents[host]
         headroom = info["effective_headroom_pct"]
-        hard_reasons = _hard_availability_reasons(info)
+        hard_reasons = _hard_availability_reasons(info, (unstartable or {}).get(host))
         reasons = list(hard_reasons)
         eligible_target = False
 
@@ -385,8 +404,9 @@ def select_initial_host(
     snapshot: Mapping[str, object],
     *,
     coord: CoordConfig,
+    unstartable: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, object]]:
-    """Select the healthiest initial coordinator host from a parsed usage snapshot."""
+    """Select the healthiest initial coordinator host, never one that *unstartable* gives a reason for."""
     agents = snapshot.get("agents")
     if not isinstance(agents, dict) or not agents:
         raise PortulaError("quota: usage snapshot contains no recognized hosts (agy, claude, codex)")
@@ -399,7 +419,7 @@ def select_initial_host(
             exclusions[host] = ["missing from usage snapshot"]
             continue
         info = agents[host]
-        hard_reasons = _hard_availability_reasons(info)
+        hard_reasons = _hard_availability_reasons(info, (unstartable or {}).get(host))
         if hard_reasons:
             exclusions[host] = hard_reasons
             continue

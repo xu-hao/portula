@@ -38,13 +38,14 @@ from .mux import (
     write_tmux_conf,
     zellij_status_text,
 )
-from .process import Origin, find_executable, launch_origin
+from .process import Origin, find_executable, is_batch_file, launch_origin
 from .quota import evaluate_handoff, fetch_usage_snapshot, select_initial_host
 from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format
 from .store import BatonStore, DamagedBatonError
 from .validation import (
     COORDINATOR_ROLES,
     DEFAULT_BATON_NAME,
+    HOSTS,
     SHORT_ROLES,
     PortulaError,
     has_control_chars,
@@ -381,7 +382,29 @@ def _resolve_executable(name: str, env: Mapping[str, str], *, action: str) -> st
     resolved = find_executable(name, path=env.get("PATH"))
     if resolved is None:
         raise PortulaError(f"{action}: host executable {name!r} was not found on PATH")
+    problem = _batch_host_problem(name, resolved)
+    if problem is not None:
+        raise PortulaError(f"{action}: {problem}")
     return resolved
+
+
+def _batch_host_problem(host: str, found: str | None) -> str | None:
+    """Say why *host* cannot be started if *found*, what PATH has for it, is a Windows batch file."""
+    if found is None or not is_batch_file(found):
+        return None
+    return (
+        f"{found} is a batch file, which Windows runs through cmd.exe; that could cut the "
+        "coordinator's prompt short or run parts of it as commands, so portula does not start it. "
+        f"Install the native {host}.exe and put its folder on PATH (in any position)"
+    )
+
+
+def _unstartable_hosts(env: Mapping[str, str]) -> dict[str, str]:
+    """Return the hosts that automatic selection must skip, each with the reason."""
+    problems = {
+        host: _batch_host_problem(host, find_executable(host, path=env.get("PATH"))) for host in HOSTS
+    }
+    return {host: problem for host, problem in problems.items() if problem is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -1260,6 +1283,8 @@ def coord_start(
         raise PortulaError(f"coord: baton {norm_name!r} cannot be its own parent")
     norm_prompt = normalize_prompt(prompt, field="--prompt") if prompt is not None else None
     state_root = config.roots.state_root
+    # Batch files are fine here: this only looks, portula never starts howhard, and quota.py
+    # checks the arguments of agr.
     for command in ("agr", "howhard"):
         if find_executable(command, path=env.get("PATH", "")) is None:
             raise PortulaError(
@@ -1305,7 +1330,9 @@ def coord_start(
             snapshot = fetch_usage_snapshot(
                 config.coord, config_dir=config_dir, cwd=cwd, env=env
             )
-            selected_host, quota_selection = select_initial_host(snapshot, coord=config.coord)
+            selected_host, quota_selection = select_initial_host(
+                snapshot, coord=config.coord, unstartable=_unstartable_hosts(env)
+            )
 
         # Fail closed before mutating the baton when the host TUI cannot launch.
         _resolve_executable(selected_host, env, action="coord")
@@ -1452,6 +1479,7 @@ def handoff_check(
         ),
         now=now,
         force=force,
+        unstartable=_unstartable_hosts(env),
     )
     return {
         "format": "portula-handoff-check-v1",
@@ -1578,6 +1606,7 @@ def handoff_execute(
             ),
             now=now,
             force=force,
+            unstartable=_unstartable_hosts(env),
         )
         if not check_result["should_handoff"]:
             return {
@@ -1597,6 +1626,10 @@ def handoff_execute(
         target_host = normalize_host(to_host, field="--to")
         trigger = "manual"
 
+    # Before anything is pre-created or committed for a host that could never be started.
+    unstartable = _unstartable_hosts(env).get(target_host)
+    if unstartable is not None:
+        raise PortulaError(f"handoff: {unstartable}")
     # A successor that cannot start would strand the baton. 0.1.0 recorded no folder, and its
     # running pane starts the successor itself.
     successor_dir = cwd if baton["start_dir"] is None else require_start_dir(baton, action="handoff")
