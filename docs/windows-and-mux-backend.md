@@ -317,8 +317,9 @@ have to survive a second reading when the batch file passes its arguments on.
 
 Arguments are normally quoted for the program that receives them: a space puts the argument in
 double quotes, and a quote inside it becomes `\"`. `cmd.exe` does not know `\"`. For it, *every*
-quote switches between inside and outside. Outside, `&` starts a new command. `%NAME%` is
-replaced by the value of that variable on both sides.
+quote switches between inside and outside. Outside, `&` starts a new command, unless a `^`
+before it takes away its meaning. A `^` does the same to a quote, which then does not switch.
+`%NAME%` is replaced by the value of that variable on both sides. No prompt below contains `^`.
 
 | Prompt | Command line | `&` or `%` acts? |
 | --- | --- | --- |
@@ -345,8 +346,8 @@ other endings. `is_batch_file` judges what it found by the ending of its name.
 | `C:\Shims\claude.bat` | `C:\Shims\claude.bat` | no |
 | nothing | — | no |
 
-The check comes before anything that a refusal would lose, and is repeated because `PATH` can
-change in between:
+The check comes before the baton, its generation, or its prompt changes, and is repeated because
+`PATH` can change in between:
 
 1. **Choosing a host.** Without `--host` or `--to`, a host with only a batch file is skipped,
    even with `--force`, and the reason is reported.
@@ -354,22 +355,27 @@ change in between:
    replaces a baton.
 3. **`portula handoff --to`.** It comes before a conversation is created for the successor and
    before the generation grows.
-4. **A start for an open baton.** It comes before the session is created.
+4. **A start for an open baton.** It comes before the new session is created. An old session
+   whose coordinator has exited is stopped first, so a refusal can cost an org chart that was
+   still open in it.
 5. **The loop in the pane.** It comes before the pending prompt is cleared, so `portula attach`
    can still deliver the prompt once `claude.exe` is there.
 
 ### When a batch file is allowed
 
-The danger is text from outside, not the batch file. `agr` always gets the same words,
-`usage show --json`, so `agr.cmd` may run. The user may set another command as
-`[coord].quota_cmd`. As a batch file it may run unless `cmd_exe_would_alter` finds a control
-character or one of these in its path or arguments:
+The danger is text from outside, not the batch file. `agr` only ever gets fixed words:
+`usage show --json` to read the quota, or `usage probe --json` to refresh it, which no command
+does yet. So `agr.cmd` may run. The user may set another command as `[coord].quota_cmd`. Either
+one may be a batch file unless `cmd_exe_would_alter` finds a control character or one of these
+in its path or arguments:
 
 `&` `|` `<` `>` `^` `%` `!` `"`
 
 | System | Command | Decision |
 | --- | --- | --- |
 | Windows | `agr.cmd usage show --json` | allowed |
+| Windows | `agr.cmd usage probe --json` | allowed |
+| Windows | `C:\R&D\agr.cmd usage show --json` | refused |
 | Windows | `agr.cmd usage a&b` | refused |
 | Windows | `agr.exe usage a&b` | allowed |
 | Linux | `agr.cmd usage a&b` | allowed |
@@ -486,7 +492,8 @@ None of these keeps a history. After a failure, the next command starts from a n
 | The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
 | Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. Whether it should refuse is open in [#86](https://github.com/xu-hao/portula/issues/86). |
 | A program's name tells what it is | An `.exe` that itself starts a batch file with its arguments passes the check. | Nothing detects it. |
-| An allowed batch file is harmless | `agr.cmd` runs in the start folder, and `cmd.exe` looks there first for the programs that the file names. | Nothing. A native `agr.exe` avoids it. |
+| An allowed batch file is harmless | `agr.cmd` runs in the start folder, and `cmd.exe` looks there first for the programs that the file names. | Nothing. A native `agr.exe` avoids it, see [#88](https://github.com/xu-hao/portula/issues/88). |
+| Programs come from `PATH` | portula starts `git` by its bare name, and Windows can look in the current folder first. A `git.exe` in a repository could then run. | Nothing yet, see [#88](https://github.com/xu-hao/portula/issues/88). The hosts, `agr`, `howhard`, and Zellij are looked up on `PATH` only. |
 | The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. |
 | Folders do not change while they are checked | A parent folder replaced between the check and its use redirects the path. | The lock file is checked again once it is open. Nothing covers the other paths fully. |
 | Calls return | The budgets include the time spent in calls, but cannot interrupt a call that hangs. | The time limits of Zellij commands below. A file call has no limit. |
@@ -494,7 +501,7 @@ None of these keeps a history. After a failure, the next command starts from a n
 | Zellij command | Stopped after |
 | --- | --- |
 | `--version` | 10 seconds |
-| `list-sessions`, `list-panes`, `kill-session`, and the start command | 30 seconds |
+| Every other one whose output portula reads, and the start command | 30 seconds |
 | `attach` | no limit |
 
 ### What still needs a run on Windows

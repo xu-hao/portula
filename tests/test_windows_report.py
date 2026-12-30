@@ -99,6 +99,8 @@ def test_time_limits_of_zellij_commands(zellij: Zellij) -> None:
 
     def run(argv, *, timeout=inspect.signature(mux._subprocess_runner).parameters["timeout"].default, **options):
         result = zellij.fake(argv, timeout=timeout, **options)
+        if argv[0] != EXE:  # the org pane runs portula itself
+            return result
         command = zellij.fake.calls[-1].command
         name = "the start command" if "--create-background" in command else command[command[0] == "action"]
         limits.setdefault(name, set()).add(timeout)
@@ -106,13 +108,21 @@ def test_time_limits_of_zellij_commands(zellij: Zellij) -> None:
 
     zellij.backend._runner = run
     target = zellij.start()
+    zellij.backend.update_status(target, text="ops", env={})
+    zellij.keep_open = True
+    zellij.press_org_key(target)
+    zellij.press_org_key(target)
     zellij.backend.attach(target, env={}, action="attach")
+    zellij.fake.kill_leaves_exited = True
     zellij.backend.stop(target, env={})
-    documented = {}
-    for commands, limit in table("Zellij command"):
-        for command in commands.replace("and ", "").split(", "):
-            documented[command] = {None if limit == "no limit" else float(limit.split()[0])}
-    assert limits == documented
+    version, other, attach = (
+        None if limit == "no limit" else float(limit.split()[0]) for _, limit in table("Zellij command")
+    )
+    assert limits.pop("--version") == {version} and limits.pop("attach") == {attach}
+    assert limits == dict.fromkeys(
+        ("list-sessions", "list-panes", "the start command", "rename-tab", "resize", "move-focus",
+         "close-pane", "kill-session", "delete-session"), {other},
+    )
 
 
 def test_operations_are_the_whole_contract() -> None:
@@ -317,7 +327,8 @@ def test_batch_quota_commands(monkeypatch: pytest.MonkeyPatch, row: list[str]) -
 
 
 def test_fixed_quota_arguments_and_the_characters_cmd_exe_acts_on() -> None:
-    assert table("System")[0][1].split()[1:] == list(quota.DEFAULT_QUOTA_CMD[1:])
+    fixed = [row[1].split()[1:] for row in table("System")[:2]]
+    assert fixed == [list(quota.DEFAULT_QUOTA_CMD[1:]), list(quota.DEFAULT_PROBE_CMD[1:])]
     (line,) = [line for line in REPORT.read_text(encoding="utf-8").splitlines() if line.startswith("`&` ")]
     acting = {char for char in map(chr, range(32, 127)) if process.cmd_exe_would_alter([char])}
     assert {word.strip("`") for word in line.split()} == acting
