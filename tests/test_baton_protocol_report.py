@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import signal
 import sys
+import threading
+import time
 
 import pytest
 
@@ -17,6 +19,7 @@ from test_hooks import hook, repo, run, start_baton, store_for  # noqa: F401 (re
 from test_quota_refresh import agent, at, evaluate, window
 
 REPORT = Path(__file__).resolve().parents[1] / "docs" / "baton-protocol.md"
+HANDED_OVER = "defaults, a refresh was running when the baton changed hands"
 PROJECT = "project-coordinator"
 
 
@@ -284,20 +287,72 @@ def test_longest_time_on_an_exhausted_host(row: list[str]) -> None:
         "lowest": (
             portula_config.MIN_QUOTA_CHECK_SECONDS, refresh_seconds(), portula_config.MIN_HANDOFF_TERMINATE_SECONDS
         ),
+        # The refresh of the holder before, which had waited for the check interval, and then its own.
+        HANDED_OVER: (0, 2 * refresh_seconds(), coord.handoff_terminate_seconds),
     }[name]
-    two_polls = 2 * supervise.SUPERVISOR_POLL_SECONDS  # one starts the refresh, a later one takes its result
+    # One poll starts the refresh and a later one takes its result; before that, one drops the result
+    # of a refresh that was started for the holder before.
+    two_polls = 2 * supervise.SUPERVISOR_POLL_SECONDS
+    waited = (3 if name == HANDED_OVER else 2) * supervise.SUPERVISOR_POLL_SECONDS
     assert [check, refresh, terminate] == [f"{value:g}" for value in expected]
-    assert polls == f"{two_polls:g}"
-    assert f"{sum(expected) + two_polls:g}" == longest
+    assert polls == f"{waited:g}"
+    assert f"{sum(expected) + waited:g}" == longest
     text = " ".join(REPORT.read_text(encoding="utf-8").split())
     assert f"take 30 + 60 + 4 + 30 = {refresh_seconds():g} seconds" in text
     assert f"which is ended after {read:g} seconds" in text
     at_once = coord.quota_check_seconds + two_polls + coord.handoff_terminate_seconds  # a read that takes no time
     assert f"about {at_once:g} seconds after the snapshot first shows the exhaustion" in text
+    if name == HANDED_OVER:
+        both = f"{refresh_seconds():g} + {refresh_seconds():g} + {waited:g} + {coord.handoff_terminate_seconds:g}"
+        assert f"{both} = {longest} seconds" in text
+        usual = coord.quota_check_seconds + refresh_seconds() + two_polls + coord.handoff_terminate_seconds
+        assert f"{refresh_seconds():g} seconds with the default timeouts: {longest} seconds in all, against {usual:g}." in text
 
 
 def test_every_failover_timing_of_the_report_is_checked() -> None:
-    assert [row[0] for row in table("Failover settings")] == ["defaults", "defaults, no probe needed", "lowest"]
+    names = ["defaults", "defaults, no probe needed", "lowest", HANDED_OVER]
+    assert [row[0] for row in table("Failover settings")] == names
+
+
+def test_a_refresh_of_the_holder_before_is_finished_and_dropped_before_the_next_one_starts(tmp_path: Path) -> None:
+    """What the last row of the timing table adds up: three polls and two refreshes, one at a time."""
+    config = portula_config.load_config(start_dir=tmp_path, state_dir=tmp_path / "state")
+    watch = failover.FailoverWatch(store=BatonStore(config.roots), config=config, name="ops", env={}, launch_mode="tmux")
+    running: list[threading.Event] = []
+
+    def refresh(*args: object, **kwargs: object) -> dict[str, object]:
+        running.append(threading.Event())
+        running[-1].wait(10)
+        raise PortulaError("no quota command in this test")
+
+    before, after = {"host": "agy", "generation": 1}, {"host": "codex", "generation": 2}
+    original, failover.refresh_usage_snapshot = failover.refresh_usage_snapshot, refresh
+    try:
+        watch.poll(before, cwd=tmp_path)  # starts the refresh of the holder before
+        wait_for(lambda: len(running) == 1)
+        watch.poll(after, cwd=tmp_path)  # the baton has changed hands: the refresh is left to run
+        assert len(running) == 1
+        running[0].set()
+        wait_for(lambda: watch._refresh.done.is_set())
+        watch.poll(after, cwd=tmp_path)  # first poll: its result is dropped
+        assert len(running) == 1 and watch.log == []
+        watch.poll(after, cwd=tmp_path)  # second poll: the refresh of the new holder starts
+        wait_for(lambda: len(running) == 2)
+        running[1].set()
+        wait_for(lambda: watch._refresh.done.is_set())
+        watch.poll(after, cwd=tmp_path)  # third poll: its result is taken
+        assert watch.log == ["quota check skipped: no quota command in this test"]
+    finally:
+        failover.refresh_usage_snapshot = original
+        for event in running:
+            event.set()
+
+
+def wait_for(condition: object) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():  # type: ignore[operator]
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
 
 
 def test_recovery_prompt_limits() -> None:

@@ -691,6 +691,37 @@ def test_a_check_that_was_started_for_the_host_before_says_nothing_about_the_nex
     assert status_notes(fake_tmux_bin) == ["agy", "codex"]
 
 
+def test_a_check_that_was_started_under_an_earlier_generation_of_the_same_host_is_dropped_too(
+    hosts: Hosts, agr: Agr, fake_tmux_bin: Path
+) -> None:
+    """The host is the same before and after, so only the generation tells the two holdings apart."""
+    configure(grace=0.2)
+    agr.show(raw_snapshot(agy=SESSION_EXHAUSTED))  # what the check will read: agy has nothing left, claude has room
+    agr.slow(5)
+    pid = str(agr.folder / "agr.pid")
+    hosts.write(
+        "agy",
+        "if os.environ['PORTULA_BATON_GENERATION'] == '1':\n"
+        f"    while not Path({pid!r}).exists():\n        time.sleep(0.05)\n"
+        '    portula("handoff", "--to", "agy", "--prompt", "Start again.")\n'
+        "    time.sleep(FOREVER)\n"
+        # The second holding outlives the check of the first, and ends before a check of its own could.
+        f"asked = int(Path({pid!r}).read_text())\n"
+        "while True:\n    try:\n        os.kill(asked, 0)\n    except OSError:\n        break\n    time.sleep(0.05)\n"
+        "note('agy.outlived')\ntime.sleep(2)\nsys.exit(9)\n",
+    )
+    hosts.write("claude", "note('claude.started')\n")
+
+    result, _ = run_loop(hosts, *start_in_tmux(hosts))
+
+    assert hosts.has("agy.outlived")
+    assert ends(result) == [("agy", "supervisor-terminated"), ("agy", "self-exit")]
+    assert result["attachments"][1]["returncode"] == 9 and not hosts.has("claude.started")
+    assert handoffs(hosts) == [(1, "start", None, "agy"), (2, "manual", "agy", "agy")]
+    assert result["supervisor"]["log"] == []
+    assert status_notes(fake_tmux_bin) == ["agy", "agy"]
+
+
 def test_a_host_that_gets_the_baton_back_is_told_again_why_nothing_happens(
     hosts: Hosts, agr: Agr, fake_tmux_bin: Path
 ) -> None:

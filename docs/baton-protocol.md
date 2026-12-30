@@ -410,6 +410,14 @@ result), and the termination bound. There is no grace window in the sum.
 | defaults | 60 | 124 | 1 | 5 | 190 |
 | defaults, no probe needed | 60 | 30 | 1 | 5 | 96 |
 | lowest | 1 | 124 | 1 | 0.1 | 126.1 |
+| defaults, a refresh was running when the baton changed hands | 0 | 248 | 1.5 | 5 | 254.5 |
+
+The last row is a holder that gets the baton while a refresh for the holder before is
+still running. Only one quota command runs at a time, so that refresh is not abandoned:
+it runs to its end, a poll drops its result, the next poll starts a refresh for the new
+holder, and a third takes that result. A holder that arrives exhausted can therefore
+wait for two refreshes and three polls, 124 + 124 + 1.5 + 5 = 254.5 seconds, and for no
+check interval, because the refresh that was dropped had already waited for it.
 
 The refresh column is its worst case. With a probe that is 30 + 60 + 4 + 30 = 124
 seconds, for a probe that hangs with the default `quota_probe_timeout_seconds`. A refresh
@@ -535,6 +543,7 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | The store and the tickets are enough | What the old host knew and had not written down is lost. A node listed as active may be a native subagent that ended with the old host. | Nothing restores it. The prompt says so and sends the successor to the tickets. |
 | The target can work | The check sees quota and a program on `PATH`, not a login. A successor that exits at once ends the loop, and the pane closes with the baton on the new host. | `portula attach` starts it again; the handoff log shows the move and its reason. |
 | The successor has quota | A successor that is exhausted too keeps the baton until the minimum interval is over. | `failover_min_interval_seconds`, 0 to 86400. `0` removes the wait and with it the bound on back-and-forth moves. |
+| A refresh ends before the next holder needs one | A refresh that is still running when the baton changes hands is finished first and then dropped, which delays the first check of the new holder by up to one refresh. | 124 seconds with the default timeouts: 254.5 seconds in all, against 190. |
 | The quota command ends | A refresh still running when the pane closes is not ended by portula. The pane does not wait for it. | The snapshot command and the probe have their own timeouts while the loop runs: 124 seconds for one refresh. |
 | Somebody reads the log | What the supervisor has to say is held back while a host owns the screen and written when that host has left. If the pane closes then, the lines go with it. | The reasons for a pause are in the status bar while they last, and a failover with its reason is in the handoff log and the ledger. |
 
