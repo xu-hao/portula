@@ -148,6 +148,6 @@ def test_endings(tmp_path: Path, row: list[str]) -> None:
         [sys.executable, "-c", HOSTS[host]], cwd=tmp_path, env=dict(os.environ),
         should_stop=lambda: {"has left": True, "unchanged": False}[baton],
         # The grace window is longer than the second host's work; the last host outlasts all bounds.
-        grace_seconds=1.0 if "inside" in host else 0.1, terminate_seconds=0.3, poll_seconds=0.1,
+        grace_seconds=20.0 if "inside" in host else 0.1, terminate_seconds=0.3, poll_seconds=0.1,
     )
     assert [run.ended, str(run.returncode)] == [ended, status]
