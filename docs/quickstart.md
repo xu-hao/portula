@@ -182,7 +182,9 @@ portula tui                        # org chart; v or Tab switches to the batons
 portula tui --baton billing        # start scoped to one baton's subtree
 ```
 
-`Enter` opens everything about the selected row, `h` shows finished and released
+The org chart opens on the top-level projects: `Space` expands or collapses the selected
+one, and `E` and `C` expand or collapse them all. `Enter` opens everything about the
+selected row, `h` shows finished and released
 history, `b`, `f`, and `o` filter by baton, role, and host, `m` previews the
 mobile and Mermaid renderings, and `?` lists the keys. The view only reads.
 
