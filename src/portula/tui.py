@@ -1236,6 +1236,11 @@ def build_app(
                 if view is not None
                 else []
             )
+            # Forget nodes that left the store, and the parents that nodes had before.
+            recorded = {(str(n["node_id"]), n.get("parent_node_id")) for n in snap.org_nodes}
+            recorded_ids = {node_id for node_id, _parent in recorded}
+            self._org_started = {k: v for k, v in self._org_started.items() if k in recorded}
+            self._org_toggled = {k: v for k, v in self._org_toggled.items() if k in recorded_ids}
             expanded: dict[str, bool] = {}
             for node in nodes:
                 node_id = str(node["node_id"])

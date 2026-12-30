@@ -1915,6 +1915,53 @@ async def test_new_nodes_follow_the_startup_rule(projects: BatonStore) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_node_that_left_the_store_starts_over_when_it_returns(projects: BatonStore) -> None:
+    app = build(projects)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await press(pilot, "down", "down", "space")
+        assert "leaf:b1" in keys(app, "org")
+        with sqlite3.connect(projects.db_path) as conn:
+            saved = conn.execute("SELECT * FROM org_nodes WHERE node_id = 'pj:beta'").fetchone()
+            conn.execute("DELETE FROM org_nodes WHERE node_id = 'pj:beta'")
+        await refresh(pilot)
+        assert "pj:beta" not in keys(app, "org")
+        with sqlite3.connect(projects.db_path) as conn:
+            conn.execute(f"INSERT INTO org_nodes VALUES ({', '.join('?' * len(saved))})", saved)
+        await refresh(pilot)
+        assert keys(app, "org") == OVERVIEW, "nothing is remembered about a node that was gone"
+
+
+@pytest.mark.asyncio
+async def test_a_node_first_seen_under_a_baton_filter_keeps_that_state_without_it(
+    projects: BatonStore, repo: Path
+) -> None:
+    projects.start_baton(name="api", host="codex", start_dir=repo, now="2026-12-20T12:30:00Z")
+    projects.update_org_node("baton:api", parent_node_id="pj:alpha")
+    for node_id, parent in (("epic:api", "baton:api"), ("leaf:api", "epic:api")):
+        projects.upsert_org_node(
+            node_id=node_id, role="leaf-worker", parent_node_id=parent, now="2026-12-20T12:31:00Z",
+        )
+    app = build(projects, baton="api")
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["baton:api", "epic:api"]
+        await pick(pilot, "b", "all")
+        assert keys(app, "org") == OVERVIEW
+        await press(pilot, "home", "C", "right", "right")
+        assert "leaf:api" in keys(app, "org"), "C starts over from the depths in this view"
+
+    app = build(projects, baton="api")
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await pick(pilot, "b", "all")
+        while selected(app, "org") != "pj:alpha":
+            await press(pilot, "up")
+        await press(pilot, "right")
+        assert "epic:api" in keys(app, "org") and "leaf:api" not in keys(app, "org")
+
+
+@pytest.mark.asyncio
 async def test_tree_keys_scroll_the_highlight_into_view(projects: BatonStore) -> None:
     for number in range(40):
         projects.upsert_org_node(

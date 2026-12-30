@@ -544,9 +544,11 @@ epic with a worker and a reviewer, `pj:beta` has one worker, and `pj:gamma` has 
 
 - **Startup rule:** a node starts collapsed if it is directly below a root of the view (a
   top-level project), and expanded at every other depth, whatever its role. Expanding
-  `pj:alpha` therefore shows its whole subtree at once. A root is a node without a parent
-  in the view, so with `--baton NAME` it is that baton, and the nodes directly below it
-  start collapsed.
+  `pj:alpha` for the first time therefore shows its whole subtree at once. A root is a node
+  without a parent in the view, so with `--baton NAME` it is that baton, and the nodes
+  directly below it start collapsed. The rule uses the depth at which the view first shows
+  a node: one that started collapsed under a baton filter stays collapsed after the filter
+  is lifted, even deep inside a project. `C` starts over from the depths in the current view.
 - **New nodes** follow the same rule when they first appear. A new project is collapsed. A
   new worker below `pj:alpha` stays hidden, and `▶3` becomes `▶4`; below an expanded
   node, it is shown. `pj:gamma` becomes `▶1` with its first child. A node that you did not
