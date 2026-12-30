@@ -1,4 +1,4 @@
-"""An interactive, read-only terminal view of the org chart and the coordinator batons."""
+"""An interactive, read-only terminal view of the org chart, the batons, and the completed projects."""
 
 from __future__ import annotations
 
@@ -19,12 +19,13 @@ from .org import (
     _format_step_seconds,
     _parse_stored_timestamp,
     build_org_view,
+    build_project_view,
     format_age,
     render_org_mermaid,
     render_org_mobile,
 )
 from .store import BatonSnapshot, BatonStore
-from .validation import HOSTS, ROLES, PortulaError, parse_iso_datetime, utc_now
+from .validation import HOSTS, ORG_OUTCOMES, ROLES, PortulaError, parse_iso_datetime, utc_now
 
 try:
     from rich.text import Text
@@ -52,8 +53,15 @@ _ORG_NODE_COL = 6
 _ORG_FLEXIBLE = 7
 _BATON_FLEXIBLE = 7
 _DETAIL_LINES = 8
-# The nodes directly under a root, which are the top-level projects, start collapsed.
+_DONE_NODE_COL = 1
+_DONE_FINISHED_COL = 2
+_DONE_FLEXIBLE = 4
+_DONE_ROLE_COL = 5
+# The nodes directly under a root of the org chart, which are the top-level projects, start collapsed.
 _COLLAPSED_DEPTH = 1
+_VIEWS = ("org", "batons", "completed")
+_NO_PROJECT = "(no project)"
+_ENDINGS = {"completed": "completed", "unrecorded": "no outcome"}
 
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -85,6 +93,15 @@ _BATON_COLUMNS = (
     ("SWAPS", 5, True),
     ("AGE", 3, False),
 )
+# FINISHED holds a date and time, or only the date where it is narrower.
+_DONE_COLUMNS = (
+    ("STATE", 10, False),
+    ("PROJECT / NODE", 18, False),
+    ("FINISHED", 16, False),
+    ("TOOK", 4, False),
+    ("LABEL", 16, False),
+    ("ROLE", 4, False),
+)
 # Spare width goes to these columns in turn, each up to the given width; LABEL or FOLDER
 # takes whatever is left.
 _ORG_GROWTH = (
@@ -111,6 +128,7 @@ _ORG_GROWTH = (
 _BATON_GROWTH = (
     (4, 6), (9, 4), (6, 6), (2, 15), (0, 14), (1, 16), (3, 12), (7, 30), (2, 22), (1, 24), (3, 16),
 )
+_DONE_GROWTH = ((1, 24), (4, 28), (5, 11), (1, 30), (4, 44), (5, 22), (1, 36))
 # Below 80 columns (e.g. a right-hand split pane), shrink these columns in turn to these floors
 # so core columns (STATE..NODE) remain visible and unclipped.
 _ORG_SHRINK = (
@@ -127,6 +145,7 @@ _BATON_SHRINK = (
     (1, 6),
     (3, 5),
 )
+_DONE_SHRINK = ((2, 10), (4, 7), (1, 14))
 _FULL_ROLE_WIDTH = max(map(len, ROLES))
 
 _STATE_STYLES = {
@@ -136,6 +155,8 @@ _STATE_STYLES = {
     "done": "cyan",
     "failed": "bold red",
     "damaged": "bold red",
+    "completed": "bold green",
+    "no outcome": "bold yellow",
     "released": "#777777",
 }
 _TMUX_STYLES = {"alive": "green", "dead": "bold red"}
@@ -368,13 +389,15 @@ def _node_cell_text(node: Mapping[str, object], width: int) -> str:
     """Format an org row's tree branch and identifier to remain legible within *width* cells.
 
     A node with children has ``▼`` before its identifier, or ``▶`` and the number of nodes it hides.
+    The row of a project has its name.
     """
     full_tree = str(node["tree"])
-    compact_id = _compact_node_id(node["node_id"])
+    group = node.get("group")
+    compact_id = _compact_node_id(node["node_id"]) if group is None else _project_name(group)
     hidden = node.get("hidden")
     marker = "" if hidden is None else f"▶{hidden} " if hidden else "▼ "
     full = f"{full_tree}{marker}{compact_id}"
-    if len(full) <= width:
+    if len(full) <= width or group is not None:
         return full
     if not hidden:
         marker = marker.rstrip()
@@ -467,6 +490,105 @@ def fold_rows(
         shown.append({**row, "hidden": 0 if parent else None})
         collapsed = shown[-1] if parent and not expanded[node_id] else None
     return shown, hidden_under
+
+
+def _project_name(group: Mapping[str, object]) -> str:
+    return _NO_PROJECT if group["project"] is None else str(group["project"])
+
+
+def _project_title(group: Mapping[str, object]) -> str:
+    return "nodes without a project" if group["project"] is None else f"project {group['project']}"
+
+
+def project_rows(
+    groups: Sequence[Mapping[str, object]],
+    *,
+    project: str | None = None,
+    role: str | None = None,
+    host: str | None = None,
+) -> list[dict[str, object]]:
+    """The ``org_rows`` of ``build_project_view`` groups, each below a row of its own.
+
+    That row has the ``group``, and a key with a space in it, which no node ID has. What the tree
+    starts with collapsed has ``folded``: these rows, and each coordinator without a project.
+    """
+    nodes: list[dict[str, object]] = []
+    for group in groups:
+        if project is not None and group["project"] != project:
+            continue
+        members = group["nodes"]
+        assert isinstance(members, list)
+        if members:
+            nodes.append(
+                {
+                    "node_id": _project_key(group),
+                    "parent_node_id": None,
+                    "depth": 0,
+                    "role": None,
+                    "host": None,
+                    "group": group,
+                    "folded": True,
+                }
+            )
+            untagged = group["project"] is None
+            nodes.extend(
+                {**node, "folded": untagged and node["role"] == "project-coordinator"}
+                for node in members
+            )
+    return org_rows({"nodes": nodes}, role=role, host=host)
+
+
+def _project_key(group: Mapping[str, object]) -> str:
+    return "no project" if group["project"] is None else f"project {group['project']}"
+
+
+class _Tree:
+    """The rows of one tree table, and which of its nodes are expanded.
+
+    A node is expanded or not as the keys set it, else as it started when it was first seen under
+    its parent. A filter that changes its depth changes neither.
+    """
+
+    def __init__(self, starts_collapsed: Callable[[Mapping[str, object]], bool]) -> None:
+        self._starts_collapsed = starts_collapsed
+        self.rows: dict[str, dict[str, object]] = {}
+        self._known: set[str] = set()
+        self._toggled: dict[str, bool] = {}
+        self._started: dict[tuple[str, object], bool] = {}
+
+    def fold(
+        self,
+        nodes: Sequence[Mapping[str, object]],
+        recorded: set[tuple[str, object]],
+    ) -> dict[str, str]:
+        """Set ``rows`` to the shown ones of *nodes*; return the collapsed node over each other one.
+
+        *recorded* has every node of the store with its parent, whatever the filters leave out.
+        """
+        self._known = {node_id for node_id, _parent in recorded}
+        # Forget nodes that left the store, and the parents that nodes had before.
+        self._started = {k: v for k, v in self._started.items() if k in recorded}
+        self._toggled = {k: v for k, v in self._toggled.items() if k in self._known}
+        expanded: dict[str, bool] = {}
+        for node in nodes:
+            node_id = str(node["node_id"])
+            started = self._started.setdefault(
+                (node_id, node.get("parent_node_id")), not self._starts_collapsed(node)
+            )
+            expanded[node_id] = self._toggled.get(node_id, started)
+        rows, hidden_under = fold_rows(nodes, expanded)
+        self.rows = {str(row["node_id"]): row for row in rows}
+        return hidden_under
+
+    def expand(self, node_id: str, expanded: bool) -> None:
+        self._toggled[node_id] = expanded
+
+    def expand_all(self) -> None:
+        self._toggled = dict.fromkeys(self._known, True)
+
+    def start_over(self) -> None:
+        self._toggled.clear()
+        self._started.clear()
 
 
 def _under_baton(batons: Mapping[str, Mapping[str, object]], name: str, root: str) -> bool:
@@ -612,9 +734,11 @@ def node_detail(
         if raw_agent
         else _NONE
     )
+    outcome = f" · outcome {node['outcome']}" if node.get("outcome") else ""
     lines = [
         f"id {node['node_id']} · source {node['source']}",
-        f"role {node['role']} · status {node['status']} · finished {_when(node.get('finished_at'))}",
+        f"role {node['role']} · status {node['status']} · finished {_when(node.get('finished_at'))}"
+        f"{outcome}",
         f"project {_shown(node.get('project'))} · baton {_shown(node.get('baton'))}"
         f" · gen {_shown(generation)} · pid {_shown(node.get('pid'))}",
         f"host {_shown(node.get('host'))} · session {_shown(node.get('session_id'))}"
@@ -630,6 +754,54 @@ def node_detail(
             f"lineage {lineage}",
         ]
     )
+    return "\n".join(lines)
+
+
+def project_detail(group: Mapping[str, object]) -> str:
+    """The detail pane's lines for the row of one project, or of the nodes without one."""
+    nodes = group["nodes"]
+    assert isinstance(nodes, list)
+    if group["project"] is None:
+        return (
+            f"{len(nodes)} nodes: the finished ones of no project, and what connects them\n"
+            "give a coordinator, and with it its whole subtree, a project and say how it ended:\n"
+            f"portula org update NODE --project PROJECT --outcome {{{','.join(ORG_OUTCOMES)}}}"
+        )
+    session, sessions, state = group["session"], group["sessions"], str(group["state"])
+    assert isinstance(session, Mapping) and isinstance(sessions, list)
+    ending = {"completed": "completed", "unrecorded": "no recorded outcome, finished"}.get(state)
+    lines = [
+        f"project {group['project']} · "
+        + (
+            f"{ending} {_when(group['finished_at'])} · took {group['took']}"
+            if ending is not None
+            else f"not completed: {state}"
+        ),
+        f"{'last session' if state in ('unrecorded', 'running') else 'recorded on'}"
+        f" {session['node_id']} · {session['role']} · {_shown(session.get('host'))}",
+        f"label {_shown(session.get('label'))}",
+        f"{len(sessions)} coordinator {'session' if len(sessions) == 1 else 'sessions'}"
+        f" · {len(nodes)} nodes · first created {_when(group['created_at'])}",
+    ]
+    if state == "unrecorded":
+        lines.append(
+            f"to say how it ended: portula org update {session['node_id']} "
+            f"--outcome {{{','.join(ORG_OUTCOMES)}}}"
+        )
+    return "\n".join(lines)
+
+
+def project_modal(group: Mapping[str, object]) -> str:
+    """The project's detail and all of its coordinator sessions, or all rows without a project."""
+    sessions = group["nodes"] if group["project"] is None else group["sessions"]
+    assert isinstance(sessions, list)
+    heading = "Nodes" if group["project"] is None else "Coordinator sessions, oldest first"
+    lines = [project_detail(group), "", f"{heading} ({len(sessions)})"]
+    for node in sessions:
+        bits = [str(node["node_id"]), str(node["role"]), str(node["status"])]
+        bits += [str(node["outcome"])] if node.get("outcome") else []
+        bits += [_single_line(node["label"])] if node.get("label") else []
+        lines.append("  " + " · ".join(bits))
     return "\n".join(lines)
 
 
@@ -876,7 +1048,8 @@ def build_app(
             self.title_text = title
             self.body_text = body
             self.wide = wide
-            self.live = live  # ("node", node ID) or ("baton", its name), re-read on refresh
+            # ("node", node ID), ("baton", its name), or ("project", its row's key), re-read on refresh
+            self.live = live
 
         def compose(self) -> ComposeResult:
             with Vertical(id="show", classes="wide" if self.wide else ""):
@@ -1008,7 +1181,7 @@ def build_app(
         TITLE = "portula"
         CSS = frame.CSS + f"""
         #org {{ height: 1fr; }}
-        #batons {{ height: 1fr; display: none; }}
+        #batons, #completed {{ height: 1fr; display: none; }}
         #detail-scroll {{ height: {_DETAIL_LINES}; min-height: {_DETAIL_LINES};
                           max-height: {_DETAIL_LINES}; overflow-y: auto;
                           background: #ffffff; color: #111111; }}
@@ -1044,14 +1217,14 @@ def build_app(
             self._known_projects: set[str] = set()
             self._snapshot: dict[str, object] | None = None
             self._org_view: dict[str, object] | None = None
-            self._org_rows: dict[str, dict[str, object]] = {}
-            # Whether each node is expanded: what the keys set, else what it started as when it
-            # was first seen under its parent. A filter that changes its depth changes neither.
-            self._org_toggled: dict[str, bool] = {}
-            self._org_started: dict[tuple[str, object], bool] = {}
+            self._trees = {
+                "org": _Tree(lambda node: int(node["depth"]) == _COLLAPSED_DEPTH),
+                "completed": _Tree(lambda node: bool(node["folded"])),
+            }
+            self._projects: dict[str, dict[str, object]] = {}
             self._baton_rows: dict[str, dict[str, object]] = {}
             self._detail_target: tuple[str, str | None] = ("org", None)
-            self._subjects = {"org": "PORTULA │ ORG │ loading", "batons": "PORTULA │ BATONS │ loading"}
+            self._subjects = {name: f"PORTULA │ {name.upper()} │ loading" for name in _VIEWS}
             self._message = "reading …"
             self._read_error: str | None = None
             self._reading = False
@@ -1063,6 +1236,7 @@ def build_app(
                 yield Static(self._subjects["org"], markup=False, classes="subject", id="subject")
                 yield OrgTable(id="org", cursor_type="row")
                 yield RunTable(id="batons", cursor_type="row")
+                yield OrgTable(id="completed", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="rule")
                 with VerticalScroll(id="detail-scroll", can_focus=False):
                     yield Static("reading the store …", markup=False, classes="detail", id="detail")
@@ -1073,6 +1247,7 @@ def build_app(
             for name, columns, growth, flexible, shrink in (
                 ("org", _ORG_COLUMNS, _ORG_GROWTH, _ORG_FLEXIBLE, _ORG_SHRINK),
                 ("batons", _baton_columns(), _BATON_GROWTH, _BATON_FLEXIBLE, _BATON_SHRINK),
+                ("completed", _DONE_COLUMNS, _DONE_GROWTH, _DONE_FLEXIBLE, _DONE_SHRINK),
             ):
                 table = self.query_one(f"#{name}", RunTable)
                 table.resize_callback = self._render_resized_table
@@ -1257,20 +1432,9 @@ def build_app(
                 if view is not None
                 else []
             )
-            # Forget nodes that left the store, and the parents that nodes had before.
             recorded = {(str(n["node_id"]), n.get("parent_node_id")) for n in snap.org_nodes}
-            recorded_ids = {node_id for node_id, _parent in recorded}
-            self._org_started = {k: v for k, v in self._org_started.items() if k in recorded}
-            self._org_toggled = {k: v for k, v in self._org_toggled.items() if k in recorded_ids}
-            expanded: dict[str, bool] = {}
-            for node in nodes:
-                node_id = str(node["node_id"])
-                started = self._org_started.setdefault(
-                    (node_id, node.get("parent_node_id")), int(node["depth"]) != _COLLAPSED_DEPTH
-                )
-                expanded[node_id] = self._org_toggled.get(node_id, started)
-            rows, hidden_under = fold_rows(nodes, expanded)
-            self._org_rows = {str(row["node_id"]): row for row in rows}
+            hidden_under = self._trees["org"].fold(nodes, recorded)
+            rows = list(self._trees["org"].rows.values())
             violation_fibers = snapshot.get("violation_fibers") or set()
             dead_pids = snapshot.get("dead_pids") or set()
             org_table = self.query_one("#org", DataTable)
@@ -1310,6 +1474,9 @@ def build_app(
                 hidden_under,
                 reveal,
             )
+
+            if self._view == "completed":  # it goes through the whole history, so only when shown
+                problem = self._render_completed(snap, recorded, state_cell, reveal) or problem
 
             batons = baton_rows(
                 snapshot,
@@ -1361,7 +1528,7 @@ def build_app(
             self._subjects["batons"] = (
                 f"PORTULA │ BATONS │ {opened} open · {total} total · {baton_text} · "
                 f"{self._role_filter or 'all roles'} · {host_text} · "
-                f"history {'shown' if self._show_history else 'hidden'} · v org"
+                f"history {'shown' if self._show_history else 'hidden'} · v completed"
             )
             damaged = len(snap.damaged_batons)
             warning = (
@@ -1377,6 +1544,85 @@ def build_app(
             self._update_subject()
             self._update_detail()
 
+        def _render_completed(
+            self,
+            snap: BatonSnapshot,
+            recorded: set[tuple[str, object]],
+            state_cell: Callable[[Mapping[str, object]], Text],
+            reveal: bool,
+        ) -> str:
+            """Show the completed projects, and return what stopped it, if anything did."""
+            assert self._snapshot is not None
+            captured_at, problem = str(self._snapshot["captured_at"]), ""
+            try:
+                groups = build_project_view(
+                    store, baton=self._baton_filter, now=captured_at, snapshot=snap
+                )
+            except PortulaError as exc:
+                groups, problem = [], f"completed projects unavailable · {exc} · "
+            self._projects = {_project_key(group): group for group in groups}
+
+            def filtered(chosen: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+                return project_rows(
+                    chosen, project=self._project_filter, role=self._role_filter, host=self._host_filter
+                )
+
+            passing = [row["group"]["state"] for row in filtered(groups) if "group" in row]
+            listed = filtered([g for g in groups if g["state"] is None or g["state"] in _ENDINGS])
+            tree = self._trees["completed"]
+            hidden_under = tree.fold(listed, recorded | {(key, None) for key in self._projects})
+            table = self.query_one("#completed", DataTable)
+            widths = _fitted_widths(
+                table, _DONE_COLUMNS, _DONE_GROWTH, len(tree.rows), _DONE_FLEXIBLE, shrink=_DONE_SHRINK
+            )
+
+            def cells(row: Mapping[str, object]) -> tuple[Text, ...]:
+                group = row.get("group")
+                if group is None:
+                    state, label = state_cell(row), row.get("label")
+                    finished = row.get("finished_at")
+                    took = _age(row["created_at"], str(finished)) if finished else _NONE
+                elif group["project"] is None:
+                    state, label, finished, took = _cell(_NONE), None, None, _NONE
+                else:
+                    ending = _ENDINGS[str(group["state"])]
+                    state, label = _cell(ending, _STATE_STYLES[ending]), group["session"].get("label")
+                    finished, took = group["finished_at"], group["took"]
+                # The date alone, where the time of day would not fit whole.
+                shown = _shown(finished)[:16 if widths[_DONE_FINISHED_COL] >= 16 else 10]
+                return (
+                    state,
+                    _cell(_node_cell_text(row, widths[_DONE_NODE_COL])),
+                    _cell(shown.replace("T", " ")),
+                    _cell(took),
+                    _cell(_shown(label)),
+                    _role_cell(row["role"], full=widths[_DONE_ROLE_COL] >= _FULL_ROLE_WIDTH),
+                )
+
+            self._reconcile(
+                table,
+                widths,
+                {key: cells(row) for key, row in tree.rows.items()},
+                _DONE_FLEXIBLE,
+                hidden_under,
+                reveal,
+            )
+            # Coordinators without a project may run projects that this count cannot tell apart.
+            untagged = sum(
+                1
+                for group in groups
+                if self._project_filter is None and self._role_filter in (None, "project-coordinator")
+                for node in group.get("live", ())
+                if self._host_filter in (None, node["host"])
+            )
+            self._subjects["completed"] = (
+                f"PORTULA │ COMPLETED │ {passing.count('completed')} completed · "
+                f"{passing.count('running')} running{f' (+{untagged} untagged)' if untagged else ''} · "
+                f"{self._baton_filter or 'all batons'} · {self._project_filter or 'all projects'} · "
+                f"{self._role_filter or 'all roles'} · {self._host_filter or 'all hosts'} · v org"
+            )
+            return problem
+
         def _update_status(self) -> None:
             self.query_one("#status", Static).update(self._read_error or self._message)
 
@@ -1384,8 +1630,9 @@ def build_app(
             self.query_one("#subject", Static).update(self._subjects[self._view])
 
         def _selected_node(self) -> dict[str, object] | None:
-            key = self._cursor_key(self.query_one("#org", DataTable))
-            return self._org_rows.get(key) if key else None
+            """The selected row of the tree that is shown."""
+            key = self._cursor_key(self.query_one(f"#{self._view}", DataTable))
+            return self._trees[self._view].rows.get(key) if key else None
 
         def _selected_baton(self) -> dict[str, object] | None:
             key = self._cursor_key(self.query_one("#batons", DataTable))
@@ -1395,14 +1642,24 @@ def build_app(
             snapshot = self._snapshot
             if snapshot is None:
                 return
-            if self._view == "org":
+            if self._view in self._trees:
                 node = self._selected_node()
                 target: tuple[str, str | None] = (
-                    "org",
+                    self._view,
                     str(node["node_id"]) if node is not None else None,
                 )
-                rule = f"── {node['role']} · {node['node_id']}" if node else "── no org node selected"
-                detail = node_detail(node, snapshot)
+                if node is not None and "group" in node:
+                    rule = f"── {_project_title(node['group'])}"
+                    detail = project_detail(node["group"])
+                elif node is None and self._view == "completed":
+                    rule = "── no project selected"
+                    detail = (
+                        "no completed project\n"
+                        "close one with: portula org done NODE --recursive --outcome completed"
+                    )
+                else:
+                    rule = f"── {node['role']} · {node['node_id']}" if node else "── no org node selected"
+                    detail = node_detail(node, snapshot)
             else:
                 row = self._selected_baton()
                 target = ("batons", str(row["name"]) if row is not None else None)
@@ -1415,9 +1672,12 @@ def build_app(
                 self.query_one("#detail-scroll", VerticalScroll).scroll_home(animate=False)
             if isinstance(self.screen, Show) and self.screen.live is not None:
                 kind, key = self.screen.live
-                self.screen.update_body(
-                    node_modal(key, snapshot) if kind == "node" else baton_modal(key, snapshot)
-                )
+                if kind == "project":
+                    group = self._projects.get(key)
+                    body = project_modal(group) if group else f"{key} is no longer recorded"
+                else:
+                    body = node_modal(key, snapshot) if kind == "node" else baton_modal(key, snapshot)
+                self.screen.update_body(body)
 
         def action_detail_up(self) -> None:
             self.query_one("#detail-scroll", VerticalScroll).scroll_up(animate=False)
@@ -1434,9 +1694,18 @@ def build_app(
             snapshot = self._snapshot
             if snapshot is None:
                 return
-            if event.data_table.id == "org":
+            if event.data_table.id in self._trees:
                 node = self._selected_node()
-                if node is not None:
+                if node is not None and "group" in node:
+                    self.push_screen(
+                        Show(
+                            _project_title(node["group"]),
+                            project_modal(node["group"]),
+                            wide=True,
+                            live=("project", str(node["node_id"])),
+                        )
+                    )
+                elif node is not None:
                     node_id = str(node["node_id"])
                     self.push_screen(
                         Show(
@@ -1462,8 +1731,10 @@ def build_app(
         # Keys.
 
         def action_view(self) -> None:
-            self._view = "batons" if self._view == "org" else "org"
-            for name in ("org", "batons"):
+            self._view = _VIEWS[(_VIEWS.index(self._view) + 1) % len(_VIEWS)]
+            if self._view == "completed" and self._snapshot is not None:
+                self._render_snapshot()
+            for name in _VIEWS:
                 table = self.query_one(f"#{name}", RunTable)
                 table.display = self._view == name
                 if self._view == name:
@@ -1484,7 +1755,7 @@ def build_app(
         # The tree: rows are in tree order, so a node's first child is the row below it.
 
         def _expand(self, node: Mapping[str, object], expanded: bool) -> None:
-            self._org_toggled[str(node["node_id"])] = expanded
+            self._trees[self._view].expand(str(node["node_id"]), expanded)
             self._render_snapshot(reveal=True)
 
         def action_tree_toggle(self) -> None:
@@ -1499,7 +1770,7 @@ def build_app(
             if node["hidden"]:
                 self._expand(node, True)
             else:
-                table = self.query_one("#org", DataTable)
+                table = self.query_one(f"#{self._view}", DataTable)
                 table.move_cursor(row=table.cursor_row + 1)
 
         def action_tree_left(self) -> None:
@@ -1509,8 +1780,8 @@ def build_app(
             if node["hidden"] == 0:
                 self._expand(node, False)
                 return
-            table = self.query_one("#org", DataTable)
-            rows = list(self._org_rows.values())
+            table = self.query_one(f"#{self._view}", DataTable)
+            rows = list(self._trees[self._view].rows.values())
             for index in range(table.cursor_row - 1, -1, -1):
                 if int(rows[index]["depth"]) < int(node["depth"]):
                     table.move_cursor(row=index)
@@ -1518,15 +1789,12 @@ def build_app(
 
         def action_tree_expand_all(self) -> None:
             if self._snapshot is not None:
-                snap = self._snapshot["store"]
-                assert isinstance(snap, BatonSnapshot)
-                self._org_toggled = {str(node["node_id"]): True for node in snap.org_nodes}
+                self._trees[self._view].expand_all()
                 self._render_snapshot(reveal=True)
 
         def action_tree_collapse_all(self) -> None:
             if self._snapshot is not None:
-                self._org_toggled.clear()
-                self._org_started.clear()
+                self._trees[self._view].start_over()
                 self._render_snapshot(reveal=True)
 
         def _pick(
@@ -1582,7 +1850,7 @@ def build_app(
                     "\n".join(
                         f"{key:<7}{meaning}"
                         for key, meaning in (
-                            ("v, tab", "switch between the org chart and the batons"),
+                            ("v, tab", "switch between the org chart, the batons, and the completed projects"),
                             ("enter", "everything about the selected row"),
                             ("space", "expand or collapse the selected org node"),
                             ("right", "expand the org node, or go to its first child"),
@@ -1604,6 +1872,8 @@ def build_app(
                     )
                     + "\n\nLeft and Right scroll a narrow batons table sideways;"
                     + "\nShift+Left and Shift+Right scroll a narrow org chart."
+                    + "\n\nThe tree keys work on the completed projects too. That list always has"
+                    + "\nthe history and the probes, so `h` and `P` do not change it."
                     + "\n\nThe view only reads. Change the org chart with `portula org`,"
                     + "\nand batons with `portula coord` and `portula handoff`.",
                 )
@@ -1641,6 +1911,9 @@ __all__ = [
     "node_detail",
     "node_modal",
     "org_rows",
+    "project_detail",
+    "project_modal",
+    "project_rows",
     "read_snapshot",
     "run",
 ]

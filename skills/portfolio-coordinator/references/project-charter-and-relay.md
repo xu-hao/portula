@@ -135,6 +135,8 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 - Codex native hooks share the parent's session ID. Register each worker explicitly with
   `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
   This lets `portula org done <project_node_id> --recursive` close the entire project subtree.
+- Leave `--outcome` out when you close a worker's row: it says how the whole project ended, and
+  the portfolio coordinator records it on the project row.
 
 ### Project Charter
 - Goal: <goal>
@@ -455,7 +457,35 @@ is the owned scope, not the checkout.
 
 When a routed project completes or stops, record its actual outcome and
 measured usage using `howhard` and `agr close` per the installed skills, each
-route from the repository that planned it. Close its non-baton subtree with `portula org done <node_id> --recursive`.
+route from the repository that planned it. Close its non-baton subtree with
+`portula org done <node_id> --recursive --outcome completed` (or `stopped`).
+
+### Record how the project ended (`--outcome`)
+
+`done` is the status of every closed session, so each closing step also records the outcome.
+`portula tui` lists a project as completed only from this record; the label is for people.
+
+| Closing step | Command |
+| --- | --- |
+| The charter is met | `portula org done <node_id> --recursive --outcome completed --label "<project>: <result>"` |
+| The owner stops it | `portula org done <node_id> --recursive --outcome stopped --label "<project>: stopped by owner"` |
+| The owner pauses it | `portula org done <node_id> --recursive --outcome paused --label "<project>: paused (resumable)"` |
+| Another session takes it over | `portula org done <old_node_id> --outcome handed-over` (no `--recursive` while its workers go on) |
+| An earlier or leftover session is still open | `portula org done <old_node_id> --recursive --outcome handed-over` |
+| It failed | `portula org done <node_id> --recursive --failed` (takes no `--outcome`) |
+| A dedicated child baton was released | `portula org update baton:<baton> --project "<project>" --outcome <outcome>` |
+
+- Record it on the `project-coordinator` row; `--recursive` gives descendants none, and one on a
+  worker decides nothing.
+- A row that starts again loses its outcome: record a new one when it ends, and before that,
+  start no helper `project-coordinator` for a completed project.
+- Close earlier and leftover sessions first and record `completed` last. One that ends after the
+  completion without an outcome makes the project "restarted"; `handed-over` on it, also
+  afterwards, keeps the project completed.
+- To add what is missing on a row that has already finished, use
+  `portula org update <node_id> --project "<project>" --outcome <outcome>`, which keeps its
+  finish time. Of several sessions, the one that finished last takes the project's outcome, and
+  the earlier ones `handed-over`.
 
 ### Stop vs. pause subtree cleanup (`portula org done --recursive`)
 
@@ -476,7 +506,7 @@ keep running.
 #    that only took over the number). Stop separately any worker in a session of its own.
 # 2. Post partial state on this project's interrupted tickets and clear their assignees.
 # 3. Finish the entire active/waiting org subtree in one transaction:
-portula org done <node_id> --recursive --label "usage-billing: stopped by owner"
+portula org done <node_id> --recursive --outcome stopped --label "usage-billing: stopped by owner"
 
 # Graceful pause ("Pause usage-billing"):
 # 1. Stop starting new items; let a running safe landing gate finish or detach external CI.
@@ -485,11 +515,11 @@ portula org done <node_id> --recursive --label "usage-billing: stopped by owner"
 #    running coordinator cannot be messaged: let it finish its step, or stop it.
 # 2. Save resumable ticket comments + portfolio registry pointer; retain charter ownership.
 # 3. Finish the active/waiting org subtree while keeping the paused charter resumable:
-portula org done <node_id> --recursive --label "usage-billing: paused (resumable)"
+portula org done <node_id> --recursive --outcome paused --label "usage-billing: paused (resumable)"
 ```
 
 `--recursive` marks `<node_id>` and every `active` or `waiting` non-`baton`
-descendant `done` (applying `--label` only to `<node_id>` itself, preserving
+descendant `done` (applying `--label` and `--outcome` only to `<node_id>` itself, preserving
 already-terminal descendants and their timestamps/labels, and leaving any
 separate `source = 'baton'` child baton and its subtree untouched).
 

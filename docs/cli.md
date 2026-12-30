@@ -70,6 +70,11 @@ The store holds these tables:
   `host`, `session_id`, `agent_id`, `pid`, `label`, `status` (`active`, `waiting`,
   `done`, `failed`, `released`), `created_at`, `updated_at`, `finished_at`, `fiber_id`, and
   `fiber_kind` (`baton`, `delegated`, or `probe`).
+- `org_outcomes`: how the project ended at a finished node (`node_id`, `outcome`,
+  `finished_at`, `recorded_at`), written by `org done --outcome` and `org update --outcome`.
+  It is a table of its own, which the first write adds to an older store, so that an older
+  installed `portula` goes on reading and writing the store and ignores it. See
+  [how a project's ending is recorded](#how-a-projects-ending-is-recorded).
 - `policy_epochs`, `fiber_counter`, `ledger_events`, `ledger_claims`, and `ledger_outcomes`:
   the append-only causal event log (`BEFORE UPDATE` / `BEFORE DELETE` SQLite triggers abort
   mutation), monotonic `fib-<counter>-<hex8>` fiber allocator, policy-epoch snapshots, write-time
@@ -315,8 +320,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   When a native helper subagent hook arrives with `agent_type` / `typeName` / `subagent_type`
   matching `research`, `explore`, or `plan` (case-insensitive) and no explicit delegated
   `PORTULA_ROLE`, it is classified as `fiber_kind = 'probe'`.
-- `portula org update NODE_ID [--status STATUS] [--label TEXT] [--parent NODE_ID | --clear-parent] [--role ROLE] [--baton NAME] [--project PROJECT | --clear-project] [--json]` and
-  `portula org done NODE_ID [--failed] [--label TEXT] [--recursive] [--json]` — update attributes on
+- `portula org update NODE_ID [--status STATUS] [--label TEXT] [--parent NODE_ID | --clear-parent] [--role ROLE] [--baton NAME] [--project PROJECT | --clear-project] [--outcome OUTCOME] [--json]` and
+  `portula org done NODE_ID [--failed] [--label TEXT] [--outcome OUTCOME] [--recursive] [--json]` — update attributes on
   an existing org node (cycle-checking `--parent`, and setting `finished_at` on
   `done`, `failed`, or `released` while clearing it if moved back to `active` or
   `waiting`) or mark a delegated node `done` / `failed`. With `--recursive`, `org done`
@@ -325,6 +330,13 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   cycles, preserving already-terminal descendants (`done`, `failed`, `released`) and their
   labels/timestamps, leaving any `source = 'baton'` child baton and its subtree untouched,
   and reporting `recursive` and `updated_node_ids` in `portula-org-node-v1`.
+  `--outcome {completed,stopped,paused,handed-over}` records
+  [how the project ended](#how-a-projects-ending-is-recorded) at `NODE_ID` itself, never on
+  its descendants. `org done` refuses it together with `--failed`. `org update` records it on a
+  node that is `done` or `released` after the update, a released baton's included, and leaves
+  `finished_at` as it is unless `--status` finishes the node anew; it refuses a node that has
+  no `finished_at`. Both JSON formats
+  have each node's current `outcome` (or `null`); the text formats do not show it.
   `org update --project` assigns a project, while `--clear-project` clears it; combining
   them is an error. Reparenting a node with no project inherits its new parent's project
   unless that update explicitly sets or clears the project. Existing assignments and
@@ -503,10 +515,94 @@ run this from a source checkout installed with the `test` extra:
 python -m pytest -q tests/test_org_hierarchy.py tests/test_hooks.py tests/test_store_migration.py tests/test_coord_handoff.py -k project
 ```
 
+## How a project's ending is recorded
+
+`done` says that a session is over, not why: the coordinator of a project that met its charter,
+of one the owner stopped or paused, and of one that moved to another session are all `done`.
+The coordinator that closes a session therefore records an **outcome**, one of four words:
+
+| Outcome | The project | Decides the project's state |
+| --- | --- | --- |
+| `completed` | met its charter | yes |
+| `stopped` | was ended by the owner before that | yes |
+| `paused` | is parked and can be resumed | yes |
+| `handed-over` | goes on in another session | no: it ends one session only |
+
+The objective is to never show a project as completed that is not, at the cost of sometimes not
+showing one that is: the errors in that direction are repaired with one `org update --outcome`
+per project. Nothing reads label text. The rules assume that:
+
+1. whoever closes a project records its outcome on a coordinator session of that project;
+2. the sessions of one project have the same `project`, themselves or through an ancestor;
+3. the clocks that wrote `created_at` and `finished_at` agree, as on one computer.
+
+**An outcome belongs to one finish.** Its record keeps the `finished_at` of the node, and it
+counts only while the node is `done` or `released` with exactly that `finished_at`. A node that
+finished at 10:00 as `completed`, started again at 11:00, and finished at 12:00 has no outcome
+until one is recorded for 12:00. This holds too when an older `portula`, which does not know the
+table, starts or finishes the node: that write changes `finished_at`, and so voids the record.
+
+**A node's project** is its own `project`, else that of its nearest ancestor that has one.
+Tagging a coordinator thus places its whole subtree.
+
+**A project's state** comes from its coordinator sessions: its `project-coordinator` nodes or,
+if it has none, its nodes without an ancestor in the same project. What an epic or a worker
+records decides nothing, and neither does its failure: a project with a failed worker is
+completed if its coordinator says so. The first rule that applies gives the state:
+
+1. A node of the project, whatever its role, is `active` or `waiting`: **running**.
+2. No coordinator session failed or has a record, even a voided one, other than
+   `handed-over`: **no recorded outcome**.
+3. The latest finish decides among the sessions that failed, that have an outcome
+   other than `handed-over`, or that had one and ran again since (**restarted**). At the same
+   instant, anything else wins over `completed`.
+4. If that is `completed`, but a node of the project was created after it, or a coordinator
+   session without a current outcome finished after it: **restarted**. A session closed as
+   `handed-over` after the completion changes nothing, if it was created before.
+
+For example, with `a` and `b` as coordinator sessions of one project (`tests/test_completed_view.py`
+checks these and more):
+
+| What happened | State | Why |
+| --- | --- | --- |
+| `a` 9:00–10:00 `handed-over`, `b` 10:00–11:00 `completed` | completed 11:00, took 2h | the handover decides nothing |
+| `a` 9:00–10:00 `completed`, its worker runs until 12:00 | running, then completed 10:00 | the worker was created before 10:00 |
+| `a` 9:00–10:00 `paused`, `b` 11:00–12:00 `completed` | completed 12:00 | the latest finish decides |
+| `a` 9:00–10:00 `completed`, `b` 11:00–12:00 `handed-over` | restarted | `b` was created after 10:00 |
+| `a` 9:00–10:00 `completed`, runs again 11:00–12:00, no new outcome | restarted | the record is of the 10:00 finish |
+| `a` 9:00–10:00 `handed-over`, `b` 10:00–11:00 `completed`, `a` runs again 12:00–13:00, no new outcome | restarted | `a` finished after 11:00 and does not say how |
+| `a` 9:00–12:00, no outcome, `b` 10:00–11:00 `completed` | running, then restarted | the same |
+| `a` 9:00–12:00 `handed-over`, `b` 10:00–11:00 `completed` | running, then completed 11:00 | `a` was only left open |
+| `a` 9:00–10:00 `completed`, `b` 9:00–11:00 failed | failed | the failure is later |
+| a worker of `a` failed at 11:00, `a` 9:00–12:00 `completed` | completed 12:00 | a worker decides nothing |
+| `a` 9:00–10:00, no outcome or `handed-over` only | no recorded outcome | nobody said how it ended |
+
+To correct sessions that finished before outcomes were recorded, find them with
+`portula org --all` and update each coordinator session of the project. Put the outcome on the
+one that finished **last**, and `handed-over` on the others: after the completion, a session
+without an outcome makes the project "restarted".
+
+```sh
+portula org update claude:first-session --project usage-billing --outcome handed-over
+portula org update codex:last-session --project usage-billing --outcome completed
+```
+
+Close a session that was left open when its project completed with `--outcome handed-over`
+too, or record that afterwards with `org update`; the project then stays completed. If the
+session did more work on the project, record how the project ended on it instead.
+
+Limits:
+
+- An outcome is what a coordinator said; portula does not check it. A wrong one stays until
+  someone records another.
+- A short session of the project that starts after its completion, even a helper, makes it
+  "restarted" until the project's outcome is recorded on that session too.
+- Two coordinator sessions of one project with different `project` values are two projects.
+
 ## Interactive view: `portula tui`
 
 `portula tui` runs in any terminal, and `Ctrl+] o` opens it beside a running coordinator
-(see [isolated tmux session](#isolated-tmux-session)). It shows two tables, each with a detail pane for the selected row and a
+(see [isolated tmux session](#isolated-tmux-session)). It shows three tables, each with a detail pane for the selected row and a
 status line with the state root, the open and total batons, any damaged batons,
 and the time of the last read. It reads the store and asks tmux for its sessions off
 the keyboard loop, one read at a time, so the view stays responsive; rows change in
@@ -540,22 +636,24 @@ columns up.
   else; the column is named `ZELLIJ` on Windows), `FOLDER` (the start folder), `SWAPS` (handoffs since the baton started),
   and `AGE`. The detail pane has the baton's state, role, start folder, tmux socket and
   session, attach command, and latest handoff.
+- **Completed projects**: one row per project, whatever the number of coordinator sessions it
+  had, newest completion first. See [completed projects](#completed-projects).
 
 | Key | Action |
 | --- | --- |
-| `v`, `Tab` | Switch between the org chart and the batons. |
-| `Enter` | Everything about the selected row, kept current while open: a node with its full ID, project, PID (and dead-PID warning when stale), ancestors, direct children, baton, and chronological fiber timeline (`seq`, timestamp, transition, `/proc` vs `env` provenance, conformance/anomaly, `step_wall_seconds`); a baton with its whole handoff log, oldest first. |
-| `Space` | Org chart: expand or collapse the selected node. |
-| `Right` | Org chart: expand a collapsed node, or go to the first child of an expanded one. |
-| `Left` | Org chart: collapse an expanded node, or go to the parent of a collapsed node or a leaf. |
-| `E` | Org chart: expand every node. |
-| `C` | Org chart: collapse back to the top-level projects, as at startup. |
-| `Shift+Left`, `Shift+Right` | Org chart: scroll sideways when the terminal is too narrow for every column. In the batons table, `Left` and `Right` do that. |
+| `v`, `Tab` | Switch between the org chart, the batons, and the completed projects. |
+| `Enter` | Everything about the selected row, kept current while open: a node with its full ID, project, PID (and dead-PID warning when stale), ancestors, direct children, baton, and chronological fiber timeline (`seq`, timestamp, transition, `/proc` vs `env` provenance, conformance/anomaly, `step_wall_seconds`); a baton with its whole handoff log, oldest first; a project with all its coordinator sessions and their outcomes. |
+| `Space` | Trees (the org chart and the completed projects): expand or collapse the selected node. |
+| `Right` | Trees: expand a collapsed node, or go to the first child of an expanded one. |
+| `Left` | Trees: collapse an expanded node, or go to the parent of a collapsed node or a leaf. |
+| `E` | Trees: expand every node. |
+| `C` | Trees: collapse back to the projects, as at startup. |
+| `Shift+Left`, `Shift+Right` | Trees: scroll sideways when the terminal is too narrow for every column. In the batons table, `Left` and `Right` do that. |
 | `[`, `]` | Scroll the detail pane up or down. |
-| `h` | Show or hide history: `done`, `failed`, and `released` nodes (plus `probe` fibers), and released batons. |
+| `h` | Show or hide history: `done`, `failed`, and `released` nodes (plus `probe` fibers), and released batons. The completed projects always include it. |
 | `P` | Show or hide stateless `probe` fibers (`[probes]` appears in the header while enabled). |
 | `b` | Filter by baton (its subtree, as `portula org --baton`). |
-| `p` | Filter the org chart by project (choices rebuilt from the current store snapshot; keeps matching nodes and their connecting ancestors, as `portula org --project`). |
+| `p` | Filter the org chart and the completed projects by project (choices rebuilt from the current store snapshot; keeps matching nodes and their connecting ancestors, as `portula org --project`). |
 | `f` | Filter by role; matching nodes of the org chart keep the ancestors that connect them. |
 | `o` | Filter by host. |
 | `m` | Preview the org chart as `portula org --format mobile` and `--format mermaid` print it for the current baton, project, and history filters, to read or copy into a chat. |
@@ -594,7 +692,7 @@ epic with a worker and a reviewer, `pj:beta` has one worker, and `pj:gamma` has 
   node, it is shown. `pj:gamma` becomes `▶1` with its first child. A node that you did not
   expand or collapse yourself follows the rule again when it gets another parent.
 - **What is kept:** the state of every node and the selected row stay through the periodic
-  read, a resize, a switch to the batons, and the filters and history, until you quit.
+  read, a resize, a switch to another view, and the filters and history, until you quit.
   Collapsing a node keeps the state of the nodes inside it.
 - **Selection:** when the selected row becomes hidden inside a collapsed node, the selection
   moves to that node. A filter that leaves the selected row out altogether moves it to a
@@ -609,6 +707,43 @@ waiting nodes inside collapsed ones, and the `m` preview and `portula org` still
 whole chart. A `!` in `STATE` belongs to its own row, so a collapsed node does not
 show that a node inside it has one; press `E` to look for them, or use
 `portula org events --violations` and `portula org audit`.
+
+### Completed projects
+
+The third view answers which projects are completed. It opens collapsed, with one row per
+project, whose columns are `STATE`, `PROJECT / NODE`, `FINISHED` (UTC), `TOOK` (from the
+project's first node to that finish), `LABEL` (of the session that decided it), and `ROLE`:
+
+```text
+STATE      PROJECT / NODE     FINISHED         TOOK LABEL
+completed  ▶33 retry-headers  2026-11-06 00:30 1d   retry-headers: keep Retry-After …
+completed  ▶34 usage-billing  2026-11-03 08:30 1d   usage-billing: ship usage-based …
+no outcome ▶17 theme-tokens   2026-11-26 08:30 23h  theme-tokens: one source for the…
+no outcome ▶25 audit-log      2026-11-17 16:30 1d   audit-log: append-only audit log
+—          ▶3 (no project)    —                —    —
+```
+
+- **What is listed:** first the completed projects, newest first. Then the finished ones
+  whose ending nobody recorded, marked `no outcome`, newest first. Last, in one group, the
+  finished nodes without a project, with the ancestors that connect them, which may still run.
+  Projects that are running, stopped, paused, failed, or restarted are not listed; the org
+  chart has them, with `h` for finished ones.
+  [How a project's ending is recorded](#how-a-projects-ending-is-recorded) has the rules.
+- **Folding** works as [above](#expanding-and-collapsing-the-tree), with one difference: here
+  each project is a root, and the projects are what starts collapsed, and so do the
+  coordinator sessions in the group without a project. `▶33` counts every
+  coordinator, epic, worker, and reviewer of the project. The two trees keep their expanded
+  nodes and their selected row separately.
+- **Header:** the number of completed projects and of running ones, among those that have a
+  node that passes the filters. `(+2 untagged)` after it counts running project coordinators
+  without a project, whose projects cannot be told apart.
+- **Filters** by baton, project, role, and host choose rows as in the org chart. They never
+  change a state: with a baton filter, a project that runs under another baton is still not
+  completed.
+- The detail pane of a project names the session that decided it, and for a project without an
+  outcome, the command that records one.
+- In a terminal narrower than 80 columns, `FINISHED` has the date alone, and `ROLE` may need
+  `Shift+Right`.
 
 Without Textual (for example after `pip install --no-deps portula`), `portula tui`
 prints what is missing, names `portula org` as the scriptable view, and exits `2`.

@@ -39,6 +39,8 @@ HANDOFF_TRIGGERS: tuple[str, ...] = ("start", "manual", "low-credit", "attach-ov
 # What may move an open baton to another host: its holder, or the supervisor of a holder without quota.
 TRANSFER_TRIGGERS: tuple[str, ...] = ("manual", "low-credit", "quota-exhausted")
 ORG_NODE_STATUSES: tuple[str, ...] = ("active", "waiting", "done", "failed", "released")
+# How the work of a finished coordinator node ended; `done` alone does not tell these apart.
+ORG_OUTCOMES: tuple[str, ...] = ("completed", "stopped", "paused", "handed-over")
 ORG_NODE_SOURCES: tuple[str, ...] = ("baton", "hook", "cli")
 ORG_FORMATS: tuple[str, ...] = ("tree", "mobile", "markdown", "mermaid", "json")
 FIBER_KINDS: tuple[str, ...] = ("baton", "delegated", "probe")
@@ -200,6 +202,17 @@ def normalize_org_status(value: object, *, field: str = "status") -> str:
     if normalized not in ORG_NODE_STATUSES:
         choices = ", ".join(ORG_NODE_STATUSES)
         raise PortulaError(f"{field}: invalid status {value!r} (expected one of: {choices})")
+    return normalized
+
+
+def normalize_org_outcome(value: object, *, field: str = "--outcome") -> str:
+    """Validate how the work of a finished org node ended."""
+    if not isinstance(value, str):
+        raise PortulaError(f"{field}: expected a string outcome")
+    normalized = value.strip().lower()
+    if normalized not in ORG_OUTCOMES:
+        choices = ", ".join(ORG_OUTCOMES)
+        raise PortulaError(f"{field}: invalid outcome {value!r} (expected one of: {choices})")
     return normalized
 
 

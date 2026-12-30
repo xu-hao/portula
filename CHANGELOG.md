@@ -39,6 +39,23 @@
 
 ### Added
 
+- Add a view of the completed projects to `portula tui`, the third one that `v` and `Tab`
+  reach: one row per project, whatever the number of its coordinator sessions, newest
+  completion first, with its finish, duration, final label, and hidden node count, and the
+  same folding and filters as the org chart. The header counts the completed and the running
+  projects. Finished projects without a recorded outcome are marked `no outcome`, and finished
+  nodes without a project are grouped apart. How a project ended is now recorded instead of
+  only told in the label: `portula org done --outcome {completed,stopped,paused,handed-over}`
+  records it on the named node, and `portula org update --outcome` on a node that has already
+  finished, without changing its finish time, so that older projects can be corrected. Running,
+  stopped, paused, failed, handed-over, and restarted projects are never shown as completed; a
+  coordinator session that ends after the completion without an outcome counts as a restart.
+  Outcomes are in a new table, `org_outcomes`, which an older installed `portula` ignores; a
+  restart or a new finish voids them, whichever version wrote it. The JSON formats of
+  `portula org` gain `outcome` on each node; the text formats are unchanged. The
+  `portfolio-coordinator` skill records the outcome at completion, stop, pause, and handover
+  (#95).
+
 - Fail over from the pane when the active host has no quota left. While a host runs,
   the `portula coord` loop looks at the quota every `quota_check_seconds` (default 60)
   through the live refresh, beside its 0.5-second read of the baton. When the host is

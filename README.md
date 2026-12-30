@@ -87,8 +87,8 @@ Open or close the live org chart in a right-hand split pane with `Ctrl+] o`
 `Ctrl+] d`, return with `portula attach [--name NAME]`, inspect every baton with
 `portula status`, and view or close the coordinator and worker hierarchy with `portula org`
 (including `portula org --format mobile` / `markdown` / `mermaid` inside a remote chat
-session and `portula org done <node_id> --recursive` for whole project subtrees).
-`portula tui` shows the same hierarchy and the batons live in a terminal. With a quota
+session and `portula org done <node_id> --recursive --outcome completed` for whole project subtrees).
+`portula tui` shows the same hierarchy, the batons, and the completed projects live in a terminal. With a quota
 command available, `portula handoff --check` and `portula handoff --auto` decide from host
 headroom, hysteresis, and cooldown.
 
