@@ -16,6 +16,16 @@
   `owner/repo#N` references and raw paths. `docs/detached-coordinators.md` explains the
   design and its limits (#74).
 
+- Open the org chart of `portula tui` on the top-level projects, collapsed, with `▶` and
+  the number of nodes each one hides (`▼` marks an expanded node). `Space` expands or
+  collapses the selected node, `Right` expands it or goes to its first child, `Left`
+  collapses it or goes to its parent, `E` expands every node, and `C` returns to the
+  top-level projects. The state and the selected row stay through periodic reads,
+  filters, and resizes. `Left` and `Right` no longer scroll a narrow org chart sideways:
+  use `Shift+Left` and `Shift+Right` there; the batons table is unchanged. Rows that
+  bring up the vertical scrollbar no longer make the table 2 columns too wide until the
+  next read (#73).
+
 - Show the live org chart (`portula tui`, falling back to `portula org` without Textual)
   in a right-hand tmux split pane (`~45%` width, keeping focus in the coordinator chat
   pane) instead of a floating `display-popup`. `Ctrl+] o` toggles the tagged
