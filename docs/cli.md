@@ -492,6 +492,8 @@ columns up.
   ID, role, status, source (`baton`, `hook`, or `cli`), project, baton, generation, PID,
   host, session, agent, label, timestamps, full parent ID, child count, and compact
   ancestor lineage, plus the `portula attach --name NAME` command for an open baton.
+  It opens on the top-level projects: see
+  [expanding and collapsing the tree](#expanding-and-collapsing-the-tree).
 - **Batons**: one row per baton. Columns: `STATE` (`active`, `pending_launch`,
   `released`, or `damaged`), `BATON`, `ROLE`, `PARENT`, `HOST`, `GEN`, `TMUX` (`alive`,
   `dead`, `absent`, or `—` when tmux cannot tell or the session belongs to something
@@ -503,6 +505,12 @@ columns up.
 | --- | --- |
 | `v`, `Tab` | Switch between the org chart and the batons. |
 | `Enter` | Everything about the selected row, kept current while open: a node with its full ID, project, PID (and dead-PID warning when stale), ancestors, direct children, baton, and chronological fiber timeline (`seq`, timestamp, transition, `/proc` vs `env` provenance, conformance/anomaly, `step_wall_seconds`); a baton with its whole handoff log, oldest first. |
+| `Space` | Org chart: expand or collapse the selected node. |
+| `Right` | Org chart: expand a collapsed node, or go to the first child of an expanded one. |
+| `Left` | Org chart: collapse an expanded node, or go to the parent of a collapsed node or a leaf. |
+| `E` | Org chart: expand every node. |
+| `C` | Org chart: collapse back to the top-level projects, as at startup. |
+| `Shift+Left`, `Shift+Right` | Org chart: scroll sideways when the terminal is too narrow for every column. In the batons table, `Left` and `Right` do that. |
 | `[`, `]` | Scroll the detail pane up or down. |
 | `h` | Show or hide history: `done`, `failed`, and `released` nodes (plus `probe` fibers), and released batons. |
 | `P` | Show or hide stateless `probe` fibers (`[probes]` appears in the header while enabled). |
@@ -518,6 +526,47 @@ columns up.
 In a filter picker, type to narrow the choices, press `Tab` to reach the list, `Enter`
 to apply, and `Esc` to keep the current filter; typing `all` reaches the first entry,
 which lifts the filter.
+
+### Expanding and collapsing the tree
+
+The org chart opens as an overview: which projects exist, and how much runs below each.
+In `NODE`, `▼` marks a node whose children are shown, and `▶` a collapsed node, followed by
+the number of nodes it hides at every level below it. A leaf, which has no children in the
+view, has no marker. For example, a portfolio baton has three projects; `pj:alpha` has one
+epic with a worker and a reviewer, `pj:beta` has one worker, and `pj:gamma` has nothing yet:
+
+```text
+▼ baton:portfolio
+├─ ▶3 pj:alpha        3 = the epic + its worker + its reviewer
+├─ ▶1 pj:beta
+└─ pj:gamma
+```
+
+- **Startup rule:** a node starts collapsed if it is directly below a root of the view (a
+  top-level project), and expanded at every other depth, whatever its role. Expanding
+  `pj:alpha` therefore shows its whole subtree at once. A root is a node without a parent
+  in the view, so with `--baton NAME` it is that baton, and the nodes directly below it
+  start collapsed.
+- **New nodes** follow the same rule when they first appear. A new project is collapsed. A
+  new worker below `pj:alpha` stays hidden, and `▶3` becomes `▶4`; below an expanded
+  node, it is shown. `pj:gamma` becomes `▶1` with its first child. A node that you did not
+  expand or collapse yourself follows the rule again when it gets another parent.
+- **What is kept:** the state of every node and the selected row stay through the periodic
+  read, a resize, a switch to the batons, and the filters and history, until you quit.
+  Collapsing a node keeps the state of the nodes inside it.
+- **Selection:** when the selected row becomes hidden inside a collapsed node, the selection
+  moves to that node. A filter that leaves the selected row out altogether moves it to a
+  remaining row, and lifting the filter does not move it back.
+- **Filters do not expand anything.** A match inside a collapsed node is counted there, and
+  the count covers only the nodes that pass the filters: with the role filter on
+  `reviewer`, `pj:alpha` shows `▶2` (the reviewer and the epic that connects it). Press
+  `E` to see the matches.
+
+Collapsing changes only which rows this table shows. The header still counts the active and
+waiting nodes inside collapsed ones, and the `m` preview and `portula org` still print the
+whole chart. A `!` in `STATE` belongs to its own row, so a collapsed node does not
+show that a node inside it has one; press `E` to look for them, or use
+`portula org events --violations` and `portula org audit`.
 
 Without Textual (for example after `pip install --no-deps portula`), `portula tui`
 prints what is missing, names `portula org` as the scriptable view, and exits `2`.
