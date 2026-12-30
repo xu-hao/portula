@@ -5,8 +5,10 @@ figures, and when the host that runs the coordinator has no quota left. It is fo
 who have not worked with provider rate limits. The settings and the command reference are in
 [CLI, state, and hooks](cli.md), under "Live refresh and hard exhaustion".
 
-Both rules are implemented and tested. No `portula` command calls them yet: they are the
-inputs of a supervisor that moves the baton, which this version does not have.
+Both rules are implemented and tested. The pane loop of `portula coord` calls them while a
+host runs and moves the baton away from a host that has nothing left;
+[the baton protocol](baton-protocol.md#failing-over-when-the-holder-has-no-quota-left)
+explains that failover.
 
 ## Objective and tradeoffs
 
@@ -221,7 +223,8 @@ process that stays behind cannot keep the call waiting.
 | Probe exits with an error | `skipped`, snapshot read again | `probe_failed` |
 | Probe exceeds its time | `skipped`, snapshot read again | `probe_timeout` |
 | Second read fails | `skipped`, first snapshot returned | `snapshot_reread_failed`, or the probe's reason |
-| `agr` absent, or a Windows batch file whose path `cmd.exe` would alter (`detail` says which); no `quota_cmd` | `skipped`, no snapshot | `agr_not_found` |
+| `agr` absent; no `quota_cmd` | `skipped`, no snapshot | `agr_not_found` |
+| `agr` is a Windows batch file whose path `cmd.exe` would alter; no `quota_cmd` | `skipped`, no snapshot | `agr_refused` |
 | `quota_cmd = []` | `skipped`, no snapshot | `quota_disabled` |
 
 The first snapshot command failing is an error, as it is for `handoff --check`: there is then

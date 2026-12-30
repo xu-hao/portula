@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import supervise, win32
+from . import failover, supervise, win32
 from .config import Config, repository_state_dir
 from .files import refuse_symlink
 from .mux import (
@@ -1013,6 +1013,7 @@ def _run_host(
     env: Mapping[str, str],
     config: Config,
     should_stop: Callable[[], bool] | None = None,
+    grace: Callable[[], float] | None = None,
 ) -> tuple[supervise.HostRun, float]:
     """Run the host in the foreground under supervision; return how it ended and how long it ran."""
     started = time.monotonic()
@@ -1021,10 +1022,29 @@ def _run_host(
             run_argv, cwd=cwd, env=env, should_stop=should_stop,
             grace_seconds=config.coord.handoff_grace_seconds,
             terminate_seconds=config.coord.handoff_terminate_seconds,
+            grace=grace,
         )
     except OSError as exc:
         raise PortulaError(f"attach: failed to execute {attach_name!r}: {exc}") from exc
     return run, time.monotonic() - started
+
+
+def _stopped_for(
+    run: supervise.HostRun, watch: failover.FailoverWatch | None, store: BatonStore, name: str, generation: int
+) -> str | None:
+    """Why the host attached under *generation* had to go, or ``None`` if it left with the baton its own.
+
+    A host that was failed over is reported as that even if it left by itself before it was ended.
+    """
+    if watch is not None and watch.failed_over(generation):
+        return failover.TRIGGER
+    if run.ended != supervise.ENDED_SUPERVISOR:
+        return None
+    try:
+        current = store.get_baton(name)
+    except (PortulaError, sqlite3.Error, OSError):
+        return "handoff"
+    return "released" if current is None or current["status"] == "released" else "handoff"
 
 
 def run_coord_loop(
@@ -1044,6 +1064,27 @@ def run_coord_loop(
     attachments: list[dict[str, object]] = []
     exited_reason = "exited"
     repo = repo_label(config)
+
+    def show_note(holder: Mapping[str, object], note: str | None) -> None:
+        if tmux_target is not None:
+            with contextlib.suppress(PortulaError):  # best-effort, as at every launch
+                tmux_set_status(tmux_target, repo=repo, baton=holder, env=env, note=note)
+
+    # A single attachment (`--no-loop`) has no successor, so nothing watches its host's quota.
+    watch = (
+        failover.FailoverWatch(
+            store=store, config=config, name=norm_name, env=env, now=now,
+            launch_mode=select_mux_backend().name, notify=show_note,
+            unstartable=lambda: _unstartable_hosts(env),
+        )
+        if loop
+        else None
+    )
+
+    def host_ended(run: supervise.HostRun, generation: int) -> str | None:
+        if watch is not None:
+            watch.flush(status_stream)  # what it had to say while the host owned the screen
+        return _stopped_for(run, watch, store, norm_name, generation)
 
     for _ in range(max_switches + 1):
         baton = store.get_baton(norm_name)
@@ -1127,12 +1168,23 @@ def run_coord_loop(
             status_stream.flush()
 
         # The periodic supervisor hook: asked about every `supervise.SUPERVISOR_POLL_SECONDS` while a
-        # host runs. Whatever moves the baton makes it answer yes, and the host is then ended.
+        # host runs. Whatever moves the baton makes it answer yes, and the host is then ended. The
+        # watch may move it here itself, for a host without quota; it never waits for the quota command.
         # A single attachment (`--no-loop`) has no successor to make room for, and is left alone.
-        def should_stop(generation: int = attached_gen) -> bool:
+        def should_stop(
+            generation: int = attached_gen, holder: Mapping[str, object] = baton, folder: Path = cwd
+        ) -> bool:
+            if watch is not None:
+                watch.poll(holder, cwd=folder)
             return _baton_left(store, norm_name, generation)
 
-        supervised = {"config": config, "should_stop": should_stop if loop else None}
+        # A host that was failed over has no answer to finish: it is asked to leave at once.
+        def grace(generation: int = attached_gen) -> float:
+            if watch is not None and watch.failed_over(generation):
+                return 0.0
+            return config.coord.handoff_grace_seconds
+
+        supervised = {"config": config, "should_stop": should_stop if loop else None, "grace": grace}
         run, seconds = _run_host(
             [exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env, **supervised
         )
@@ -1146,6 +1198,7 @@ def run_coord_loop(
                 "argv": attach_argv,
                 "returncode": returncode,
                 "ended": run.ended,
+                "stopped_for": host_ended(run, attached_gen),
             }
         )
         # A handoff or release may have landed while the resume failed: then the loop follows the baton.
@@ -1187,6 +1240,7 @@ def run_coord_loop(
                     "argv": attach_argv,
                     "returncode": returncode,
                     "ended": run.ended,
+                    "stopped_for": host_ended(run, attached_gen),
                 }
             )
             if host == "claude" and not _conversation_gone(host, returncode, seconds):
@@ -1241,6 +1295,7 @@ def run_coord_loop(
         "exited_reason": exited_reason,
         "baton": final_baton,
         "attach_hint": attach_hint,
+        "supervisor": {"log": watch.log if watch is not None else []},
     }
 
 

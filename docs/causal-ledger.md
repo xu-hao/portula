@@ -393,7 +393,7 @@ across a `baton.override` (`ovr`) that moves from `claude` tier 0 (50.0 s) to
 `codex` tier 1 (20.0 s).
 
 Let $H_{\text{total}}$ be the total number of scoped `coordinator_handoffs` rows (which
-include `start`, `manual`, `low-credit`, and `attach-override`) and $H_{\text{low-credit}}$
+include `start`, `manual`, `low-credit`, `quota-exhausted`, and `attach-override`) and $H_{\text{low-credit}}$
 be the count with `trigger = 'low-credit'`:
 
 $$

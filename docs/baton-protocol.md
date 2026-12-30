@@ -265,6 +265,234 @@ no shell that could resume it. A host that is stopped for reading a keyboard tha
 supervisor does not own either (a loop started in the background of a shell) stays
 stopped, as any background job does, until the supervisor ends it.
 
+## Failing over when the holder has no quota left
+
+Everything above needs the holder's help: it runs `portula handoff`, and the pane then
+ends it. A host at a hard limit cannot help. Its provider refuses every request, so it
+cannot run a command, write a handoff note, or even say that it is stuck. The supervisor
+therefore looks at the hosts' quota itself and, when the holder has none left, moves the
+baton without it. This is a **failover**: a switch to a standby that the failed part does
+not take part in.
+
+**Objective:** make the time that a baton stays with a host that can do nothing, in
+seconds, as short as possible, without ever moving a baton whose holder could still hand
+it off itself, and without ever recording a second holder.
+
+**What it gives up:**
+
+- The old conversation. The successor starts a new one from a **recovery prompt** that
+  portula writes from its store. Nothing of what the old host knew and had not yet
+  written to a ticket reaches it.
+- Speed of detection. Quota is asked once per **check interval**, 60 seconds by default,
+  so an exhausted host sits in the pane for about that long before anything happens.
+- A second switch. After one failover the next waits for the **minimum interval**, 1800
+  seconds by default, even if the successor is exhausted too.
+- The grace window. A host that was failed over is asked to leave at once: it has no
+  answer to finish.
+
+**Assumptions:**
+
+8. The usage snapshot is right about the holder.
+   [How portula decides that a host has nothing left](quota-exhaustion.md) lists what
+   that takes.
+9. A pending owner approval is recorded as an org node in `waiting` status under the baton.
+10. The tickets, with the org chart and the ledger in the store, are enough to go on.
+11. A host with quota whose program is on `PATH` can take the work.
+
+### Terms
+
+| Term | Plain meaning | Number to show |
+| --- | --- | --- |
+| Hard exhaustion | The host can do nothing now: a `session_5h` or `weekly_7d` window at 100% that has not reset, or `rate_limited` | 99% used is not exhaustion |
+| Eligible target | Another host that is enabled, not refused, and has at least `min_target_headroom_pct` left | 25: a host at 75% used qualifies, one at 76% does not |
+| Check interval | How long the supervisor waits after one look at the quota before the next, `quota_check_seconds` | 60 s |
+| Minimum interval | How long after one failover of a baton the next may happen, `failover_min_interval_seconds` | 1800 s |
+| Trigger | The word in the handoff log that says why a baton moved | `quota-exhausted`, next to `manual` and `low-credit` |
+| Waiting node | An org node under the baton in `waiting` status: it waits for an answer, usually the owner's | 1 is enough to pause the failover |
+| Recovery prompt | The first message of the successor, written from the store | At most 8000 characters |
+
+### From the smallest case to the rule
+
+Take a baton on Antigravity at generation 1, with Codex idle. The supervisor reads the
+snapshot: Antigravity's 5-hour window is at 100%, Codex's fullest window is at 20%. The
+simplest rule is "holder at 100%, so move the baton to Codex". Each of the following
+conditions is there because that rule goes wrong without it.
+
+1. **Only hard exhaustion.** At 99% used the holder has 1% left and can still run
+   `portula handoff --auto`, which acts at 10% left and writes its notes to the tickets
+   first. Moving the baton from outside at 99% would throw those notes away. Unknown usage
+   is not exhaustion either: a host that reports nothing would otherwise be ended on no
+   evidence.
+2. **A target with room.** Codex must be an eligible target. Without
+   `min_target_headroom_pct` a target at 99% used would qualify, and the baton would move
+   to a host that stops within minutes. The targets are tried in `host_priority` order,
+   and one whose program is not on `PATH`, or is only a batch file on Windows, is passed
+   over, because a successor that cannot start would close the pane.
+3. **No waiting node.** If a node under the baton waits for the owner's approval, the
+   question and its context are in the old conversation. A successor would start without
+   them, so the failover pauses until no node waits. The status bar names the node.
+4. **The generation the host was attached under.** The supervisor writes with
+   compare-and-swap, as every caller does. If the holder's own handoff, or a release,
+   reached the store first, the supervisor's write expects generation 1, finds 2, and is
+   refused. It then follows the baton like after any handoff. Without the check both
+   moves would apply and the baton would end at generation 3, on a host that the holder
+   did not choose.
+5. **Not twice in a row.** Suppose the snapshot is wrong about two hosts: each looks
+   usable while it idles and exhausted once it holds the baton. Every check would move
+   the baton back. The minimum interval bounds that:
+
+   | Minimum interval in seconds | Check interval in seconds | Most failovers in the hour after one |
+   | --- | --- | --- |
+   | 1800 | 60 | 2 |
+   | 0 | 60 | 60 |
+   | 3600 | 60 | 1 |
+
+   The time of the last failover is read from the handoff log, so a pane that was closed
+   and attached again does not forget it.
+6. **Off the poll.** Reading the snapshot can start a usage probe, and one refresh can
+   take 30 + 60 + 4 + 30 = 124 seconds with the default timeouts. Inside the 0.5-second
+   poll of the baton it would delay the next poll by as much, and a handoff made meanwhile
+   would be followed 124 seconds late. The refresh therefore runs on a thread of its own.
+   The poll only starts it and, at a later poll, takes its result.
+7. **For the holder it was started for.** A refresh that runs for two minutes can end
+   under another holder. Say that it starts for Antigravity at generation 1, a handoff
+   moves the baton to Codex at generation 2, and the refresh then ends. Deciding about
+   Codex from it would act on a question that was asked about Antigravity, in the pane
+   of a host that has run for seconds. Each refresh is therefore marked with the baton,
+   the host and the generation that it started for, and a result under another holder is
+   dropped unread: nothing is logged, shown, or moved, and the next poll starts a refresh
+   for Codex. A note in the status bar and a reason that was held back belong to one
+   holder in the same way, and are said again when a host gets the baton back. Only the
+   last snapshot and the time of the last probe go on to the next holder. They are
+   readings of every host's usage, which the next refresh needs in order to date a
+   reset, and no decision is taken from them without a snapshot read for the new holder.
+
+The supervisor's decision, for a baton held by Antigravity (`agy`). A percentage is the
+used share of the host's fullest window, and "—" in the last column but one means that
+no node waits and no failover has happened yet:
+
+| Holder | Claude | Codex | Store | Decision |
+| --- | --- | --- | --- | --- |
+| 100% of `session_5h` | 20% | 20% | — | failover to claude |
+| 100% of `weekly_7d` | 100% of `weekly_7d` | 20% | — | failover to codex |
+| rate-limited | 20% | 20% | — | failover to claude |
+| 100% of `session_5h` | 75% | 20% | — | failover to claude |
+| 100% of `session_5h` | 76% | 20% | — | failover to codex |
+| 100% of `session_5h` | not installed | 20% | — | failover to codex |
+| 99% of `session_5h` | 20% | 20% | — | none |
+| usage unknown | 20% | 20% | — | none |
+| 100% of a window that has reset | 20% | 20% | — | none |
+| 100% of `session_5h` | 76% | rate-limited | — | no-target |
+| 100% of `session_5h` | 20% | 20% | a node under the baton is waiting | paused |
+| 100% of `session_5h` | 20% | 20% | last failover 1799 s ago | held |
+| 100% of `session_5h` | 20% | 20% | last failover 1800 s ago | failover to claude |
+
+The order of the checks is the order of the list: not exhausted, a waiting node, no
+target, the minimum interval. Only `failover` changes the store. The other three results
+are shown in the status bar until the holder is no longer exhausted, and each is said
+once in the pane's log for each time that a host holds the baton.
+
+### How long the baton stays on an exhausted host
+
+The two settings live under `[coord]`:
+
+| Setting | Default | Lowest | Highest |
+| --- | --- | --- | --- |
+| `quota_check_seconds` | 60 | 1 | 86400 |
+| `failover_min_interval_seconds` | 1800 | 0 | 86400 |
+
+Once the snapshot shows the exhaustion, the successor starts after at most one check
+interval, one refresh, two polls (one starts the refresh and a later one takes its
+result), and the termination bound. There is no grace window in the sum.
+
+| Failover settings | Check | Refresh | Polls | Termination | Longest time to end the holder |
+| --- | --- | --- | --- | --- | --- |
+| defaults | 60 | 124 | 1 | 5 | 190 |
+| defaults, no probe needed | 60 | 30 | 1 | 5 | 96 |
+| lowest | 1 | 124 | 1 | 0.1 | 126.1 |
+| defaults, a refresh was running when the baton changed hands | 0 | 248 | 1.5 | 5 | 254.5 |
+
+The last row is a holder that gets the baton while a refresh for the holder before is
+still running. Only one quota command runs at a time, so that refresh is not abandoned:
+it runs to its end, a poll drops its result, the next poll starts a refresh for the new
+holder, and a third takes that result. A holder that arrives exhausted can therefore
+wait for two refreshes and three polls, 124 + 124 + 1.5 + 5 = 254.5 seconds, and for no
+check interval, because the refresh that was dropped had already waited for it.
+
+The refresh column is its worst case. With a probe that is 30 + 60 + 4 + 30 = 124
+seconds, for a probe that hangs with the default `quota_probe_timeout_seconds`. A refresh
+that needs no probe is one read of the snapshot, which is ended after 30 seconds. A read
+usually returns within a second, and the holder is then ended about 66 seconds after the
+snapshot first shows the exhaustion. The snapshot itself may be up to
+`quota_stale_after_seconds` (600) old before a probe renews it, which the
+[quota report](quota-exhaustion.md) accounts for. Waiting for a person to notice has no
+bound at all.
+
+### The recovery prompt
+
+The successor gets one prompt, written from three things in the store that are read in a
+single transaction: the baton's row, the live nodes under the baton, and the baton's
+latest ledger events. It holds no time of its own and nothing from the usage snapshot, so
+**the same store gives the same text, byte for byte**. It is plain text. References,
+labels and paths are copied as they were recorded: never turned into links, never
+shortened, and with every space and tab kept, so that the successor can paste a path
+into `cd`. Only a character that would end the line is taken out, and the prompt then
+says so below the path. For a baton `portfolio` that moves from Antigravity to Codex with
+one project under it:
+
+```text
+You now hold portula baton portfolio (role portfolio-coordinator, generation 2) on codex.
+The holder before you, agy (generation 1), ran out of quota and could not hand off, so portula coord moved the baton itself (trigger quota-exhausted). It left no handoff notes for this switch.
+
+First reconcile live tracker state: read the owning tickets and their latest comments, and check every node below against its own ticket or run folder, before you start, repeat or stop anything. Trust the trackers over this summary, which holds only what the portula store recorded. Then go on with the baton's work under the rules of its role.
+
+Baton
+- name: portfolio
+- role: portfolio-coordinator
+- generation: 2 (was 1)
+- host: codex (was agy)
+- start folder: /work/shop
+- previous session: agy:conv-7
+
+Nodes under this baton that are active or waiting (1):
+- billing | project-coordinator | active | codex | project=billing | parent=baton:portfolio | billing: example/shop#12 retry headers
+
+Latest ledger events of this baton (2):
+- #1 2026-12-15T09:00:00Z baton.start trigger=start node=baton:portfolio status=active host=agy
+- #2 2026-12-15T09:05:00Z fiber.fork trigger=cli.org_register node=billing status=active host=codex
+
+The complete, live views:
+  portula org --baton portfolio
+  portula org events --baton portfolio
+```
+
+The size is bounded, because the prompt is one argument of the successor's command line:
+
+| Limit of the recovery prompt | Value |
+| --- | --- |
+| characters | 8000 |
+| nodes listed | 40 |
+| ledger events listed | 12 |
+| characters of the listed events | 2000 |
+
+The bound is kept by leaving out whole lines, never by cutting one, because half a path
+or half a ticket reference is worse than none. The room is given out in this order:
+
+1. The baton's own lines. A start folder that does not fit is replaced by one line that
+   gives its length and the command that prints it. A folder of 9000 characters gives
+   `- start folder: too long to print here (9000 characters); portula status --json prints it`.
+2. The latest events, newest first, in at most 2000 characters, so that the longest
+   events still leave room for the nodes.
+3. The nodes, oldest first, until the next one would not fit. The heading then says how
+   many there are and how many are shown. Put 60 workers with labels of 217 characters
+   below the project above, and the heading reads
+   `Nodes under this baton that are active or waiting (61, the first 20 shown):`. When
+   not even the first one fits, the heading says `none shown for lack of room`.
+
+The two commands at the end print everything. The store itself takes no label of more
+than 512 characters and no node ID of more than 576, so one node line is at most about
+1900 characters long.
+
 ## Scenarios
 
 | Scenario | What happens |
@@ -281,6 +509,19 @@ stopped, as any background job does, until the supervisor ends it.
 | A released baton is started again | The generation keeps growing, so an old writer still conflicts. |
 | **Must not act:** a delegated session is resumed in the pane | It keeps its own role, and the baton and its row do not change. |
 | **Must not act:** a helper starts below a coordinator | It gets a node in the org chart and never the baton. |
+| The holder runs out of quota | At the next check the supervisor moves the baton to the first eligible target with the trigger `quota-exhausted`, ends the old host without a grace window, and launches the successor with the recovery prompt. Generation 1 becomes 2. |
+| The holder's window resets before anything moved | The next check finds it not exhausted. The note leaves the status bar and nothing else changes. |
+| The first check of a pane | Its refresh starts at the first poll, half a second after the host starts, with no earlier snapshot. A host that is already exhausted is failed over as soon as the result is in. |
+| **Must not act:** the holder is low but not empty | 1% left is not exhaustion. Leaving early stays the holder's job, with `portula handoff --auto`. |
+| **Must not act:** a node under the baton is `waiting` | The failover pauses, the status bar names the node, and the next check after it stops waiting goes on. |
+| **Must not act:** no other host is eligible | The baton stays. It is said once, and every check asks again. |
+| **Must not act:** a handoff or release is in flight | The supervisor's write is refused with a generation conflict, or finds the baton released. It follows the baton and never moves it a second time. |
+| **Must not act:** the last failover is less than the minimum interval ago | The baton stays with the exhausted successor until the interval is over. A new pane of the same baton reads the time of the last failover from the handoff log and waits as well. |
+| **Must not act:** a refresh that was started for the holder before ends under the next one | Its result is dropped unread. Nothing is logged, shown, or moved, and the next poll starts a refresh for the new holder. |
+| A host gets the baton back, still exhausted and still without a target | The reason is shown in the status bar and said in the log again: both belong to one holding of the baton. |
+| **Must not act:** no `agr` and no `quota_cmd`, `quota_cmd = []`, or a quota command that fails | The check is skipped, which is said once. The session runs as if the check did not exist, and the next check tries again. |
+| **Must not act:** the holder is not in the snapshot, or its usage is unknown | Unknown is never exhaustion. |
+| **Must not act:** `portula attach --no-loop` | A single attachment has no successor, so its quota is not even asked. |
 
 ## Limits
 
@@ -297,6 +538,15 @@ stopped, as any background job does, until the supervisor ends it.
 | The grace window is long enough | A host that needs more than 5 seconds loses the end of its answer. | `handoff_grace_seconds`, up to 60. The state is on the tickets, not in the answer. |
 | A terminal on Linux or macOS | Windows has no process groups or sessions, and no signal that asks one console program to leave. After the grace window the host and every live process below it are ended at once; the termination bound is not used, and the console mode is not restored. A detached worker survives only if the process that started it has exited, which breaks the chain of parents. | Only the [verified process tree](win32-process.md) is ended, never a process that reused a PID. |
 
+| The snapshot is right about the holder | A snapshot that wrongly shows 100% ends a host that was working, in the middle of its turn. One that wrongly shows room, or nothing, leaves an exhausted host in the pane. | The first: one wrong move per minimum interval, 1800 seconds. The second: nothing automatic; `portula handoff --to HOST` from a plain terminal moves the baton. |
+| Approvals are recorded as `waiting` nodes | An approval that was only asked in the chat does not pause the failover, and the successor does not know of it. A node stays `waiting` until its coordinator sets it back, and an exhausted holder cannot do that: the pause then lasts until a person acts. | The prompt tells the successor to reconcile the tickets first, and an approval is asked again. Nothing ends the pause by itself. The status bar names the node; `portula org update NODE --status active` ends the pause, and `portula handoff --to HOST` from a plain terminal moves the baton at once. |
+| The store and the tickets are enough | What the old host knew and had not written down is lost. A node listed as active may be a native subagent that ended with the old host. | Nothing restores it. The prompt says so and sends the successor to the tickets. |
+| The target can work | The check sees quota and a program on `PATH`, not a login. A successor that exits at once ends the loop, and the pane closes with the baton on the new host. | `portula attach` starts it again; the handoff log shows the move and its reason. |
+| The successor has quota | A successor that is exhausted too keeps the baton until the minimum interval is over. | `failover_min_interval_seconds`, 0 to 86400. `0` removes the wait and with it the bound on back-and-forth moves. |
+| A refresh ends before the next holder needs one | A refresh that is still running when the baton changes hands is finished first and then dropped, which delays the first check of the new holder by up to one refresh. | 124 seconds with the default timeouts: 254.5 seconds in all, against 190. |
+| The quota command ends | A refresh still running when the pane closes is not ended by portula. The pane does not wait for it. | The snapshot command and the probe have their own timeouts while the loop runs: 124 seconds for one refresh. |
+| Somebody reads the log | What the supervisor has to say is held back while a host owns the screen and written when that host has left. If the pane closes then, the lines go with it. | The reasons for a pause are in the status bar while they last, and a failover with its reason is in the handoff log and the ledger. |
+
 The protocol limits who is *recorded* as holder. Inside the pane the supervisor ends an old
 holder within the bounds above. It cannot stop one that runs elsewhere, such as a host
 started by hand outside `portula coord`.
@@ -305,4 +555,7 @@ started by hand outside `portula coord`.
 
 `python -m pytest tests/test_baton_protocol_report.py` runs the implementation and compares
 it with the tables of writers, callers, new batons, helper roles, bounds, longest times, and
-endings above. The endings are measured on real child processes.
+endings above. The endings are measured on real child processes. For the failover it
+recomputes the decisions, the failovers per hour, the settings, the longest times, the
+limits of the recovery prompt and the prompt printed above, from the same functions that
+the supervisor calls.

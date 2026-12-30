@@ -228,6 +228,8 @@ def fetch_usage_snapshot(
             argv,
             cwd=cwd,
             env=run_env,
+            # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -467,7 +469,12 @@ def refresh_usage_snapshot(
         try:
             agr = resolve_quota_cmd(coord, env=env_map)[0]  # the probe runs the same program
         except PortulaError as exc:
-            missing = "agr_not_found" if coord.quota_cmd is None else "quota_disabled"
+            if coord.quota_cmd is not None:
+                missing = "quota_disabled"
+            elif find_executable(DEFAULT_QUOTA_CMD[0], path=env_map.get("PATH")) is None:
+                missing = "agr_not_found"
+            else:
+                missing = "agr_refused"  # found, but a batch file that cmd.exe would not run as written
             return result(None, "skipped", missing, str(exc))
 
     def read(earlier: Mapping[str, object] | None) -> dict[str, object]:

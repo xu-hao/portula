@@ -1,5 +1,6 @@
 """Keep every test away from the real user's host, configuration, and state folders."""
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import pwd
@@ -9,6 +10,8 @@ import tempfile
 from urllib.parse import unquote, urlsplit
 
 import pytest
+
+from portula.process import find_executable
 
 ROOT = Path(__file__).resolve().parents[1]
 _REAL_HOMES = {Path(pwd.getpwuid(os.getuid()).pw_dir), Path(os.environ.get("HOME") or "/nonexistent")}
@@ -20,6 +23,9 @@ _FORBIDDEN_WRITES = tuple(home / ".local" for home in _REAL_HOMES)
 _ALLOWED = (ROOT, Path(sys.prefix))
 _STRIP_PREFIXES = ("PORTULA_", "CLAUDE", "CODEX_", "AGY_", "ANTIGRAVITY_", "TMUX", "GIT_")
 _HOSTS = ("claude", "codex", "agy")
+# Optional companions that this machine may have installed. A coordinator's supervisor runs `agr`
+# when it finds one, so a real one would join every test of the loop; tests put a fake on PATH.
+_COMPANIONS = ("agr", "howhard")
 _PATH_EVENTS = {
     "open", "sqlite3.connect", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink",
     "os.link", "os.chmod", "os.listdir", "os.scandir",
@@ -100,6 +106,25 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
 sys.addaudithook(_audit)
 
 
+def _holds(folder: str, name: str) -> bool:
+    """Whether *folder* has program *name* as this platform would run it (`agr.exe` on Windows)."""
+    return find_executable(name, path=folder) is not None
+
+
+def path_without_companions(
+    path: str, *, holds: Callable[[str, str], bool] = _holds, sep: str = os.pathsep
+) -> str:
+    """*path* without the folders that hold an installed companion.
+
+    A folder that also holds `git` is kept: the tests cannot do without that one.
+    """
+    return sep.join(
+        folder
+        for folder in path.split(sep)
+        if holds(folder, "git") or not any(holds(folder, name) for name in _COMPANIONS)
+    )
+
+
 @pytest.fixture(autouse=True)
 def private_home(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
@@ -109,6 +134,7 @@ def private_home(
     for name in list(os.environ):
         if name.startswith(_STRIP_PREFIXES):
             monkeypatch.delenv(name)
+    monkeypatch.setenv("PATH", path_without_companions(os.environ.get("PATH", "")))
     home = tmp_path / "_home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))

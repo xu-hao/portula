@@ -39,6 +39,7 @@ from .validation import (
     ORG_NODE_SOURCES,
     ORG_NODE_STATUSES,
     ROLES,
+    TRANSFER_TRIGGERS,
     PortulaError,
     default_baton_role,
     later_timestamp,
@@ -116,7 +117,7 @@ CREATE TABLE IF NOT EXISTS coordinator_handoffs (
     from_session_id TEXT,
     to_host TEXT NOT NULL CHECK (to_host IN ('codex', 'claude', 'agy')),
     to_session_id TEXT,
-    trigger TEXT NOT NULL CHECK (trigger IN ('start', 'manual', 'low-credit', 'attach-override')),
+    trigger TEXT NOT NULL CHECK (trigger IN ('start', 'manual', 'low-credit', 'attach-override', 'quota-exhausted')),
     reason TEXT,
     created_at TEXT NOT NULL
 );
@@ -424,10 +425,37 @@ def _widen_launch_modes(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE coordinator_baton_modes")
 
 
+def _widen_handoff_triggers(conn: sqlite3.Connection) -> None:
+    """Rebuild a handoff log whose CHECK predates the ``quota-exhausted`` trigger, keeping every row."""
+    table = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'coordinator_handoffs'"
+    ).fetchone()
+    if table is None or "'quota-exhausted'" in str(table[0]):
+        return
+    # An index keeps its name when its table is renamed, which would hide the new one.
+    conn.execute("DROP INDEX IF EXISTS idx_coordinator_handoffs_name")
+    conn.execute("ALTER TABLE coordinator_handoffs RENAME TO coordinator_handoffs_triggers")
+    _create_schema(conn)
+    columns = ", ".join(
+        sorted(_columns(conn, "coordinator_handoffs") & _columns(conn, "coordinator_handoffs_triggers"))
+    )
+    # The IDs are copied, so the log goes on after its last row. A damaged row stays as it was.
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    try:
+        conn.execute(
+            f"INSERT INTO coordinator_handoffs ({columns}) "
+            f"SELECT {columns} FROM coordinator_handoffs_triggers ORDER BY handoff_id"
+        )
+    finally:
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
+    conn.execute("DROP TABLE coordinator_handoffs_triggers")
+
+
 def _prepare_schema(conn: sqlite3.Connection) -> None:
     """Upgrade tables in this write transaction, keeping every existing row."""
     _upgrade_tables(conn)
     _widen_launch_modes(conn)
+    _widen_handoff_triggers(conn)
 
 
 def _upgrade_tables(conn: sqlite3.Connection) -> None:
@@ -2912,9 +2940,9 @@ class BatonStore:
             else None
         )
         norm_trigger = normalize_handoff_trigger(trigger)
-        if norm_trigger not in ("manual", "low-credit"):
+        if norm_trigger not in TRANSFER_TRIGGERS:
             raise PortulaError(
-                f"trigger: handoff requires 'manual' or 'low-credit', got {trigger!r}"
+                f"trigger: handoff requires one of {', '.join(TRANSFER_TRIGGERS)}, got {trigger!r}"
             )
         norm_reason = normalize_reason(reason) if reason is not None else None
         norm_expected_gen = (

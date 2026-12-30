@@ -217,6 +217,13 @@ command available, `portula handoff --check` reports whether the active host is
 low on credit and `portula handoff --auto` transfers the baton only when it is.
 When the work is finished, run `portula handoff --release`.
 
+A host that has run out of quota cannot hand off at all. With a quota command
+available, the pane notices that within a few minutes, moves the baton to another
+host that has room (trigger `quota-exhausted`), and starts it in place with a
+recovery prompt written from the portula store. It holds off while a node under the
+baton is `waiting` for you, and the status bar then says so. See
+[Failover by the supervisor](cli.md#failover-by-the-supervisor).
+
 Detached project coordinators keep running through a handoff; the successor checks their
 recorded PIDs and watches them again. The successor may be another vendor's program, so
 keep state on tracker tickets and in the portula store, never on a provider-internal

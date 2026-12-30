@@ -51,7 +51,8 @@ The store holds these tables:
   `previous_session_id`, `last_handoff_at`, `created_at`, `updated_at`, `start_dir`,
   `start_repository`, `parent_name`).
 - `coordinator_handoffs`: the append-only handoff log of every `start`, `manual`,
-  `low-credit`, and `attach-override` transition.
+  `low-credit`, `quota-exhausted`, and `attach-override` transition. A store from before
+  `quota-exhausted` gains it, with every row kept, the first time a command writes to it.
 - `sessions`: coordinator and delegated sessions recorded by the `session-start` hook (`host`,
   `session_id`, `role`, `status`, `baton_holder`), used to check who may hand off or
   release a baton and to release the outgoing coordinator's row on handoff. The
@@ -240,13 +241,18 @@ handoff_terminate_seconds = 5.0
 # Live quota refresh (see "Live refresh and hard exhaustion" below).
 quota_stale_after_seconds = 600
 quota_probe_timeout_seconds = 60
+# Failover of an exhausted host by the pane (see "Failover by the supervisor" below):
+# seconds between two looks at the quota (1 to 86400), and seconds before the same
+# baton may be failed over again (0 to 86400).
+quota_check_seconds = 60
+failover_min_interval_seconds = 1800
 ```
 
 In a `pyproject.toml` given with `--config` the same keys live under `[tool.portula]` and
 `[tool.portula.coord]`. Unknown keys, invalid types, duplicate `host_priority`
 entries, out-of-range percentages (`[0, 100]`), negative cooldowns, handoff bounds
-outside their ranges, and refresh times that are not above `0` and at most `86400`
-seconds fail closed.
+outside their ranges, refresh times that are not above `0` and at most `86400`
+seconds, and failover times outside their ranges fail closed.
 
 ## Commands
 
@@ -721,6 +727,65 @@ shell. A later `portula attach` recreates the session from the persisted baton.
 If the loop fails (for example, a host executable disappears), the pane shows
 the error and waits for Enter before closing.
 
+### Failover by the supervisor
+
+A host at a hard limit cannot run `portula handoff`. The pane loop therefore also looks
+at the quota, every `quota_check_seconds` (default 60) while a host runs, through the live
+refresh described under "Live refresh and hard exhaustion" below. The refresh can take two
+minutes, so it runs beside the 0.5-second read of the baton and never delays a handoff
+or release. When the active host is hard-exhausted (a `session_5h` or `weekly_7d` window
+at 100% that has not reset, or `rate_limited`) and another host is an eligible target
+whose program is on the pane's `PATH` (on Windows as a native `.exe`), the loop:
+
+1. writes a recovery prompt from the store alone: the baton (name, role, generation,
+   hosts, start folder), the active and waiting org nodes under it, and its latest
+   ledger events. The same store gives the same text byte for byte, at most 8000
+   characters of plain text. References, labels and paths are printed exactly as
+   recorded, with their spaces and tabs; what does not fit is left out as a whole line
+   and never shortened. It tells the successor that it resumes after quota exhaustion
+   and has to reconcile the tickets first;
+2. hands the baton to the first eligible target in `host_priority` order with the
+   trigger `quota-exhausted`, expecting the generation that the host was attached
+   under; and
+3. ends the exhausted host as after any handoff, but without the grace window, and
+   launches the successor in the same pane.
+
+The loop does **not** fail over:
+
+- a host that is only low (any headroom above 0%) or whose usage is unknown. Leaving
+  early stays the job of `portula handoff --auto`;
+- while an org node under the baton is in `waiting` status (a pending owner approval).
+  The status bar says `<host> out of quota: failover paused, <node> is waiting` until
+  the node leaves that status, for example with `portula org update NODE --status active`;
+- without an eligible target. The baton stays, the status bar says
+  `<host> out of quota: no host can take over`, and every later check asks again;
+- when a handoff or release reached the store first. The loop's write is refused with a
+  generation conflict, and it follows the baton as after any handoff;
+- within `failover_min_interval_seconds` (default 1800) of the last `quota-exhausted`
+  handoff of the same baton, read from the handoff log. `0` turns the wait off;
+- from a quota check that was started for the holder before: a result that arrives
+  after the baton moved is dropped, and a new check is started for the new holder;
+- for a `--no-loop` attachment, which has no successor.
+
+Quota stays optional. Without `agr` on `PATH` and without `quota_cmd`, with
+`quota_cmd = []`, or when the quota command fails, the check is skipped and the session
+runs as before; the next check tries again.
+
+A quota check that is still running when the pane closes is not ended with it: the
+snapshot command and the probe, which runs in a session of its own, end by their own
+timeouts, at most 124 seconds later with the defaults.
+
+The host owns the screen while it runs, so the loop keeps what it has to say (one line
+per skipped check, pause, or failover; a reason is said once for each time that a host
+holds the baton) and writes it to the pane as `[portula coord] ...` lines when that host
+has left. The `--json` result carries the same lines as `supervisor.log`, and each
+attachment says in `stopped_for` why its host had to go: `"quota-exhausted"` (also when
+the host left by itself after the failover), `"handoff"`, `"released"`, or `null` when
+the host left with the baton still its own. The failover and its reason are also in the
+handoff log (`portula status`, `portula org events`, `portula org audit`, and the history
+of `portula tui`). [The baton protocol](baton-protocol.md#failing-over-when-the-holder-has-no-quota-left)
+derives the rules, the timing, and the limits.
+
 ### Native Windows
 
 On native Windows, `portula coord` and `portula attach` run each coordinator in an isolated
@@ -924,8 +989,9 @@ current folder:
 
 #### Live refresh and hard exhaustion
 
-`portula.quota` has two functions for a coordinator supervisor. No command calls them
-yet, so `coord`, `handoff --check` and `handoff --auto` behave as described above.
+`portula.quota` has two functions for a coordinator supervisor. The pane loop of
+`portula coord` calls them for its [failover](#failover-by-the-supervisor);
+`handoff --check` and `handoff --auto` do not, and behave as described above.
 [How portula decides that a host has nothing left](quota-exhaustion.md) derives the
 rules, with worked cases and limits.
 

@@ -26,11 +26,19 @@ _COORD_KEYS = frozenset(
         "handoff_terminate_seconds",
         "quota_stale_after_seconds",
         "quota_probe_timeout_seconds",
+        "quota_check_seconds",
+        "failover_min_interval_seconds",
     }
 )
 _MAX_QUOTA_SECONDS = 86400
 DEFAULT_QUOTA_STALE_AFTER_SECONDS = 600
 DEFAULT_QUOTA_PROBE_TIMEOUT_SECONDS = 60
+# How often the supervisor of a running host asks whether that host has any quota left, and how
+# long it waits after one failover before it makes another. The first bounds how long an exhausted
+# host sits in the pane; the second, how often two hosts that both turn out empty can swap.
+DEFAULT_QUOTA_CHECK_SECONDS = 60
+MIN_QUOTA_CHECK_SECONDS = 1
+DEFAULT_FAILOVER_MIN_INTERVAL_SECONDS = 1800
 DEFAULT_HOST_PRIORITY: tuple[str, ...] = ("agy", "claude", "codex")
 # How long a host whose baton has moved may go on before `portula coord` asks it to leave, and how
 # long it then has to leave before it is killed. Both are bounded, so that a switch always ends.
@@ -53,6 +61,8 @@ class CoordConfig:
     handoff_terminate_seconds: float = DEFAULT_HANDOFF_TERMINATE_SECONDS
     quota_stale_after_seconds: int | float = DEFAULT_QUOTA_STALE_AFTER_SECONDS
     quota_probe_timeout_seconds: int | float = DEFAULT_QUOTA_PROBE_TIMEOUT_SECONDS
+    quota_check_seconds: int | float = DEFAULT_QUOTA_CHECK_SECONDS
+    failover_min_interval_seconds: int | float = DEFAULT_FAILOVER_MIN_INTERVAL_SECONDS
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -65,6 +75,8 @@ class CoordConfig:
             "handoff_terminate_seconds": self.handoff_terminate_seconds,
             "quota_stale_after_seconds": self.quota_stale_after_seconds,
             "quota_probe_timeout_seconds": self.quota_probe_timeout_seconds,
+            "quota_check_seconds": self.quota_check_seconds,
+            "failover_min_interval_seconds": self.failover_min_interval_seconds,
         }
 
 
@@ -124,6 +136,20 @@ def _parse_quota_seconds(value: object, *, key: str, path: Path) -> int | float:
         raise PortulaError(
             f"config: coord.{key} in {path} must be a number of seconds above 0 "
             f"and at most {_MAX_QUOTA_SECONDS} (got {value!r})"
+        )
+    return value
+
+
+def _parse_bounded_seconds(value: object, *, key: str, path: Path, low: float) -> int | float:
+    """A wait between *low* and a day: the supervisor repeats it for as long as a host runs."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not low <= value <= _MAX_QUOTA_SECONDS
+    ):
+        raise PortulaError(
+            f"config: coord.{key} in {path} must be a number of seconds from {low:g} to "
+            f"{_MAX_QUOTA_SECONDS} (got {value!r})"
         )
     return value
 
@@ -206,6 +232,9 @@ def _parse_coord(raw: object, path: Path) -> CoordConfig:
         for key in ("quota_stale_after_seconds", "quota_probe_timeout_seconds")
         if key in raw
     }
+    for key, low in (("quota_check_seconds", MIN_QUOTA_CHECK_SECONDS), ("failover_min_interval_seconds", 0)):
+        if key in raw:
+            refresh_seconds[key] = _parse_bounded_seconds(raw[key], key=key, path=path, low=low)
 
     return CoordConfig(
         quota_cmd=quota_cmd,

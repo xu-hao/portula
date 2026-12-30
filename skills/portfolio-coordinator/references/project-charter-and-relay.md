@@ -497,7 +497,7 @@ If a project was started as a dedicated child baton (`baton:<baton>`), never run
 `portula handoff --name <baton> --release` or `portula org done baton:<baton>`
 from `portfolio`'s managed session (both fail closed because each coordinator
 may only hand off or release its own baton). Have `<baton>`'s own coordinator
-run `portula handoff --release` and exit—or ask the owner to run
+run `portula handoff --release` (its managed pane then closes by itself)—or ask the owner to run
 `portula handoff --name <baton> --release` in a plain terminal—and close any
 remaining non-baton delegated org subtrees beneath `baton:<baton>` via
 `portula org done <child_node_id> --recursive`.

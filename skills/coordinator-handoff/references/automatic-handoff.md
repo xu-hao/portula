@@ -21,7 +21,7 @@ baton `portfolio`. A baton's role is `portfolio-coordinator`, `project-coordinat
 - `coordinator_baton`: holds `(name, role, generation, host, session_id, launch_mode, status, pending_prompt, reason, previous_host, previous_session_id, last_handoff_at, created_at, updated_at, start_dir, start_repository, parent_name)`.
   Every holder starts in `start_dir`, the folder `portula coord` was first run from.
 - `coordinator_handoffs`: append-only audit log of every `start`, `manual`,
-  `low-credit`, and `attach-override` transition.
+  `low-credit`, `quota-exhausted`, and `attach-override` transition.
 
 Every baton mutation uses `BEGIN IMMEDIATE` and compare-and-swap on
 `expected_generation` (plus caller host/session verification) so concurrent
@@ -90,13 +90,21 @@ only at a clean turn boundary.
 
 ## Host launch, pre-create, and switch vs. exit
 
-| Host | Launch in the pane | Optional `--pre-create` | Clean exit from outgoing TUI |
+| Host | Launch in the pane | Optional `--pre-create` | Manual exit outside a supervised session |
 | --- | --- | --- | --- |
 | `claude` | `claude --session-id <uuid> -n "portula coord (<name> · gen <N>)" [prompt]` / `claude --resume <uuid> -n ...` | None needed (`pre_created = false`); the pane launches Claude directly | `/exit` or `Ctrl+D` |
 | `codex` | `codex --no-daemon [prompt]` / `codex resume --no-daemon <session_id> [prompt]` | None (`pre_created = false`); the pane delivers the prompt. Only a Codex without `--no-daemon` uses `codex queue --thread <id> --message <prompt> --resume` when `--resume-session-id` is given | `/exit` or `Ctrl+D` |
 | `agy` | `agy -i=<prompt>` / `agy -r <session_id>` | `ConversationService.CreateConversation` when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set | `/exit` or `Ctrl+D` |
 
-When the native TUI exits, the coordinator loop in the tmux pane re-reads
+The pane's loop supervises the TUI. After a handoff or release it ends the TUI by
+itself: a short grace window (`handoff_grace_seconds`), then `SIGTERM`, then
+`SIGKILL` after `handoff_terminate_seconds`. Nobody types `/exit`; the manual exit
+in the table is the fallback outside a supervised session (for example
+`portula attach --no-loop`). When the pane's quota check finds the active host
+hard-exhausted, the loop hands the baton off itself (trigger `quota-exhausted`,
+recovery prompt from the store) unless an org node under the baton is `waiting`.
+
+When the native TUI has exited, the coordinator loop in the tmux pane re-reads
 `coordinator_baton`:
 
 - if `baton.generation > attached_generation` and `status != 'released'`, it
@@ -200,8 +208,8 @@ while leaving delegated workers' rows and external jobs untouched.
 ### 4. Close the outgoing turn and switch
 
 The outgoing `agy` coordinator finishes with a concise message naming the new
-baton holder (`claude`, generation `2`) and exits cleanly (`/exit` or `Ctrl+D`).
-The tmux pane detects generation `2 > 1`, updates the status bar to
+baton holder (`claude`, generation `2`). The tmux pane detects generation `2 > 1`,
+ends the `agy` TUI after the grace window, updates the status bar to
 `gen:2 · claude`, transitions the baton to `active`, and launches
 `claude --session-id <uuid> -n "portula coord (billing · gen 2)" "<successor prompt>"`
 in the same pane.

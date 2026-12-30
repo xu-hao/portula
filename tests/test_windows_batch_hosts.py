@@ -386,6 +386,7 @@ def test_the_quota_probe_follows_the_same_rule(windows: Windows, monkeypatch: py
             assert probes == [[agr, "usage", "probe", "--json"]]
         else:
             assert result["snapshot"] is None and "cmd.exe" in result["refresh"]["detail"]
+            assert result["refresh"]["reason"] == "agr_refused"  # found, so not `agr_not_found`
             assert probes == [] and windows.launched == []
 
 
