@@ -16,6 +16,16 @@
 
 ### Added
 
+- Declare native Windows in the package metadata and document it across the README,
+  quickstart, CLI reference, and contributor guide: the accepted Zellij versions (0.44.0 or
+  newer except 0.46.0), the absence of any tmux, WSL, or foreground fallback, the
+  `%LOCALAPPDATA%\portula` and `%APPDATA%\portula\portula.toml` paths, the right-hand
+  org chart, and the known limits. Nothing has been run on a Windows machine yet.
+  `scripts/verify-wheel.py` and `scripts/check-plugins.py` handle the Windows virtual
+  environment layout, user folders, native validators, and a `CLAUDE.md` that Git wrote as a
+  plain file, and the wheel check now requires every tracked file of the package instead of
+  a hand-kept list that had missed `mux.py` and `win32.py` (#66).
+
 - Add `ZellijBackend`, the native Windows multiplexer, behind `MuxBackend`. On
   `win32`, `portula coord` and `portula attach` require native `zellij.exe >= 0.44.0`
   on `PATH` and fail with an actionable error before creating any state when it is

@@ -23,6 +23,7 @@ For bugs, reproduce with a failing behavioral test before changing production co
 
 ## Run the gate
 
+Run the gate on Linux: the test suite uses POSIX modules and a real tmux server.
 `tmux`, `claude`, and `agy` must be on `PATH`. The checks validate local files; they
 do not install the plugin or call a live agent. Run:
 
@@ -48,6 +49,7 @@ test, and stop everything they start. `tests/conftest.py` gives each test its ow
 and `XDG_*` folders and fails a test that touches the real ones or runs a real host. Run the release check from the Git checkout used to build both archives.
 It compares members with the Git index. Ordinary files must have mode 0644, executable
 files and directories must have mode 0755, and symlinks must retain the indexed target.
+Every tracked file of the package must be in the wheel.
 Untracked files in the sdist or wheel package (for example, editor backups or bytecode)
 fail the check. Generated distribution metadata is allowed.
 The wheel check installs the built wheel without its dependencies in a clean virtual
@@ -55,6 +57,30 @@ environment and smoke-tests the CLI there: every command but `portula tui` must 
 with the standard library alone, and `portula tui` must say that it needs Textual.
 `portula tui` itself is tested headless through Textual's pilot (`tests/test_tui.py`); the plugin check runs
 the Claude Code and Antigravity validators without installing anything.
+
+### Windows
+
+There is no Windows machine in the gate. The Windows code is tested on Linux through
+injected Win32 calls, an injected Zellij command runner, and a `platform` argument
+(`tests/test_win32_files.py`, `tests/test_win32_process.py`, and
+`tests/test_zellij_backend.py`). Say in the pull request what was not run on Windows.
+
+`scripts/verify-wheel.py` and `scripts/check-plugins.py` have Windows branches of their own.
+Their parts are tested on Linux in `tests/test_plugin_package.py`, but the scripts have not
+been run on Windows:
+
+- The wheel check uses the virtual environment's `Scripts\python.exe` and
+  `Scripts\portula.exe`, and points `LOCALAPPDATA`, `APPDATA`, and `USERPROFILE` at a
+  temporary folder.
+- It skips the suite of the unpacked sdist and the coordinator smoke test, which need POSIX
+  and tmux, and says so. In their place it checks that `portula coord` refuses a broken
+  `zellij.exe` without creating state.
+- Git for Windows usually has `core.symlinks` set to `false` and then writes the link
+  `CLAUDE.md` as a file containing `AGENTS.md`. The sdist check accepts exactly that file
+  where Git has this setting, and still requires the link everywhere else. An sdist built on
+  Windows cannot mark `scripts/check` as executable, so build releases on Linux.
+- The plugin check needs native `claude.exe` and `agy.exe` validators. A `.cmd` shim is not
+  used, because `cmd.exe` would interpret characters in the checkout's path.
 
 ## Land
 

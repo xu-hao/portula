@@ -9,7 +9,7 @@ python3 -m pip install portula
 portula --version
 ```
 
-For `portula coord`, put `tmux`, at least one of `claude`, `codex`, or `agy`,
+For `portula coord`, put `tmux` (on Windows, [Zellij](#on-native-windows)), at least one of `claude`, `codex`, or `agy`,
 and both agroute (`agr`) and howhard (`howhard`) on `PATH`. Use `gardenia host setup`
 or install the companion CLIs separately and enable their skills in your host.
 
@@ -25,6 +25,28 @@ Portfolio routing uses both skills inside a participating project Git checkout,
 even when the chat starts elsewhere; each worker is routed in the repository it
 edits. The agrein workflow skills are optional.
 Portula keeps its own per-user state store.
+
+### On native Windows
+
+Put a native `zellij.exe` on `PATH` instead of `tmux`. portula accepts Zellij 0.44.0 or
+newer, except 0.46.0. In PowerShell, check what it will find:
+
+```powershell
+py -m pip install portula
+zellij --version
+Get-Command zellij.exe, agr, howhard
+```
+
+Without an accepted Zellij, `portula coord` and `portula attach` stop with an error before
+creating any state. They never fall back to tmux, WSL, or a foreground coordinator, and there
+is no `--no-mux` option. State is in `%LOCALAPPDATA%\portula`, and your optional
+configuration file is `%APPDATA%\portula\portula.toml`.
+
+The commands and `Ctrl+]` keys below are the same as on Linux. Windows support has not yet
+been run on a Windows machine; see [native Windows](cli.md#native-windows) for what differs
+and the known limits.
+
+### Install the plugin
 
 Optionally install the plugin so sessions learn their coordinator role and baton
 state at session start, and so the coordinator has the `portfolio-coordinator` and
@@ -112,9 +134,10 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   (`portula org done <node_id> --recursive`).
 
 A top status bar shows `[portula coord] baton:<name> · <role> · <folder> · gen:<N> · <host>`.
-Press `Ctrl+] o` to toggle the live org chart in a right-hand split pane
+Press `Ctrl+] o` to toggle the live org chart in a right-hand split pane, never a floating one
 (`Ctrl+] Left` / `Ctrl+] Right` / `Ctrl+] ;` or mouse clicks switch focus; `q`
-closes it), and `Ctrl+] d` to detach. Run `portula attach` in any folder to return. `/exit` without a
+closes it), and `Ctrl+] d` to detach. The chart stays open across handoffs and closes with
+the session. Run `portula attach` in any folder to return. `/exit` without a
 handoff closes the session and returns you to your shell; `portula attach` resumes
 the baton holder later, in the conversation it was in (see
 [CLI, state, and hooks](cli.md)).
@@ -126,7 +149,7 @@ Without a name, `portula coord`, `attach`, and `handoff` act on one global baton
 projects, and it can delegate project coordinators, epic coordinators, leaf workers, and
 reviewers as ordinary agent sessions.
 
-Give a coordinator its own baton when it needs its own tmux session and handoffs. Link it
+Give a coordinator its own baton when it needs its own session and handoffs. Link it
 under another baton with `--parent`, which also makes it one layer lower:
 
 ```sh
