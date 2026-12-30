@@ -301,7 +301,7 @@ The check runs before anything would be lost:
 | `portula coord` or `portula attach` on an open baton | Before a session starts | The baton and its pending prompt. A running session is re-attached without this check; one whose coordinator has exited is stopped before the refusal |
 | `portula handoff --to` | Before a pre-create or the handoff is committed | The baton stays with its holder |
 | `portula handoff --auto`, `--check`, and `coord` without `--host` | The host is skipped and the error above is its reason; `--force` does not override this | With no other host, `no_eligible_target`, or an error from `coord` |
-| The host loop in the pane | Before the pending prompt is cleared | The prompt. The pane shows the error and waits for Enter; once it is closed and the `.exe` is there, the next `portula attach` delivers the prompt |
+| The host loop in the pane, also when it starts a successor after a handoff | Before the pending prompt is cleared | The prompt. The pane shows the error and waits for Enter; once it is closed and the `.exe` is there, the next `portula attach` delivers the prompt |
 
 The other programs portula starts on Windows follow the same rule:
 
@@ -327,7 +327,10 @@ lookup and record what would have been started. Only the file name is judged, so
 native `.exe` that itself starts a batch file with its arguments (as some shim
 generators produce) is not detected, and nothing bounds that case. A handoff judges the
 `PATH` of the terminal that runs it; if the pane has another `PATH`, the check in the
-host loop still stops the launch and keeps the prompt. Only a
+host loop still stops the launch and keeps the prompt. By then the baton has moved, so
+the pane has already ended the outgoing host, as after [any
+handoff](baton-protocol.md#ending-the-host-whose-baton-has-left). On Windows it does not restore the console mode of a host it
+ended, so that error can be hard to read, and `Enter` may not close the pane (not verified). Only a
 handoff to `codex` with `--pre-create` checks that the host is installed; for the others
 a missing one is reported in the pane. An
 allowed batch file such as `agr.cmd` runs in the start folder, where `cmd.exe` looks for

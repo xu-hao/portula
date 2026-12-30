@@ -174,11 +174,107 @@ A repeated hook that sees only the baton and no explicit assignment keeps
 this more specific link. A worker still directly under the baton follows the
 original baton rules. Codex needs explicit worker registration.
 
+## Ending the host whose baton has left
+
+The protocol above decides who is *recorded* as holder. The old holder's TUI is still open in
+the pane, though, and the successor can only start once it is gone. `portula coord` therefore
+runs each host as a **supervised child**: a child process that its parent (the *supervisor*,
+the loop in the pane) watches and may end. Until this existed, a person had to type `/exit`.
+
+**Objective:** make the time from an accepted handoff to the start of the successor as short
+as possible, in seconds, without cutting off what the old holder is still printing and
+without touching any process outside the old holder's TUI.
+
+**What it gives up:** the end of the old holder's last answer. The handoff state is on the
+tickets before the baton moves, so the answer is a courtesy, and it gets a bounded time and
+no more. A longer bound keeps more of the answer and delays the successor by as much; it
+also leaves an old holder that ignores the handoff that much longer to act as a second
+coordinator.
+
+**Assumptions:**
+
+5. The host and what it starts stay in the host's process group, except what is meant to
+   outlive it.
+6. A host that gets `SIGTERM` leaves, or can be killed.
+7. The store can be read again a moment after a failed read.
+
+### The three bounds
+
+While a host runs, the supervisor reads the baton every 0.5 seconds (the **poll interval**).
+The baton *has left* when its generation is higher than the one the host was attached under
+(a handoff) or its status is `released`. From that read on:
+
+1. The host has the **grace window** to finish and leave by itself. Without it, a host that
+   prints one more line after `portula handoff` returns would lose that line every time.
+2. Then the supervisor sends `SIGTERM`, the signal that asks a process to leave, to the
+   host's **process group**: the host and every process it started that did not move away.
+   Sending it to the host alone would leave its children holding the terminal.
+3. After the **termination bound** it sends `SIGKILL`, which no process can refuse, to
+   whatever is left of the group. Without it, a host that ignores `SIGTERM` would block the
+   successor for ever.
+
+| Bound | Default | Lowest | Highest |
+| --- | --- | --- | --- |
+| `handoff_grace_seconds` | 5 | 0 | 60 |
+| `handoff_terminate_seconds` | 5 | 0.1 | 60 |
+| poll interval | 0.5 | 0.5 | 0.5 |
+
+The two settings live under `[coord]`; the poll interval is fixed. The worst case is the sum
+of the three, because each step starts only when the one before it has run out:
+
+| Settings | Poll | Grace | Termination | Longest time to end the host |
+| --- | --- | --- | --- | --- |
+| defaults | 0.5 | 5 | 5 | 10.5 |
+| lowest | 0.5 | 0 | 0.1 | 0.6 |
+| highest | 0.5 | 60 | 60 | 120.5 |
+
+So with the defaults the successor starts at most about 10.5 seconds after the handoff, and
+a host that leaves by itself is noticed within 0.05 seconds, which is how often the
+supervisor looks at its child. The simplest alternative, waiting for the host to exit, has
+no bound at all.
+
+### What ending the host looks like
+
+| Host | Baton | Ended by | Exit status |
+| --- | --- | --- | --- |
+| exits with status 3 | unchanged | `self-exit` | 3 |
+| exits with status 0 inside the grace window | has left | `self-exit` | 0 |
+| stays, and leaves on `SIGTERM` | has left | `supervisor-terminated` | -15 |
+| stays, and ignores `SIGTERM` | has left | `supervisor-terminated` | -9 |
+| stays | unchanged | `self-exit` | 0 |
+
+A negative status is the number of the signal that ended the host: 15 is `SIGTERM` and 9 is
+`SIGKILL`. Each attachment that `portula _coord-run --json` reports carries this as `ended`.
+In the last row the host is never signalled; it exits when its own work is done.
+
+### What the supervisor leaves alone
+
+A process that calls `setsid` starts a **session** of its own and with it a new process
+group. A background `project-coordinator` that was started detached does exactly that, so
+the signals for the host's group never reach it and it runs on under the next host.
+
+The host's group also owns the keyboard of the pane (it is the terminal's **foreground
+process group**), so that what is typed, and `Ctrl+C`, go to the host and never to the
+supervisor. After a host was ended, the supervisor takes the keyboard back, restores the
+terminal settings it saved before the host started, discards what was typed to the old
+host, and leaves full-screen mode, before the successor starts. `SIGINT` sent to the
+supervisor is passed on to the host. `SIGTERM` and `SIGHUP` are passed on as well; the
+host is then ended within the termination bound and the supervisor stops, without moving
+the baton. A host that suspends itself (`Ctrl+Z`) is resumed at once, because the pane has
+no shell that could resume it. A host that is stopped for reading a keyboard that the
+supervisor does not own either (a loop started in the background of a shell) stays
+stopped, as any background job does, until the supervisor ends it.
+
 ## Scenarios
 
 | Scenario | What happens |
 | --- | --- |
-| Normal handoff | Generation 1 becomes 2, and the pane launches the successor. |
+| Normal handoff | Generation 1 becomes 2. The pane ends the old host within the bounds above and launches the successor. |
+| Release while the host runs | The pane ends the host within the same bounds, and the session closes. |
+| **Must not act:** the baton's generation and status are unchanged | The host is never signalled, however long it runs. |
+| **Must not act:** a read of the baton fails, or finds no baton | It counts as no answer. The host goes on, and the next poll asks again. |
+| **Must not act:** `portula attach --no-loop` | A single attachment has no successor, so its host is not ended; the loop reports `handoff_pending_no_loop` when the host exits. |
+| **Must not act:** the host has exited by itself | Nothing is signalled, also not the children it left behind. A resume that failed at once is still replaced. |
 | Two handoffs at once | One is accepted. The other gets a generation conflict and changes nothing. |
 | No store yet | `portula coord` creates generation 1. Hooks and `status` create nothing. |
 | The holder crashes | The baton stays with it. `portula attach` resumes it, or `--force-new` replaces it. |
@@ -195,11 +291,18 @@ original baton rules. Codex needs explicit worker registration.
 | Known program names | An agent under another name can be taken for the coordinator. | Its writes still need the current generation. |
 | Visible processes | A sandbox can hide `/proc`. | portula then relies on the environment and session ID. |
 | Callers act at once | B may read *after* A's handoff, and then moves the baton on to generation 3. | This is allowed. `--expected-generation 1` refuses it. |
+| The host's processes stay in its group | A child that starts its own session survives, wanted or not. One that stays in the group is ended, also when it was meant to outlive the host. | Start what must survive detached. Nothing ends a leftover detached process. |
+| `SIGTERM` or `SIGKILL` ends the host | A process that the kernel cannot end blocks the pane. | After 10 more seconds the loop fails with an error instead of starting a second host next to it. |
+| The store can be read again | While every read fails, a handoff is not noticed. | The host can still exit by itself, and the loop then follows the baton as before. |
+| The grace window is long enough | A host that needs more than 5 seconds loses the end of its answer. | `handoff_grace_seconds`, up to 60. The state is on the tickets, not in the answer. |
+| A terminal on Linux or macOS | Windows has no process groups or sessions, and no signal that asks one console program to leave. After the grace window the host and every live process below it are ended at once; the termination bound is not used, and the console mode is not restored. A detached worker survives only if the process that started it has exited, which breaks the chain of parents. | Only the [verified process tree](win32-process.md) is ended, never a process that reused a PID. |
 
-The protocol limits who is *recorded* as holder. It does not stop an old holder that keeps
-typing, so a coordinator exits after it hands off.
+The protocol limits who is *recorded* as holder. Inside the pane the supervisor ends an old
+holder within the bounds above. It cannot stop one that runs elsewhere, such as a host
+started by hand outside `portula coord`.
 
 ## Checking this report
 
 `python -m pytest tests/test_baton_protocol_report.py` runs the implementation and compares
-it with the tables of writers, callers, new batons, and helper roles above.
+it with the tables of writers, callers, new batons, helper roles, bounds, longest times, and
+endings above. The endings are measured on real child processes.

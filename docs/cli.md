@@ -230,6 +230,10 @@ host_priority = ["agy", "claude", "codex"]
 low_headroom_pct = 10.0
 min_target_headroom_pct = 25.0
 cooldown_seconds = 1800
+# After a handoff or release: seconds the outgoing host may finish by itself (0 to 60),
+# then seconds it has to leave after SIGTERM before it is killed (0.1 to 60).
+handoff_grace_seconds = 5.0
+handoff_terminate_seconds = 5.0
 # Live quota refresh (see "Live refresh and hard exhaustion" below).
 quota_stale_after_seconds = 600
 quota_probe_timeout_seconds = 60
@@ -237,8 +241,9 @@ quota_probe_timeout_seconds = 60
 
 In a `pyproject.toml` given with `--config` the same keys live under `[tool.portula]` and
 `[tool.portula.coord]`. Unknown keys, invalid types, duplicate `host_priority`
-entries, out-of-range percentages (`[0, 100]`), negative cooldowns, and refresh times that
-are not above `0` and at most `86400` seconds fail closed.
+entries, out-of-range percentages (`[0, 100]`), negative cooldowns, handoff bounds
+outside their ranges, and refresh times that are not above `0` and at most `86400`
+seconds fail closed.
 
 ## Commands
 
@@ -685,7 +690,24 @@ tmux server, never your own:
   deletes as it starts; values are never passed as tmux arguments, where other
   local users could read them.
 
-The pane runs the internal `portula _coord-run` loop. When a host exits, the loop
+The pane runs the internal `portula _coord-run` loop, which supervises the host as a
+child process in the foreground of the pane. While the host runs, the loop reads
+`coordinator_baton` every 0.5 seconds. Once `baton.generation > attached_generation`
+or `status == 'released'`, nobody has to type `/exit`: the host gets
+`handoff_grace_seconds` (default 5) to finish its output and leave by itself, then
+`SIGTERM` is sent to its process group, and `SIGKILL` after
+`handoff_terminate_seconds` (default 5). The loop then restores the terminal and goes
+on as after any exit. Only the host's own process group is ended: a process that
+started its own session, such as a detached background `project-coordinator`,
+keeps running. An unchanged baton never ends a host, a failed read of the baton
+is retried at the next poll, and `--no-loop` attachments are not ended at all.
+Each attachment in the `--json` result of the loop says how it ended:
+`"ended": "self-exit"` or `"ended": "supervisor-terminated"`. `SIGINT` sent to the
+loop is passed on to the host; `SIGTERM` and `SIGHUP` end the host with the loop, so
+it is never left behind. [The baton protocol](baton-protocol.md)
+derives the bounds and their limits.
+
+When a host has exited, the loop
 re-reads `coordinator_baton`: if `baton.generation > attached_generation` and
 `status != 'released'`, it updates the status bar, transitions
 `pending_launch -> active` (clearing `pending_prompt`), and launches the successor
@@ -923,7 +945,8 @@ rules, with worked cases and limits.
 - `evaluate_hard_exhaustion` reports the active host as exhausted when its `session_5h` or
   `weekly_7d` window is at 100% used and has not reset, or when it is `rate_limited`. Unknown
   usage and low but nonzero headroom are not exhaustion. An eligible target passes the
-  availability rules above, has known headroom above 0% and at least
+  availability rules above (the batch-file rule only when the caller gives the refused hosts
+  as `unstartable`), has known headroom above 0% and at least
   `min_target_headroom_pct`, and is ordered by `host_priority` (not by headroom). It does not
   apply `cooldown_seconds`.
 

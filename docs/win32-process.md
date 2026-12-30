@@ -132,6 +132,24 @@ There is no history or smoothing: a failed observation immediately becomes
 `unknown` or a shortened ancestry list. Once access recovers, the next observation
 can succeed. Repeated or correlated access failures never accumulate evidence.
 
+## Ending a process tree
+
+`terminate_win32_tree(pid)` ends a process and the processes started below it, for the
+supervisor of the coordinator pane ([the baton protocol](baton-protocol.md) says when).
+It reads the creation time of `pid` and one Toolhelp snapshot, then follows parent
+edges downward. A child is accepted only if it is not older than its parent: with a
+parent created at tick 30, a child created at tick 31 is in the tree, and a process
+created at tick 5 under the same parent PID is not, because it was started by an earlier
+process that had that PID. Everything below a rejected process is left out too.
+
+Each member is then opened with `PROCESS_TERMINATE`, and `TerminateProcess` is called
+only if the handle's creation time still equals the one that was read and the process
+is still alive. A process that exited, was replaced, or cannot be opened is skipped, and
+the walk goes on. The result lists the PIDs that were ended, root first. Windows has no
+sessions to detach into, so a live process below the root is ended wherever it runs. The
+walk follows live parents only: a worker whose launcher has exited is no longer reachable
+from the root, and survives.
+
 ## Executable lookup and quoting for backends
 
 `resolve_win_executable` searches Windows `PATH` and `PATHEXT` in order, using
