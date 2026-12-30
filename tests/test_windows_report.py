@@ -1,0 +1,265 @@
+"""The constants, names, and tables of docs/windows-and-mux-backend.md are what the code does.
+
+Nothing here needs Windows or Zellij: both are the in-memory stand-ins of the other tests.
+"""
+
+import ast
+import importlib
+import inspect
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from portula import mux, process, state, win32
+from portula.validation import PortulaError
+from test_win32_files import OTHER, PRIVATE, SID, FakeWindows, windows  # noqa: F401 (windows is a fixture)
+from test_win32_process import FakeProcessOps
+from test_zellij_backend import EXE, PYTHON, FakeZellij, Zellij
+
+REPORT = Path(__file__).resolve().parents[1] / "docs" / "windows-and-mux-backend.md"
+
+
+def table(header: str) -> list[list[str]]:
+    """The rows below the table header that starts with *header*, without code marks."""
+    lines = iter(REPORT.read_text(encoding="utf-8").splitlines())
+    next(line for line in lines if line.startswith(f"| {header} |"))
+    next(lines)
+    rows = []
+    for line in lines:
+        if not line.startswith("|"):
+            break
+        rows.append([cell.strip().replace("`", "") for cell in line.strip("|").split("|")])
+    return rows
+
+
+def rows(header: str):
+    return pytest.mark.parametrize("row", table(header), ids=lambda row: row[0])
+
+
+@pytest.fixture
+def zellij(tmp_path: Path) -> Zellij:
+    fake = FakeZellij()
+    backend = mux.ZellijBackend(
+        runner=fake, resolver=lambda env: EXE, python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
+    )
+    return Zellij(fake, backend, tmp_path / "state", {})
+
+
+@rows("Constant")
+def test_constants(row: list[str]) -> None:
+    module, name = row[0].split(".")
+    assert getattr(importlib.import_module(f"portula.{module}"), name) == ast.literal_eval(row[1])
+
+
+def test_operations_are_the_whole_contract() -> None:
+    contract = [name for name, _ in inspect.getmembers(mux.MuxBackend, inspect.isfunction) if name[0] != "_"]
+    assert sorted(row[0] for row in table("Operation")) == sorted(contract)
+
+
+@rows("Reported version")
+def test_version_gate(zellij: Zellij, row: list[str]) -> None:
+    reported, compared, decision = row
+    zellij.fake.version = reported
+    match = mux._ZELLIJ_VERSION_RE.search(reported)
+    assert (str(tuple(map(int, match.groups()))) if match else "—") == compared
+    try:
+        zellij.target()
+        assert decision == "accepted"
+    except PortulaError:
+        assert decision == "refused"
+    assert not zellij.state_root.exists()
+
+
+@rows("Baton")
+def test_session_names(row: list[str]) -> None:
+    assert mux.zellij_session_name(Path(row[1]), row[0]) == row[2]
+
+
+def test_the_collision_estimate() -> None:
+    text = REPORT.read_text(encoding="utf-8")
+    assert len(table("Baton")[0][2].rpartition("-")[2]) * 4 == 48
+    assert f"{1000 * 999 / 2 / 2**48:.1e}".replace("e-0", "e-") in text
+
+
+def test_every_probe_of_the_report_is_what_the_backend_answers(zellij: Zellij) -> None:
+    backend, target = zellij.backend, zellij.target()
+
+    def session(title: str | None = None) -> None:
+        zellij.fake.sessions.clear()
+        zellij.start()
+        if title is not None:
+            zellij.fake.sessions[target.session]["panes"] = []
+            zellij.fake.add_pane(target.session, title=title, command="any")
+
+    def longer_name() -> None:
+        session()
+        zellij.fake.sessions[f"{target.session}x"] = zellij.fake.sessions.pop(target.session)
+
+    def no_record() -> None:
+        session()
+        target.launch_path.unlink()
+
+    def no_listing() -> None:
+        session()
+        zellij.fake.failing.add("list-panes")
+
+    prepare = {
+        "No session": lambda: None,
+        "Only a session with a longer name": longer_name,
+        "The coordinator's pane": session,
+        "Only the org chart's pane": lambda: session(target.org_title),
+        "The coordinator's pane, but no launch record": no_record,
+        "Only a pane titled vim": lambda: session("vim"),
+        "Panes that cannot be listed": no_listing,
+    }
+    assert [row[0] for row in table("What the probe finds")] == list(prepare)
+    for finding, expected, own in table("What the probe finds"):
+        prepare[finding]()
+        probe = backend.probe(target, env={})
+        owned = "—" if probe.instance is None else "yes" if probe.instance.owned else "no"
+        assert [probe.state, owned] == [expected, own], finding
+
+
+@rows("Coordinator's pane appears")
+def test_start_waits(zellij: Zellij, row: list[str]) -> None:
+    zellij.fake.unready_polls = {"At the first listing": 0, "At the third listing": 2, "Never": 10**6}[row[0]]
+    try:
+        zellij.start()
+        result = "started"
+    except PortulaError as exc:
+        assert "so it was stopped" in str(exc) and zellij.fake.sessions == {}
+        result = "stopped"
+    assert [str(len(zellij.fake.sleeps)), f"{zellij.fake.now:.1f}", result] == row[1:]
+
+
+def test_org_key_presses(zellij: Zellij) -> None:
+    zellij.keep_open = True
+    target = zellij.start()
+    for presses, charts in table("Presses of the key"):
+        if presses != "0":
+            before = zellij.org_panes(target)
+            zellij.press_org_key(target)
+            if before:  # the new pane closed the old chart and ended, which closes its own
+                panes = zellij.fake.sessions[target.session]["panes"]
+                panes[:] = [pane for pane in panes if pane.get("title") != target.org_title]
+        assert len(zellij.org_panes(target)) == int(charts), presses
+    config = mux.zellij_config_text(target)
+    assert 'direction "Right"' in config and "floating" not in config.lower()
+    assert "-l 45%" in mux.tmux_conf_text(zellij.state_root)
+
+
+@rows("Attributes")
+def test_reparse_points(windows: FakeWindows, tmp_path: Path, row: list[str]) -> None:  # noqa: F811
+    attributes = int(row[0].split()[0], 16)
+    assert hex(attributes & win32.FILE_ATTRIBUTE_REPARSE_POINT) == row[1]
+    ops = win32.Win32Ops(**{**vars(windows.ops), "attributes": lambda path: attributes})
+    assert ("refused" if win32.is_reparse_point(tmp_path, ops=ops) else "accepted") == row[2]
+
+
+@rows("Grant to another SID")
+def test_grants(row: list[str]) -> None:
+    mask = int(row[1], 16)
+    assert int(row[2], 16) == mask & win32.PRIVATE_ACCESS
+    info = win32.SecurityInfo(SID, (*PRIVATE.dacl, win32.Ace(OTHER, mask)))
+    try:
+        win32.verify_security(info, SID, Path("state"))
+        assert row[3] == "accepted"
+    except PortulaError:
+        assert row[3] == "refused"
+
+
+@rows("Held by")
+def test_lock_attempts(windows: FakeWindows, tmp_path: Path, row: list[str]) -> None:  # noqa: F811
+    held, request, budget, attempts, sleeps, result = row
+    path = tmp_path / "store.lock"
+    path.touch()
+    holder = None if held == "nobody" else win32.acquire_file_lock(path, exclusive=held == "writer")
+    windows.lock_calls.clear()
+    lock = None
+    try:
+        lock = win32.acquire_file_lock(path, exclusive=request == "writer", timeout=float(budget))
+        assert result == "acquired"
+    except PortulaError as exc:
+        assert "timed out" in str(exc) and result == "timeout"
+    finally:
+        win32.release_file_lock(lock)
+        win32.release_file_lock(holder)
+    assert len(windows.lock_calls) == int(attempts)
+    assert (", ".join(f"{sleep:.2f}" for sleep in windows.sleeps) or "—") == sleeps
+
+
+@rows("Lock file before")
+def test_first_writer_passes(windows: FakeWindows, tmp_path: Path, row: list[str]) -> None:  # noqa: F811
+    before, after, passes, used = row
+    roots = state.StateRoots(tmp_path, tmp_path / "state", None)
+
+    def write() -> None:
+        with state.store_locked(roots, write=True):
+            state.claim(roots)
+
+    if before == "present":
+        write()
+    seen = []
+
+    def read() -> str:
+        seen.append(None)
+        if len(seen) == 1 and before != after:
+            write()
+        return ["first", "second"][len(seen) - 1]
+
+    with state.read_locked(roots, read) as result:
+        assert result == used
+    assert len(seen) == int(passes)
+    assert roots.state_root.exists() == (after == "present")  # a reader alone creates nothing
+
+
+@rows("Chain, as PID:creation time")
+def test_recycled_parents(row: list[str]) -> None:
+    ops = FakeProcessOps()
+    links = [tuple(map(int, link.split(":"))) for link in row[0].split(" → ") if ":" in link]
+    pids = [pid for pid, _ in links]
+    ops.times = dict(links)
+    ops.parents = dict(zip(pids, [*pids[1:], int(row[0].split(" → ")[-1])]))
+    assert ", ".join(map(str, process.ancestor_pids(pids[0], win32_ops=ops))) == row[1]
+
+
+@rows("Arguments")
+def test_command_line_sizes(row: list[str]) -> None:
+    argv = row[0].split(", ")
+    line = process.quote_win_cmdline(argv)
+    linux = b"".join(arg.encode() + b"\0" for arg in argv)
+    assert [line, str(len(linux)), str(len(line.encode("utf-16-le")))] == row[1:]
+
+
+@pytest.mark.skipif(not Path("/proc/self/cmdline").exists(), reason="needs /proc")
+def test_only_linux_drops_a_trailing_empty_argument() -> None:
+    code = "import sys; print(flush=True); sys.stdin.read()"
+    with subprocess.Popen(
+        [sys.executable, "-c", code, "x", ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as child:
+        child.stdout.readline()
+        argv = process.process_argv(child.pid)
+        child.stdin.close()
+    assert argv[-2:] == [code, "x"]
+    ops = FakeProcessOps()
+    ops.argv[300] = ["codex.exe", ""]
+    assert process.process_argv(300, win32_ops=ops) == ["codex.exe", ""]
+    assert process._MAX_WIN_CMDLINE_BYTES == 65534
+
+
+@rows("Processes above the caller")
+def test_origins(monkeypatch: pytest.MonkeyPatch, row: list[str]) -> None:
+    *names, top = row[0].split(" → ")
+    ops = FakeProcessOps()
+    monkeypatch.setattr(process.os, "getpid", lambda: 900)
+    chain = [900, *(100 * (len(names) - index) for index in range(len(names)))]
+    ops.parents = dict(zip(chain, [*chain[1:], {"0": 0, "gone": 50}[top]]))
+    ops.times = {pid: pid for pid in chain}
+    for pid, name in zip(chain[1:], names):
+        words = name.split()
+        if words[0] == "loop":
+            words = ["python.exe", "-m", "portula", "_coord-run", "--name", words[1]]
+        ops.argv[pid], ops.images[pid] = words, rf"C:\bin\{words[0]}"
+    assert process.launch_origin("ops", win32_ops=ops) == row[1]

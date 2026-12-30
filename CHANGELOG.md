@@ -16,6 +16,10 @@
 
 ### Added
 
+- Add the first-principles technical report `docs/windows-and-mux-backend.md` on the tmux and
+  Zellij backends, private state on Windows, and process lineage, with its constants and
+  tables checked in `tests/test_windows_report.py` (#67).
+
 - Add `ZellijBackend`, the native Windows multiplexer, behind `MuxBackend`. On
   `win32`, `portula coord` and `portula attach` require native `zellij.exe >= 0.44.0`
   on `PATH` and fail with an actionable error before creating any state when it is

@@ -1,0 +1,403 @@
+# How portula keeps one coordinator session on tmux and on Windows
+
+This report explains three mechanisms that decide together whether portula may start,
+reuse, or stop a coordinator on a machine: the multiplexer backend, the private state
+folder, and the walk up the process tree. It is for engineers who know processes and files
+but not Windows internals. The reference pages are [the multiplexer
+boundary](mux-backend.md), [private files](windows-files.md), and [process
+identity](win32-process.md); the rule for who holds a baton is in [the baton
+protocol](baton-protocol.md).
+
+**Nothing in this report has run on Windows.** The Windows branches run on Linux behind
+injected stand-ins for Zellij, the Windows API, and the clock. [What still needs
+Windows](#what-still-needs-a-run-on-windows) lists what that leaves open.
+
+## Objective and tradeoffs
+
+**Objective:** the number of times portula acts on something it cannot prove is its own
+should be 0. Acting means reusing or stopping a session, trusting a state folder, or
+calling a process the coordinator.
+
+**What it gives up:** availability. A probe that proves nothing answers `unknown`, and a
+folder with an unfamiliar permission is refused, even when both are fine. That costs a
+person 1 manual step. The Windows path also costs 1 extra `zellij --version` call for each
+`coord` or `attach`, and up to 15 seconds of waiting for a new session.
+
+**Assumptions:**
+
+1. Processes of one user may be mistaken, but do not attack each other.
+2. Everything that writes portula's state takes its lock first and never deletes the lock file.
+3. A parent process was created no later than its child.
+4. `zellij.exe` keeps the command line and the pane titles that 0.44.0 documents.
+
+These are the values in the code that the examples below use.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `mux.ZELLIJ_MIN_VERSION` | `(0, 44, 0)` | Oldest accepted Zellij |
+| `mux.ZELLIJ_REFUSED_VERSIONS` | `((0, 46, 0),)` | Newer, but refused |
+| `mux.ZELLIJ_READY_TIMEOUT` | `15.0` | Seconds a new session has to show its coordinator |
+| `mux.ZELLIJ_STOP_TIMEOUT` | `10.0` | Seconds a killed session has to disappear |
+| `win32.FILE_ATTRIBUTE_REPARSE_POINT` | `0x400` | Marks a file or folder that can redirect |
+| `win32.PRIVATE_ACCESS` | `0xF00D01FF` | Rights nobody else may have |
+| `win32.LOCK_POLL` | `0.05` | Seconds between two attempts at a lock |
+| `win32.REPLACE_TIMEOUT` | `1.0` | Seconds to retry replacing a file in use |
+| `state.LOCK_TIMEOUT` | `30.0` | Seconds a command waits for the store |
+| `coord.SESSION_START_LOCK_TIMEOUT` | `20.0` | Seconds a start waits for another start |
+
+## One contract, two multiplexers
+
+A **terminal multiplexer** keeps programs running when their window closes and lets a
+terminal attach to them again. portula needs one so that a coordinator outlives the terminal
+it was started in. `MuxBackend` is the contract, `TmuxBackend` fulfils it on Linux and macOS,
+and `ZellijBackend` on native Windows. `sys.platform` alone decides: `win32` gets Zellij and
+everything else gets tmux. Neither falls back to the other, because a fallback could start a
+second coordinator that the first multiplexer cannot see.
+
+| Operation | `TmuxBackend` | `ZellijBackend` |
+| --- | --- | --- |
+| `resolve_target` | Find `tmux` | Find `zellij.exe` and check its version |
+| `probe` | 1 call if absent, 2 if present | The same, but no pane query for a session it does not own |
+| `list_states` | 1 call for all batons | 1 call, and 1 more for each live session it owns |
+| `start` | Create and tag the session in one command | Write 3 files, create the session, wait for its pane |
+| `attach_plan` | The arguments to attach | The same |
+| `attach_command` | One line for a POSIX shell | One line for PowerShell |
+| `attach` | Refuse a cycle, then attach | Check ownership again, then attach |
+| `update_status` | Set the status line | Rename the coordinator's tab |
+| `stop` | Kill by session ID | Kill by name, confirm, remove the files |
+| `socket_label` | Name of the private socket | Path of the private socket folder |
+| `session_label` | `portula-ops` | `portula-ops-<hash>` |
+
+A probe answers with one of 4 states. `absent` allows a start, `alive` a reattachment, and
+`dead` a stop followed by a start. `unknown` allows no start. Folding `unknown` into
+`absent` would start a second coordinator whenever Zellij is slow to answer.
+
+### The version gate
+
+portula takes the first `major.minor.patch` that `zellij --version` prints and compares it as
+three integers, not as text: as text, `0.100.0` sorts before `0.44.0`, although it is newer.
+0.46.0 passes the minimum but opens a floating setup screen that takes the keys and that no
+option turns off. 0.46.1 added the option, so exactly one version is excluded.
+
+| Reported version | Compared as | Decision |
+| --- | --- | --- |
+| `zellij 0.9.12` | `(0, 9, 12)` | refused |
+| `zellij 0.43.1` | `(0, 43, 1)` | refused |
+| `zellij 0.44.0` | `(0, 44, 0)` | accepted |
+| `zellij 0.45.1` | `(0, 45, 1)` | accepted |
+| `zellij 0.46.0` | `(0, 46, 0)` | refused |
+| `zellij 0.46.1` | `(0, 46, 1)` | accepted |
+| `zellij 0.100.0-rc1` | `(0, 100, 0)` | accepted |
+| `something else` | — | refused |
+
+The gate runs before the store exists, so a missing or refused `zellij.exe` leaves 0 files and
+0 batons behind. A `zellij.cmd`, a `tmux` on `PATH`, and a `zellij.exe` in the current folder
+do not count as Zellij.
+
+### Isolated names and configuration
+
+Your own Zellij sessions must stay out of reach. Each session therefore gets its own
+configuration and a private socket folder, and portula removes the `ZELLIJ` variables it
+inherited. The configuration turns off saved sessions and all of Zellij's own keys.
+
+The session name ends in the first 12 hexadecimal digits of a **SHA-256** hash, a fixed-size
+fingerprint, of the state folder and the baton name. The same input always gives the same
+name, so no list of names has to be stored.
+
+| Baton | State folder | Session |
+| --- | --- | --- |
+| `ops` | `/srv/portula` | `portula-ops-948892ef6763` |
+| `ops` | `/srv/other` | `portula-ops-8a8a16f6a46f` |
+| `team.ops` | `/srv/portula` | `portula-team_ops-d05ae9abf8cd` |
+
+Without the hash, `team.ops` and `team_ops` would share a name, because `.` is replaced by
+`_`. Twelve digits are 48 bits. By the **birthday bound**, n(n − 1)/2 pairs divided by 2^48,
+1000 batons collide with a probability of about 1.8e-9.
+
+### Whose session is it?
+
+A name is a claim, not a proof. A Zellij session is the baton's own when 3 things hold:
+
+1. It is listed under *exactly* that name. A longer name with the same start is another session.
+2. The **launch record** `launch.json` in the state folder equals the one portula computes for
+   this baton now.
+3. If it has terminal panes, one of them is titled exactly `portula-coord:<session>` or
+   `portula-org:<session>`.
+
+The title is compared, never the command. A command contains the prompt and the repository's
+path, so a search for `portula-org:` in it would mistake a coordinator whose prompt mentions
+that text for an org chart.
+
+| What the probe finds | State | Own session? |
+| --- | --- | --- |
+| No session | `absent` | — |
+| Only a session with a longer name | `absent` | — |
+| The coordinator's pane | `alive` | yes |
+| Only the org chart's pane | `dead` | yes |
+| The coordinator's pane, but no launch record | `unknown` | no |
+| Only a pane titled `vim` | `unknown` | no |
+| Panes that cannot be listed | `unknown` | yes |
+
+The last row refuses a start but allows a stop: the record proves whose session it is, and
+only whether its coordinator runs is open. tmux needs no record, because portula stores a tag
+in the session itself.
+
+### Starting without pipes
+
+A **pipe** carries a child's output to its parent, and reading it ends only when every process
+that holds its other end has closed it. Zellij 0.44.0 to 0.45.1 on Windows start their server
+with the client's own handles. A captured `zellij attach --create-background` would therefore
+return when the *session* ends, perhaps days later. portula gives this one command the null
+device and a temporary file, which has no end to wait for.
+
+A successful start command does not prove that the coordinator runs, so portula lists the
+panes every 0.1 seconds until one has the coordinator's title.
+
+| Coordinator's pane appears | Waits | Seconds waited | Result |
+| --- | --- | --- | --- |
+| At the first listing | 0 | 0.0 | started |
+| At the third listing | 2 | 0.2 | started |
+| Never | 151 | 15.1 | stopped |
+
+The last row waits 151 times and not 150 because 0.1 has no exact binary form: 150 of them
+add up to slightly less than 15. If the session cannot be stopped either, its 3 files stay.
+Without them the retry could not recognize the session, and it would be `unknown` for good.
+
+### The org chart on the right
+
+`Ctrl+] o` shows the org chart beside the chat. It is a **split**, two panes that share the
+window, and not a floating pane, which lies on top. A floating chart would hide the
+conversation and could not stay open while you type.
+
+tmux opens the split at 45% and leaves the focus alone. Zellij can do neither for a split, so
+the new pane decides what the key meant. If a chart is already open, it closes that chart and
+itself. Otherwise it narrows itself by one step, returns the focus to the left, and shows the
+chart.
+
+| Presses of the key | Org charts open |
+| --- | --- |
+| 0 | 0 |
+| 1 | 1 |
+| 2 | 0 |
+| 3 | 1 |
+
+### Handoff and teardown
+
+A handoff replaces the host *inside* the coordinator's pane. The pane, its session, and the
+org chart beside it are not restarted, so after a switch from generation 1 to 2 the chart is
+still the same pane. The session ends only when the coordinator exits without a successor or
+the baton is released. `stop` checks ownership once more, kills the session by its exact
+name, waits up to 10 seconds for it to leave the listing, and then removes its files.
+
+A coordinator that stops its own session is killed by its own command and could not clean up
+afterwards. There the files go first, and the launch record is written back if the session
+survives.
+
+## Private state on Windows
+
+On Linux, a folder with mode `700` is private. Windows has no such number, so the same
+question takes 3 checks: does the path lead where it says, who owns it, and who may use it?
+
+### Paths that lead elsewhere
+
+A **reparse point** is a file or folder that tells Windows to continue somewhere else.
+Symbolic links are one kind. **Junctions**, links between folders, are another, and Python's
+`is_symlink` does not report them. All kinds have bit `0x400` set in their attributes, so
+portula tests that bit and not a list of kinds.
+
+| Attributes | With `0x400` | Decision |
+| --- | --- | --- |
+| `0x10` (folder) | `0x0` | accepted |
+| `0x20` (file) | `0x0` | accepted |
+| `0x410` (junction) | `0x400` | refused |
+| `0x420` (symbolic link to a file) | `0x400` | refused |
+
+Every folder on the way is tested, before `..` is resolved. In `C:\work\link\..\state`,
+resolving first would give `C:\work\state` and hide that the path went through `link`. A path
+that does not exist yet passes. One that cannot be inspected does not.
+
+### Owner and permissions
+
+A **SID** is the identifier of a Windows user or group, such as `S-1-1-0` for everyone. A
+**DACL** is the list of permissions on an object, and each entry grants or denies one SID a
+set of rights, encoded as the bits of a **mask**. The current user must own the object, and no
+entry may grant another SID a right in `0xF00D01FF`. That constant covers reading, writing,
+deleting, and changing permissions or owner. It leaves out the right to read the permission
+list (`0x20000`) and to wait for the object (`0x100000`), which disclose no content.
+
+| Grant to another SID | Mask | With `0xF00D01FF` | Decision |
+| --- | --- | --- | --- |
+| Read data | `0x1` | `0x1` | refused |
+| Read and execute | `0x1200A9` | `0xA9` | refused |
+| Full control | `0x1F01FF` | `0xD01FF` | refused |
+| Read permissions and wait | `0x120000` | `0x0` | accepted |
+
+By hand, for the second row: `0x1200A9` is `0x120000` plus `0xA9`. The first part has no bit
+in common with the constant and the second lies inside it, so `0xA9` remains.
+
+A **null** DACL means that everyone may do everything, and is refused. An *empty* one grants
+nothing to anyone, and is private. Denials are ignored: subtracting them could only make an
+unsafe object look safe. The Windows system account gets no exception, so a folder with the
+permissions that Windows usually hands down, full control for that account included, is
+refused. portula creates its own folders with 1 entry, for you, which new files inherit. It
+never repairs an existing folder, because it cannot know whose data that would hide.
+
+### Locks and the first writer
+
+Every command locks the first byte of `store.lock` with `LockFileEx`. Readers share the lock
+and a writer needs it alone. Windows could wait inside the call without a limit, so portula
+asks for an immediate answer and tries again: after a refusal it sleeps for the smaller of
+0.05 seconds and the time left.
+
+| Held by | Request | Budget | Attempts | Sleeps | Result |
+| --- | --- | --- | --- | --- | --- |
+| nobody | writer | 0 | 1 | — | acquired |
+| reader | reader | 0 | 1 | — | acquired |
+| reader | writer | 0.12 | 4 | 0.05, 0.05, 0.02 | timeout |
+| writer | reader | 0.12 | 4 | 0.05, 0.05, 0.02 | timeout |
+
+A reader must not create anything, so before the first write there is no file to lock. It
+reads without one and then looks again. If the lock file has appeared, a **first writer** was
+at work at the same time, and the result, or the error, is thrown away.
+
+| Lock file before | Lock file after | Passes | Result used |
+| --- | --- | --- | --- |
+| absent | absent | 1 | first |
+| absent | present | 2 | second |
+| present | present | 1 | first |
+
+The second pass holds the lock, so 2 passes are the maximum for 1 lock file. The proof needs
+assumption 2: if someone deleted the lock file, "still absent" would prove nothing. Two first
+writers are ordered too. Both may open or create the file, but only one gets the lock. Two
+that create the same *folder* are not: the loser finds it there, and checks it like any other.
+
+## Which process is above me?
+
+An environment is inherited by every child, so it cannot tell the coordinator from an agent
+that the coordinator started. The chain of parent processes can.
+
+### Reused process IDs
+
+A **PID** is a number that the system gives to a process and reuses after its end. On Linux a
+process whose parent dies gets a new parent, so the recorded parent is alive. Windows keeps
+the old number. It may by now belong to a stranger.
+
+A **creation time** tells them apart. Windows records it in ticks of 100 nanoseconds. A parent
+must not be newer than its child: a process created at tick 31 cannot have started one that
+was created at tick 30. Equal times pass. All times are read again after the walk, and the
+chain is cut at the first one that changed.
+
+| Chain, as PID:creation time | Accepted PIDs |
+| --- | --- |
+| `300:30 → 200:20 → 100:10 → 0` | `300, 200, 100` |
+| `300:30 → 200:30 → 100:10 → 0` | `300, 200, 100` |
+| `300:30 → 200:31 → 100:10 → 0` | `300` |
+| `300:30 → 200:20 → 300` | `300, 200` |
+
+Checking only the PID would accept all of the third chain. The check is necessary but not
+sufficient: a reused PID with an *older* creation time cannot exist unless the clock was set
+back.
+
+### Reading a command line
+
+On Linux, `/proc/<pid>/cmdline` holds the arguments of a process, each ended by a zero byte.
+Windows stores 1 string for the whole command line in the **PEB**, the process environment
+block, inside the memory of the process. portula follows 2 pointers to it, reads it, and lets
+Windows split it into arguments. The string is **UTF-16**, 2 bytes for most characters. These
+are the sizes for the same arguments:
+
+| Arguments | As a Windows string | Linux bytes | Windows bytes |
+| --- | --- | --- | --- |
+| `codex.exe`, `resume` | `codex.exe resume` | 17 | 32 |
+| `codex.exe`, `two words` | `codex.exe "two words"` | 20 | 42 |
+| `codex.exe`, `λ😀` | `codex.exe λ😀` | 17 | 26 |
+
+For the first row, Linux stores 9 + 1 + 6 + 1 = 17 bytes. The Windows string has
+9 + 1 + 6 = 16 characters of 2 bytes, which is 32.
+
+The two agree in what portula needs, an exact list of arguments or an empty list when it
+cannot be read. They differ in 4 ways:
+
+- Windows can report a *trailing empty argument*. The Linux reader drops it.
+- The string's length field allows at most 65534 bytes. A longer claim is refused.
+- The layout of the PEB depends on the processor. portula reads only a process of its own
+  kind, x86 or x64, and any other gives an empty list.
+- A process may rewrite its own command line. On Windows portula therefore also asks the
+  system for the program file, and a host must match by *that* name.
+
+### From a chain to an answer
+
+portula walks up to the loop that runs the baton, `_coord-run --name ops`, and counts the
+agent hosts below it. One host is the coordinator, and a second was started by the first.
+
+| Processes above the caller | Origin |
+| --- | --- |
+| `codex.exe → loop ops → 0` | `launched` |
+| `powershell.exe → codex.exe → loop ops → 0` | `launched` |
+| `claude.exe → powershell.exe → codex.exe → loop ops → 0` | `nested` |
+| `codex.exe → node.exe codex.js → loop ops → 0` | `launched` |
+| `codex.exe → loop other → 0` | `outside` |
+| `powershell.exe → explorer.exe → 0` | `outside` |
+| `powershell.exe → explorer.exe → gone` | `unknown` |
+| `codex.exe → loop ops → gone` | `launched` |
+
+The fourth row is one session: a script that starts the real program of the same name
+directly. Linux recognizes such a pair by its terminal group, which Windows does not have.
+
+`gone` is a parent that has already ended. Below it, "no loop above me" is not proven, so the
+answer is `unknown`. The last row shows that a gap *above* the loop does no harm. The same
+environment therefore gets different answers. `portula handoff` refuses `nested` and
+`outside`, but not `unknown`, because a sandbox may hide the processes of an honest
+coordinator.
+
+## Scenarios
+
+| Scenario | What happens |
+| --- | --- |
+| First start on Windows | Version gate, store, start lock, 3 files, session, pane. Any failure stops the rest. |
+| Two starts at once | One takes the start lock. The other waits up to 20 seconds, then finds `alive` and starts nothing. |
+| The coordinator's pane dies, the chart stays open | The probe says `dead`. The next `coord` stops the session and starts a new one. |
+| A pane is killed before it read its environment | Its snapshot file stays. The next start for that session deletes it under the start lock, so the new coordinator never gets the old environment. |
+| A scanner holds a file that portula replaces | The replacement is retried for up to 1 second. Access denied is not retried, since waiting does not help. |
+| Zellij is removed while a baton is active | `coord` and `attach` refuse. `portula tui` shows `—` and goes on. |
+| **Must not act:** another session has a similar name | It is not listed under the exact name, so it is neither reused nor stopped. |
+| **Must not act:** a read before the first write | No folder, lock file, or store is created. |
+| **Must not act:** a parent's PID belongs to a newer process | The walk stops below it, whatever that process is called. |
+| **Must not act:** an existing folder has other users' permissions | It is refused and left as it is. |
+
+None of these keeps a history. After a failure, the next command starts from a new observation.
+
+## Limits
+
+| Assumption | How it fails | What bounds the damage |
+| --- | --- | --- |
+| No attackers | A process of the same user can write a launch record or rename itself to `codex.exe`. | Nothing. None of this separates one user's processes. |
+| Zellij behaves as documented | A later release can start and take no keys, as 0.46.0 did, and still read as `alive`. | Nothing detects it. Only known versions are refused. |
+| A name stays with its session | A session created again under the name between the check and the kill is killed. tmux kills by an ID that is never reused. | The start lock keeps portula's own starts out of that window. |
+| The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
+| Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. |
+| The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. |
+| Folders do not change while they are checked | A parent folder replaced between the check and its use redirects the path. | The opened lock file is checked again, other files are not. |
+| Calls return | The budgets count sleeps between calls, not a call that hangs. | Zellij commands stop after 30 seconds. A file call has no limit. |
+
+### What still needs a run on Windows
+
+Linux tests show what portula does with an answer from Windows. They cannot show that Windows
+gives that answer. This list has not been run:
+
+| Area | What only Windows can show |
+| --- | --- |
+| **ConPTY**, the Windows layer between a console program and its terminal | A host's screen, resizing, and colors inside a Zellij pane, and that a detached session outlives its terminal |
+| Key delivery | That `Ctrl+]` arrives as one of its two bound forms, in Windows Terminal and in the older console |
+| Permissions | That a new folder has exactly 1 entry, that files inherit it, and that a second account is locked out |
+| Reparse points | That junctions are refused on a real drive, and how folders of file-sync tools are marked |
+| Locks | That two processes exclude each other with `LockFileEx`, and that Windows releases the lock of a killed one |
+| Process inspection | That the PEB of a real `codex.exe` can be read, and which origin an ordinary desktop terminal gets |
+| Zellij | Start without pipes, stop from inside the pane, and the width of the org chart |
+| Hosts installed as `.cmd` files | How a prompt reaches them; see [#78](https://github.com/xu-hao/portula/issues/78) |
+
+## Checking this report
+
+`python -m pytest tests/test_windows_report.py` runs the implementation and compares it with
+the constants, the operations, and every table above that has a computed column. The handoff
+and teardown rules are tested in `tests/test_zellij_backend.py`.
