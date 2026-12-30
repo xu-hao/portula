@@ -311,6 +311,12 @@ def test_native_check_needs_a_native_validator_on_windows(tmp_path):
     assert checker.native_command("claude", platform="linux", path=str(tmp_path)) == "claude"
 
 
+def test_howhard_description_is_within_the_length_that_howhard_accepts():
+    """howhard refuses to route any task in a repository whose description is longer."""
+    text = (ROOT / ".howhard-description").read_text(encoding="utf-8")
+    assert text.strip() and len(text) <= 1000
+
+
 def test_hook_manifests_register_only_session_context_hooks():
     from portula.cli import build_parser
 
