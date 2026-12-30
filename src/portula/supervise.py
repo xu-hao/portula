@@ -96,18 +96,16 @@ def _end(proc: subprocess.Popen[bytes], signum: int, terminate_seconds: float) -
     """Ask the host and its group to leave, and kill what is left of them after the bound."""
     deadline = time.monotonic() + terminate_seconds
     if _WINDOWS:
-        with contextlib.suppress(OSError, ValueError):
-            proc.send_signal(signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
-    else:
-        _signal_group(proc.pid, signum)
-        _signal_group(proc.pid, signal.SIGCONT)  # a stopped process acts on no other signal
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=terminate_seconds)
-    if _WINDOWS:
+        # Windows has no signal that asks one console program to leave and spares the others on
+        # the same console. The host and the live processes below it are ended at once.
         process.terminate_win32_tree(proc.pid)
         if proc.poll() is None:
             proc.kill()
     else:
+        _signal_group(proc.pid, signum)
+        _signal_group(proc.pid, signal.SIGCONT)  # a stopped process acts on no other signal
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=terminate_seconds)
         # The group may outlive the host: its children get the rest of the same bound.
         while _group_exists(proc.pid) and time.monotonic() < deadline:
             time.sleep(_GROUP_POLL_SECONDS)
@@ -210,10 +208,8 @@ def run_host(
     ended = ENDED_SELF
     try:
         if _WINDOWS:
-            proc = subprocess.Popen(
-                list(argv), cwd=cwd, env=dict(env),
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,  # type: ignore[attr-defined]
-            )
+            # On the supervisor's console as before, so that the host keeps reading the keyboard.
+            proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env))
         else:
             try:
                 proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), preexec_fn=own_group_and_keyboard)

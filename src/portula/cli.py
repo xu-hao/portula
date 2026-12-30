@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 from typing import TextIO
 
-from . import __version__
+from . import __version__, mux
 from .config import Config, load_config
 from .coord import (
     coord_attach,
@@ -22,12 +22,13 @@ from .coord import (
     handoff_release,
     load_env_snapshot,
     old_store_notices,
+    pane_owned_env,
     resolve_baton_name,
     run_coord_loop,
 )
 from .files import refuse_symlink
 from .hooks import HOOK_EVENTS, run_hook
-from .mux import TMUX_BACKEND
+from .mux import TMUX_BACKEND, ZELLIJ_ORG_COMMAND
 from .org import (
     build_org_audit,
     build_org_events_view,
@@ -248,8 +249,14 @@ def build_parser() -> argparse.ArgumentParser:
     coord_run_parser.add_argument("--no-loop", action="store_true", default=False)
     coord_run_parser.add_argument("--tmux-socket", default=None)
     coord_run_parser.add_argument("--tmux-session", default=None)
+    coord_run_parser.add_argument("--mux-backend", choices=("tmux", "zellij"), default=None)
+    coord_run_parser.add_argument("--mux-session", default=None)
     coord_run_parser.add_argument("--cwd", default=None)
     coord_run_parser.add_argument("--env-file", default=None)
+
+    # portula _org-pane (internal: the org-chart pane `Ctrl+] o` opens in a Zellij session)
+    org_pane_parser = subparsers.add_parser(ZELLIJ_ORG_COMMAND, parents=[common])
+    org_pane_parser.add_argument("--mux-session", required=True)
 
     # portula handoff
     handoff_parser = subparsers.add_parser(
@@ -628,14 +635,19 @@ def _format_coord_text(result: Mapping[str, object]) -> str:
     if not result["attached"]:
         assert isinstance(baton, Mapping)
         plan = result["attach_plan"]
-        tmux = result["tmux"]
+        tmux = result.get("tmux", result.get("mux"))
         assert isinstance(plan, Mapping) and isinstance(tmux, Mapping)
         state = "started" if tmux.get("started") else "already running"
+        session = (
+            f"tmux_session: {tmux['session']} (socket {tmux['socket']}, {state})"
+            if "tmux" in result
+            else f"zellij_session: {tmux['session']} (socket folder {tmux['socket_dir']}, {state})"
+        )
         return "\n".join(
             [
                 f"baton: {_format_baton_text(baton).rstrip()}",
                 f"action: {result['action']}",
-                f"tmux_session: {tmux['session']} (socket {tmux['socket']}, {state})",
+                session,
                 f"host_command: {plan['command']}",
                 f"attach_command: {tmux['attach_command']}",
                 f"attach: {result['attach_hint']}",
@@ -652,7 +664,8 @@ def _format_attach_exit_text(result: Mapping[str, object]) -> str:
     running = "running" if result.get("session_running") else "stopped"
     return (
         f"Coordinator baton {result['name']!r} remains {baton['status']} on "
-        f"{baton['host']} (gen={baton['generation']}; tmux session {running}). Re-attach with: {hint}\n"
+        f"{baton['host']} (gen={baton['generation']}; {'zellij' if 'mux' in result else 'tmux'} "
+        f"session {running}). Re-attach with: {hint}\n"
     )
 
 
@@ -753,7 +766,9 @@ def main(
         if args.command == "_coord-run":
             # Before anything reads the environment or the working directory.
             if args.env_file is not None:
-                env_map = load_env_snapshot(Path(args.env_file), env_map)
+                env_map = load_env_snapshot(
+                    Path(args.env_file), env_map, owned=pane_owned_env(args.mux_backend)
+                )
             if args.cwd is not None:
                 try:
                     os.chdir(args.cwd)
@@ -957,6 +972,15 @@ def main(
                 stream=err_stream,
             )
 
+        if args.command == ZELLIJ_ORG_COMMAND:
+            return mux.ZELLIJ_BACKEND.org_pane(
+                state_root=config.roots.state_root,
+                session=args.mux_session,
+                env=env_map,
+                stdin=in_stream,
+                stdout=out_stream,
+            )
+
         name = resolve_baton_name(args.name, env=env_map)
         if args.command == "coord":
             result = coord_start(
@@ -998,7 +1022,18 @@ def main(
 
         if args.command == "_coord-run":
             tmux_target = None
-            if args.tmux_socket is not None and args.tmux_session is not None:
+            if args.mux_backend == "zellij":
+                if args.mux_session is None:
+                    raise PortulaError("_coord-run: --mux-backend zellij needs --mux-session")
+                tmux_target = mux.ZELLIJ_BACKEND.resolve_target(
+                    state_root=config.roots.state_root,
+                    name=name,
+                    env=env_map,
+                    action="_coord-run",
+                )
+                if tmux_target.session != args.mux_session:
+                    raise PortulaError("_coord-run: zellij session does not match the state root")
+            elif args.tmux_socket is not None and args.tmux_session is not None:
                 tmux_target = TMUX_BACKEND.resolve_target(
                     state_root=config.roots.state_root,
                     name=name,
@@ -1113,8 +1148,11 @@ def main(
         raise PortulaError(f"unhandled command: {args.command}")
     except PortulaError as exc:
         err_stream.write(f"portula: {exc}\n")
-        if args.command == "_coord-run" and args.tmux_socket is not None and in_stream.isatty():
-            # Keep the managed pane open so the failure is readable before tmux closes it.
+        managed_pane = args.command == "_coord-run" and (
+            args.tmux_socket is not None or args.mux_backend is not None
+        )
+        if managed_pane and in_stream.isatty():
+            # Keep the managed pane open so the failure is readable before it closes.
             err_stream.write("Press Enter to close this portula coord pane.\n")
             err_stream.flush()
             in_stream.readline()

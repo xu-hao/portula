@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS coordinator_baton (
     generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
     host TEXT NOT NULL CHECK (host IN ('codex', 'claude', 'agy')),
     session_id TEXT,
-    launch_mode TEXT NOT NULL DEFAULT 'tmux' CHECK (launch_mode IN ('tmux', 'agy-ls', 'codex-queue')),
+    launch_mode TEXT NOT NULL DEFAULT 'tmux' CHECK (launch_mode IN ('tmux', 'zellij', 'agy-ls', 'codex-queue')),
     status TEXT NOT NULL CHECK (status IN ('pending_launch', 'active', 'released')),
     pending_prompt TEXT,
     reason TEXT,
@@ -400,8 +400,37 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         conn.execute(trigger_sql)
 
 
+def _widen_launch_modes(conn: sqlite3.Connection) -> None:
+    """Rebuild a baton table whose CHECK predates the ``zellij`` launch mode, keeping every row.
+
+    SQLite cannot alter a CHECK constraint, so the rows move to a table with the current one.
+    """
+    table = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'coordinator_baton'"
+    ).fetchone()
+    if table is None or "'zellij'" in str(table[0]):
+        return
+    conn.execute("ALTER TABLE coordinator_baton RENAME TO coordinator_baton_modes")
+    _create_schema(conn)
+    columns = ", ".join(sorted(_columns(conn, "coordinator_baton") & _columns(conn, "coordinator_baton_modes")))
+    # A damaged row stays as damaged as it was, instead of failing every write to the store.
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    try:
+        conn.execute(
+            f"INSERT INTO coordinator_baton ({columns}) SELECT {columns} FROM coordinator_baton_modes"
+        )
+    finally:
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
+    conn.execute("DROP TABLE coordinator_baton_modes")
+
+
 def _prepare_schema(conn: sqlite3.Connection) -> None:
     """Upgrade tables in this write transaction, keeping every existing row."""
+    _upgrade_tables(conn)
+    _widen_launch_modes(conn)
+
+
+def _upgrade_tables(conn: sqlite3.Connection) -> None:
     org_columns = _columns(conn, "org_nodes")
     if "baton" in org_columns:
         # Add missing columns before _create_schema attempts to index them. Older
@@ -1857,7 +1886,8 @@ class BatonStore:
                 raise PortulaError(f"store: expected a regular database file at {self.db_path}")
             try:
                 # SQLite would create it with the umask's mode; its journals inherit this one.
-                os.close(os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+                # Windows has no O_NOFOLLOW; _check_db_symlinks has refused links there.
+                os.close(os.open(self.db_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600))
             except OSError as exc:
                 raise PortulaError(f"store: cannot open {self.db_path}: {exc}") from exc
             conn: sqlite3.Connection | None = None

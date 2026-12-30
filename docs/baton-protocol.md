@@ -293,7 +293,7 @@ no shell that could resume it.
 | `SIGTERM` or `SIGKILL` ends the host | A process that the kernel cannot end blocks the pane. | After 10 more seconds the loop fails with an error instead of starting a second host next to it. |
 | The store can be read again | While every read fails, a handoff is not noticed. | The host can still exit by itself, and the loop then follows the baton as before. |
 | The grace window is long enough | A host that needs more than 5 seconds loses the end of its answer. | `handoff_grace_seconds`, up to 60. The state is on the tickets, not in the answer. |
-| A terminal on Linux or macOS | On Windows there are no process groups or sessions: the host is asked to leave with `CTRL_BREAK`, then it and every process below it are ended, detached ones included. The coordinator loop itself does not run on Windows yet. | Only the [verified process tree](win32-process.md) is ended, never a process that reused a PID. |
+| A terminal on Linux or macOS | Windows has no process groups or sessions, and no signal that asks one console program to leave. After the grace window the host and every live process below it are ended at once; the termination bound is not used, and the console mode is not restored. A detached worker survives only if the process that started it has exited, which breaks the chain of parents. | Only the [verified process tree](win32-process.md) is ended, never a process that reused a PID. |
 
 The protocol limits who is *recorded* as holder. Inside the pane the supervisor ends an old
 holder within the bounds above. It cannot stop one that runs elsewhere, such as a host

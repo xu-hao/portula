@@ -145,7 +145,9 @@ Each member is then opened with `PROCESS_TERMINATE`, and `TerminateProcess` is c
 only if the handle's creation time still equals the one that was read and the process
 is still alive. A process that exited, was replaced, or cannot be opened is skipped, and
 the walk goes on. The result lists the PIDs that were ended, root first. Windows has no
-sessions to detach into, so a process below the root is ended wherever it runs.
+sessions to detach into, so a live process below the root is ended wherever it runs. The
+walk follows live parents only: a worker whose launcher has exited is no longer reachable
+from the root, and survives.
 
 ## Executable lookup and quoting for backends
 
