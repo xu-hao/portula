@@ -620,7 +620,7 @@ is retried at the next poll, and `--no-loop` attachments are not ended at all.
 Each attachment in the `--json` result of the loop says how it ended:
 `"ended": "self-exit"` or `"ended": "supervisor-terminated"`. `SIGINT` sent to the
 loop is passed on to the host; `SIGTERM` and `SIGHUP` end the host with the loop, so
-it is never left behind. [The baton protocol](baton-protocol.md#ending-the-host-whose-baton-has-left)
+it is never left behind. [The baton protocol](baton-protocol.md)
 derives the bounds and their limits.
 
 When a host has exited, the loop
