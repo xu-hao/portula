@@ -175,13 +175,11 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
         updated_at = _optional_utc(entry.get("updated_at"))
         for window_name, used in zip(_WINDOWS, (s5_used, w7_used)):
             window = entry[window_name]
-            observed_at: str | None = None
+            observed_at = _optional_utc(window.get("measured_at")) or _optional_utc(
+                window.get("observed_at")
+            )
             if used is not None:
-                observed_at = (
-                    _optional_utc(window.get("measured_at"))
-                    or _optional_utc(window.get("observed_at"))
-                    or updated_at
-                )
+                observed_at = observed_at or updated_at
             agents[lower_name][f"{window_name}_reset_at"] = _optional_utc(window.get("reset_at"))
             agents[lower_name][f"{window_name}_observed_at"] = observed_at
         probe = entry.get("probe")
@@ -240,40 +238,84 @@ def _window_reset_passed(info: Mapping[str, object], window: str, now_dt: dateti
     return reset_at is not None and now_dt >= parse_iso_datetime(reset_at)
 
 
+def _keep_known_usage(
+    snapshot: Mapping[str, object], earlier: Mapping[str, object] | None, now_dt: datetime
+) -> None:
+    """Give a window that lost its percentage, but not its reset time, the one seen before.
+
+    agroute stops printing an old percentage after a failed probe. Within one window usage
+    only grows, so the earlier figure remains a lower bound until that window resets.
+    """
+    if earlier is None:
+        return
+    for host, info in snapshot["agents"].items():
+        before = earlier["agents"].get(host)
+        if before is None:
+            continue
+        for window in _WINDOWS:
+            used, reset_at = f"{window}_used_pct", f"{window}_reset_at"
+            if (
+                info[used] is None
+                and info[reset_at] is not None
+                and info[reset_at] == before[reset_at]  # the same window, not its successor
+                and before[used] is not None
+                and not _window_reset_passed(info, window, now_dt)
+            ):
+                info[used] = before[used]
+                info[f"{window}_observed_at"] = before[f"{window}_observed_at"]
+        known = [info[f"{w}_used_pct"] for w in _WINDOWS if info[f"{w}_used_pct"] is not None]
+        info["effective_headroom_pct"] = round(100.0 - max(known), 6) if known else None
+
+
 def _outdated_evidence(
-    info: Mapping[str, object], *, now_dt: datetime, stale_after: float
-) -> list[tuple[str, str | None]]:
-    """Why one host's evidence needs a probe, as ``(reason, window)`` pairs."""
+    info: Mapping[str, object],
+    before: Mapping[str, object] | None,
+    *,
+    now_dt: datetime,
+    stale_after: float,
+) -> list[tuple[str, str | None, str | None]]:
+    """Why one host's evidence needs a probe, as ``(reason, window, reset_at)``.
+
+    *before* is the host in the caller's previous snapshot: ``agr usage show`` prints a
+    window that has reset as empty, so only an earlier read says when that happened.
+    """
     if info["enabled"] is not True:  # agroute probes enabled hosts only
         return []
-    outdated: list[tuple[str, str | None]] = []
+    outdated: list[tuple[str, str | None, str | None]] = []
     dated: list[tuple[str | None, object]] = [
         (window, info[f"{window}_observed_at"])
         for window in _WINDOWS
         if info[f"{window}_used_pct"] is not None
     ]
-    if not dated:
+    has_figures = bool(dated)
+    if not has_figures:
         if info["rate_limited"]:  # a refusal is evidence, without any percentage
             dated = [(None, info["updated_at"])]
         else:
-            outdated.append(("missing", None))
+            outdated.append(("missing", None, None))
     for window, observed_at in dated:
         if observed_at is None:
-            outdated.append(("missing", window))
+            outdated.append(("missing", window, None))
         elif (now_dt - parse_iso_datetime(observed_at)).total_seconds() > stale_after:
-            outdated.append(("stale", window))
-    outdated.extend(
-        ("window_reset", window)
-        for window in _WINDOWS
-        if _window_reset_passed(info, window, now_dt)
-    )
+            outdated.append(("stale", window, None))
+    for window in _WINDOWS:
+        used = info[f"{window}_used_pct"]
+        reset_at = info[f"{window}_reset_at"]
+        observed_at = info[f"{window}_observed_at"]
+        blank = used is None and reset_at is None and observed_at is None
+        if blank and before is not None:
+            reset_at = before[f"{window}_reset_at"]
+        if reset_at is not None and now_dt >= parse_iso_datetime(reset_at):
+            outdated.append(("window_reset", window, reset_at))
+        # A dated window with no figure and no reset time is one the provider reports empty.
+        elif has_figures and used is None and (blank or info[f"{window}_reset_at"] is not None):
+            outdated.append(("missing", window, None))
     return outdated
 
 
 def _already_attempted(
     info: Mapping[str, object],
-    reason: str,
-    window: str | None,
+    reset_at: str | None,
     *,
     last_probe_at: str | None,
     now_dt: datetime,
@@ -292,7 +334,7 @@ def _already_attempted(
     if not attempts or (now_dt - max(attempts)).total_seconds() >= stale_after:
         return False
     # A window that reset after the attempt has news that the attempt could not report.
-    return reason != "window_reset" or max(attempts) >= parse_iso_datetime(info[f"{window}_reset_at"])
+    return reset_at is None or max(attempts) >= parse_iso_datetime(reset_at)
 
 
 def _end_probe(proc: subprocess.Popen) -> None:
@@ -350,6 +392,7 @@ def refresh_usage_snapshot(
     env: Mapping[str, str] | None = None,
     now: str | None = None,
     last_probe_at: str | None = None,
+    previous: Mapping[str, object] | None = None,
     snapshot_timeout: float = 30.0,
 ) -> dict[str, object]:
     """Return ``{"snapshot": ..., "refresh": ...}``, probing first when evidence is outdated.
@@ -364,6 +407,10 @@ def refresh_usage_snapshot(
     probe. Pass that time back as ``last_probe_at``, so that a probe that could not record
     its own attempt is not repeated at once.
 
+    Pass the ``snapshot`` of the last result back as ``previous``. ``agr`` erases the reset
+    time of a window that has reset, and the percentage of an old window after a failed
+    probe; *previous* dates the first and, for the same unexpired window, restores the second.
+
     At most one probe runs, for ``coord.quota_probe_timeout_seconds`` plus a short time to
     end it, between at most two snapshot reads of ``snapshot_timeout`` each.
     """
@@ -373,6 +420,8 @@ def refresh_usage_snapshot(
     remembered = (
         None if last_probe_at is None else parse_iso_utc(last_probe_at, field="last_probe_at")
     )
+    if previous is not None and not isinstance(previous.get("agents"), dict):
+        raise PortulaError("quota: invalid previous usage snapshot")
     triggers: list[dict[str, object]] = []
 
     def result(
@@ -400,21 +449,25 @@ def refresh_usage_snapshot(
             missing = "agr_not_found" if coord.quota_cmd is None else "quota_disabled"
             return result(None, "skipped", missing, str(exc))
 
-    def read() -> dict[str, object]:
-        return fetch_usage_snapshot(
+    def read(earlier: Mapping[str, object] | None) -> dict[str, object]:
+        fetched = fetch_usage_snapshot(
             coord, config_dir=config_dir, cwd=cwd, env=env_map, timeout=snapshot_timeout
         )
+        _keep_known_usage(fetched, earlier, now_dt)
+        return fetched
 
-    snapshot = read()
+    snapshot = read(previous)
     stale_after = float(coord.quota_stale_after_seconds)
     due = False
     for host, info in snapshot["agents"].items():
-        for reason, window in _outdated_evidence(info, now_dt=now_dt, stale_after=stale_after):
+        before = None if previous is None else previous["agents"].get(host)
+        for reason, window, reset_at in _outdated_evidence(
+            info, before, now_dt=now_dt, stale_after=stale_after
+        ):
             triggers.append({"host": host, "reason": reason, "window": window})
             due = due or not _already_attempted(
                 info,
-                reason,
-                window,
+                reset_at,
                 last_probe_at=remembered,
                 now_dt=now_dt,
                 stale_after=stale_after,
@@ -446,7 +499,7 @@ def refresh_usage_snapshot(
     )
     # Read again even after a failure: agroute keeps what the probe reached before it.
     try:
-        snapshot = read()
+        snapshot = read(snapshot)
     except PortulaError as exc:
         failure = failure or ("snapshot_reread_failed", str(exc))
     if failure is not None:

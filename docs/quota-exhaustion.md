@@ -31,7 +31,10 @@ quota.
 2. The two shared windows, 5 hours and 7 days, are what stops a host.
 3. Within one window, usage only grows. It falls only when the window resets.
 4. `agroute` and portula run on one machine, with one clock.
-5. The caller polls, and passes the time of its last probe back.
+5. The caller polls, and passes back the time of its last probe and the snapshot it last got.
+6. `agr usage show` prints empty and dropped windows as described under
+   [figures that the tool takes back](#figures-that-the-tool-takes-back) (seen with
+   agroute 0.20.0).
 
 ## Terms
 
@@ -62,6 +65,8 @@ Three things spoil this simple test, and each adds one condition.
 - **The window may have reset.** A figure of 100 whose `reset_at` has passed describes a
   window that no longer exists. Without this condition, portula would switch hosts 1 second
   after the quota came back. Such a window does not count until a new figure arrives.
+  `agr usage show` already prints it as empty; a custom quota command may still print the old
+  figure and time.
 - **There are two windows.** Either one stops the host, so the headroom is set by the fuller
   one. With $W$ the set of windows that have a known $u_w$ and have not reset:
 
@@ -105,25 +110,45 @@ With no eligible target the host is still reported as exhausted, but none is rec
 The third row shows the cost of following priority: `agy` with 25% left comes before `codex`
 with 100% left.
 
+## Figures that the tool takes back
+
+`agr usage show` does not print everything it has measured. A window can lose its figure in
+two ways, and can also never have had one:
+
+| What happened | `used_pct` | `reset_at` | Observation time | Probe | Figure kept from before |
+| --- | --- | --- | --- | --- | --- |
+| The window has reset | `null` | `null` | none | yes | no |
+| An old figure after a failed probe | `null` | kept | kept | yes | yes |
+| The provider says it has no figure | `null` | `null` | kept | no | no |
+
+The first shape is also how a window that was never reported looks. The second is the
+dangerous one: a 100% figure disappears while its window is still running, and a full host
+would read as unknown. Since usage only grows within a window (assumption 3), the last figure
+seen for the same `reset_at` is still a lower bound, so `refresh_usage_snapshot` puts it back.
+It takes it from its own first read, or from `previous`, the snapshot of the caller's last
+call. This applies after every read, because a probe of all hosts exits successfully even
+when one host's check failed.
+
 ## When to ask for new figures
 
 Only enabled hosts are considered, because a probe asks no other. A host's evidence is
 **outdated** when
 
-- it is missing: no window has a percentage (and there is no refusal), or a percentage has no
-  time; or
-- it is older than $T$, the `quota_stale_after_seconds` setting (a refusal without
+- it is **missing**: no window has a percentage (and there is no refusal), a percentage has no
+  time, or one window has no percentage beside a measured one, unless the provider reported
+  it empty (the third shape); or
+- it is **stale**: older than $T$, the `quota_stale_after_seconds` setting (a refusal without
   percentages is as old as the host's `updated_at`); or
-- a window's `reset_at` has passed.
-
-A single empty window beside a measured one is not outdated: hosts often have no 5-hour
-figure while no session runs, and a probe need not create one.
+- a window has **reset**: its `reset_at` has passed. With `agr` the current snapshot no longer
+  says so, and `previous` does.
 
 Probing whenever something is outdated has a flaw. A host that is enabled but signed out
-never produces a figure, so every poll would probe it again. So a probe within the last $T$
-seconds, recorded by agroute for that host (`probe.attempted_at`) or remembered by the caller
-(`last_probe_at`), suppresses the next. One exception: a window that reset after that attempt
-is news it could not have reported.
+never produces a figure, so every poll would probe it again. The same holds for an idle
+host, whose 5-hour window stays empty. So a probe within the last $T$ seconds, recorded by
+agroute for that host (`probe.attempted_at`) or remembered by the caller (`last_probe_at`),
+suppresses the next. One exception: a window that reset after that attempt is news it could
+not have reported. Without `previous` the time of the reset is unknown, so the exception
+cannot apply, and the empty window waits for the limit like any missing figure.
 
 | Evidence | Measured | Last probe | Probe now |
 | --- | --- | --- | --- |
@@ -132,8 +157,13 @@ is news it could not have reported.
 | none | — | never | yes |
 | none | — | 599 s ago | no |
 | none | — | 600 s ago | yes |
-| 5h 100, reset 60 s ago | 60 s ago | 120 s ago | yes |
-| 5h 100, reset 60 s ago | 60 s ago | 30 s ago | no |
+| 5h blank, 7d 30 | 60 s ago | never | yes |
+| 5h blank, 7d 30 | 60 s ago | 120 s ago | no |
+| 5h blank after a reset 60 s ago | 60 s ago | 120 s ago | yes |
+| 5h blank after a reset 60 s ago | 60 s ago | 30 s ago | no |
+
+A blank window has no percentage and no times. "After a reset" means that `previous` named
+a `reset_at` for it.
 
 The gain over probing at every poll, for one host that can never report, polled every 60
 seconds for one hour:
@@ -157,8 +187,9 @@ If a host runs out just after it was measured, and nothing records that on its o
 figure stays current for 600 s. With a 60 s poll, the call that probes starts within 660 s,
 and its result is in by 784 s. This bound holds only when the probe succeeds.
 
-The probe runs in its own session, so it cannot read from or be interrupted by the
-coordinator's terminal. At the time limit portula first asks `agr` to stop, so that it can
+The probe gets no input. On Linux and macOS it also runs in its own session, so the
+coordinator's terminal cannot interrupt it. Windows has no such session: there a console
+interrupt may reach the probe (not verified). At the time limit portula first asks `agr` to stop, so that it can
 end what it started, and then kills the process group. Its error output goes to a file, so a
 process that stays behind cannot keep the call waiting.
 
@@ -166,10 +197,11 @@ process that stays behind cannot keep the call waiting.
 
 | Scenario | What happens |
 | --- | --- |
-| Healthy steady operation | One read per poll; no probe while figures are under 600 s old; not exhausted |
+| Healthy steady operation | One read per poll; no probe while every window has a figure under 600 s old; not exhausted |
+| Idle host with an empty 5-hour window | About one probe per 600 s, even when everything else is current |
 | Sudden exhaustion | The first snapshot that shows 100%, or a refusal, reports it |
 | Usage moving near the limit | By assumption 3 it only grows, so the answer flips once per window, at 100, not back and forth |
-| Recovery | At `reset_at` the old figure stops counting at once, with no probe needed for that |
+| Recovery | At `reset_at` the old figure stops counting at once; a caller that passes `previous` probes at its next call |
 | Cold start, no usage anywhere | One probe; if still nothing, not exhausted, and no other probe for 600 s |
 | Must **not** act | Exhaustion: unknown usage, 99% used, a reset window, low credit only. A switch: no eligible target. A probe: a disabled host |
 
@@ -198,11 +230,17 @@ nothing to evaluate.
 - **Other limits (assumption 2).** Per-model limits, which agroute lists under `tiers`, are
   not read, for the active host or for a target. Nothing bounds this.
 - **Old figures.** `evaluate_hard_exhaustion` does not look at age. A 100% window stays
-  exhausted until its `reset_at`, which is right by assumption 3; without a `reset_at` it
-  stays until a new figure replaces it. If a provider's usage can fall before `reset_at`,
-  against assumption 3, the old 100% lasts until the next successful probe. An old, low figure
-  can make a full host look like a good target. While probes succeed, a figure is at most $T$ old when polled; while they
-  fail, nothing bounds its age.
+  exhausted until its `reset_at`, which is right by assumption 3. If a provider's usage can
+  fall before `reset_at`, against that assumption, the old 100% lasts until a probe succeeds.
+  An old, low figure can make a full host look like a good target. A figure that was put back
+  can be as old as its window.
+- **Figures that cannot be put back.** A figure that `agr` dropped before the caller's first
+  call, or while the caller passed no `previous`, is lost: the window reads as unknown, and a
+  full host may be reported as not exhausted until a probe succeeds. The same holds for a
+  window without a `reset_at`, which cannot be told apart from its successor.
+- **A changed tool (assumption 6).** If `agr` printed dropped or reset windows differently,
+  figures might not be put back, and a reset might be noticed only when other figures grow
+  old. No check detects such a change.
 - **Back and forth.** The function does not apply `cooldown_seconds`. If two hosts' figures
   are wrong or old, a caller that acts on every answer could move between them repeatedly.
   Only the caller can bound that.
@@ -212,7 +250,8 @@ nothing to evaluate.
   a recorded attempt in the future is ignored.
 - **A forgetful caller (assumption 5).** Without `last_probe_at`, a probe that was stopped
   before agroute recorded it is repeated at the next poll, so each poll can take the full
-  time above. No lock stops two callers from probing at once.
+  time above. Without `previous`, a reset just after a probe is noticed up to $T$ late. No
+  lock stops two callers from probing at once.
 - **Processes left behind.** A process that moved to a session of its own survives the kill,
   unless `agr` ended it while stopping. If portula itself is killed during a probe, nothing in
   portula ends that probe. Without process groups (Windows), only `agr` itself is killed; the
@@ -220,7 +259,8 @@ nothing to evaluate.
 
 ## Checking this report
 
-The decision, target, probe and polling tables and the 124 s total are recomputed by:
+The decision, target, window-shape, probe and polling tables and the 124 s and 784 s totals
+are recomputed by the second file below; the terms, scenarios and failure tables are not:
 
 ```sh
 python -m pytest -q tests/test_quota_refresh.py tests/test_quota_refresh_report.py

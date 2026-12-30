@@ -733,12 +733,17 @@ yet, so `coord`, `handoff --check` and `handoff --auto` behave as described abov
 rules, with worked cases and limits.
 
 - `refresh_usage_snapshot` reads a snapshot as above. An enabled host's evidence is
-  outdated when it is missing, when it was measured more than `quota_stale_after_seconds`
-  ago, or when a window's `reset_at` has passed. Then portula runs `agr usage probe --json`,
-  found on `PATH` like the default quota command, and reads the snapshot again. A probe that
-  agroute recorded, or that the caller made, within `quota_stale_after_seconds` is not
-  repeated, unless the window reset after it. The probe runs without the terminal and is
-  ended, with its process group, after `quota_probe_timeout_seconds`.
+  outdated when it was measured more than `quota_stale_after_seconds` ago, when a window's
+  `reset_at` has passed, or when it is missing. A window without a percentage counts as
+  missing, which is how `agr usage show` prints one that has reset, unless the provider
+  reported it empty. Then portula runs `agr usage probe --json`, found on `PATH` like the
+  default quota command, and reads the snapshot again. A probe that agroute recorded, or that
+  the caller made, within `quota_stale_after_seconds` is not repeated. The probe gets no
+  input and is ended after `quota_probe_timeout_seconds` (on Linux and macOS with its process
+  group).
+- A caller passes its last snapshot back as `previous`. It dates a reset that `agr` has since
+  blanked, so that an earlier probe does not delay the next one, and it restores the
+  percentage that `agr` drops from an old, unexpired window after a failed probe.
 - With `quota_cmd` set, portula never probes, even if it names the default command. A skip
   or failed probe is reported with its reason and does not raise. With no snapshot source at
   all (`agr` absent, or `quota_cmd = []`) no snapshot is returned. A quota command that

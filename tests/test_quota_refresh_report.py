@@ -9,6 +9,7 @@ import pytest
 from portula import quota
 from portula.config import CoordConfig
 from test_quota_refresh import (  # noqa: F401 (agr is a fixture)
+    BLANK,
     FakeAgr,
     agent,
     agr,
@@ -79,17 +80,45 @@ def test_eligible_targets(row: list[str]) -> None:
 @pytest.mark.parametrize("row", table("Evidence"), ids=" ".join)
 def test_probe_decisions(agr: FakeAgr, row: list[str]) -> None:  # noqa: F811
     evidence, measured, last_probe, probe = row
+    previous = None
     if evidence == "none":
         entry = agent(None, None)
-    elif "reset" in evidence:
-        entry = agent(session_5h=window(100.0, age=seconds(measured), reset_in=-60))
+    elif "blank" in evidence:
+        entry = agent(30.0, 30.0, age=seconds(measured), session_5h=BLANK)
+        if "reset" in evidence:
+            full = window(100.0, reset_in=-int(re.search(r"reset (\d+) s ago", evidence)[1]))
+            previous = quota.parse_usage_snapshot(
+                raw_snapshot(claude=agent(session_5h=full), at_time=at(-300))
+            )
     else:
         entry = agent(40.0, 30.0, age=seconds(measured))
     agr.show(raw_snapshot(claude=entry))
 
-    refresh(agr, last_probe_at=None if last_probe == "never" else at(-seconds(last_probe)))
+    refresh(
+        agr,
+        previous=previous,
+        last_probe_at=None if last_probe == "never" else at(-seconds(last_probe)),
+    )
 
     assert ("probe" in agr.commands()) is (probe == "yes")
+
+
+@pytest.mark.parametrize("row", table("What happened"), ids=lambda row: row[0])
+def test_window_shapes(agr: FakeAgr, row: list[str]) -> None:  # noqa: F811
+    _, used, reset_at, observed, probe, kept = row
+    full = window(100.0, age=2000)
+    shown: dict[str, object] = {"used_pct": None if used == "null" else float(used)}
+    shown["reset_at"] = full["reset_at"] if reset_at == "kept" else None
+    if observed == "kept":
+        shown["observed_at"] = full["observed_at"]
+    previous = quota.parse_usage_snapshot(raw_snapshot(claude=agent(weekly_7d=full)))
+    agr.show(raw_snapshot(claude=agent(weekly_7d=shown)))
+
+    result = refresh(agr, previous=previous)
+
+    assert ("probe" in agr.commands()) is (probe == "yes")
+    figure = result["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"]
+    assert figure == (100.0 if kept == "yes" else None)
 
 
 @pytest.mark.parametrize("row", table("Staleness bound"), ids=" ".join)

@@ -41,6 +41,21 @@ def window(used: float | None, *, age: float = 60, reset_in: float | None = 3600
     }
 
 
+# What `agr usage show` (0.20.0) prints for a window whose reset has passed, and for one never
+# reported: no percentage and no times.
+BLANK: dict[str, object] = {"used_pct": None, "reset_at": None}
+
+
+def reported_empty(age: float = 60) -> dict[str, object]:
+    """A window that the provider said it has no figure for."""
+    return {**BLANK, "status": "reported", "observed_at": at(-age)}
+
+
+def dropped(entry: dict[str, object]) -> dict[str, object]:
+    """What `agr usage show` prints for an old window after a failed probe: the times stay."""
+    return {**entry, "used_pct": None}
+
+
 def agent(
     five: float | None = 20.0, week: float | None = 20.0, *, age: float = 60, **extra: object
 ) -> dict[str, object]:
@@ -59,11 +74,11 @@ def agent(
     return entry
 
 
-def raw_snapshot(**agents: dict[str, object]) -> dict[str, object]:
+def raw_snapshot(*, at_time: str = NOW, **agents: dict[str, object]) -> dict[str, object]:
     """A snapshot with three healthy hosts, except those given."""
     return {
         "format": "agroute-usage-snapshot-v1",
-        "evaluated_at": NOW,
+        "evaluated_at": at_time,
         "agents": {host: agents.get(host, agent()) for host in HOSTS},
     }
 
@@ -74,7 +89,25 @@ def raw_snapshot(**agents: dict[str, object]) -> dict[str, object]:
 
 FAKE_AGR = """
 import json, os, signal, subprocess, sys, time
+from datetime import datetime
 from pathlib import Path
+
+
+def as_agr_shows(text):
+    # agroute does not print a window whose reset has passed: it prints an empty one.
+    try:
+        data = json.loads(text)
+        now = datetime.fromisoformat(data["evaluated_at"])
+        for entry in data["agents"].values():
+            for name in ("session_5h", "weekly_7d"):
+                reset_at = entry[name].get("reset_at")
+                if reset_at and datetime.fromisoformat(reset_at) <= now:
+                    entry[name] = {"used_pct": None, "reset_at": None}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return text
+    return json.dumps(data)
+
+
 here = Path(__file__).parent
 args = sys.argv[1:]
 with open(here / "calls.jsonl", "a", encoding="utf-8") as fh:
@@ -85,7 +118,8 @@ if args == ["usage", "show", "--json"]:
     if (here / "probed").exists() and mode == "broken-after-probe":
         print("not json")
     else:
-        sys.stdout.write((after if (here / "probed").exists() and after.exists() else here / "show.json").read_text())
+        shown = after if (here / "probed").exists() and after.exists() else here / "show.json"
+        sys.stdout.write(as_agr_shows(shown.read_text()))
     sys.exit(0)
 assert args == ["usage", "probe", "--json"], args
 assert sys.stdin.read() == ""
@@ -113,6 +147,8 @@ class FakeAgr:
         self.show(raw_snapshot())
 
     def show(self, payload: object, *, after_probe: object = None) -> None:
+        for leftover in ("probed", "show_after_probe.json"):
+            (self.folder / leftover).unlink(missing_ok=True)
         (self.folder / "show.json").write_text(json.dumps(payload), encoding="utf-8")
         if after_probe is not None:
             (self.folder / "show_after_probe.json").write_text(json.dumps(after_probe), encoding="utf-8")
@@ -139,6 +175,8 @@ class FakeAgr:
 
 @pytest.fixture
 def agr(tmp_path: Path):
+    if os.name != "posix":
+        pytest.skip("the fake agr is a #! script, and these tests end its process group")
     fake = FakeAgr(tmp_path / "bin")
     try:
         yield fake
@@ -213,36 +251,48 @@ def test_the_staleness_bound_is_configurable_and_strict(
     [
         (agent(None, None), ("missing", None)),
         (
-            agent(session_5h={"used_pct": 10.0, "reset_at": None}, weekly_7d=window(None), updated_at=None),
+            agent(session_5h={"used_pct": 10.0, "reset_at": None}, weekly_7d=window(20.0), updated_at=None),
             ("missing", "session_5h"),
         ),
-        (agent(session_5h=window(100.0, reset_in=-1)), ("window_reset", "session_5h")),
-        (agent(session_5h=window(100.0, reset_in=0)), ("window_reset", "session_5h")),
+        (agent(session_5h=window(100.0, reset_in=-1)), ("missing", "session_5h")),
+        (agent(session_5h=window(100.0, reset_in=0)), ("missing", "session_5h")),
+        (agent(session_5h=BLANK), ("missing", "session_5h")),
+        (agent(weekly_7d=dropped(window(100.0))), ("missing", "weekly_7d")),
         (agent(None, None, rate_limited=True, age=601), ("stale", None)),
     ],
-    ids=["no-usage", "no-time", "reset-passed", "reset-now", "stale-refusal"],
+    ids=[
+        "no-usage",
+        "no-time",
+        "reset-passed",
+        "reset-now",
+        "blank-window",
+        "dropped-figure",
+        "stale-refusal",
+    ],
 )
 def test_each_kind_of_outdated_evidence_is_probed(
     agr: FakeAgr, entry: dict[str, object], trigger: tuple[str, str | None]
 ) -> None:
+    trigger_entry = [trigger]
     agr.show(raw_snapshot(agy=entry))
 
     result = refresh(agr)
 
     assert agr.commands() == ["show", "probe", "show"]
-    reason, name = trigger
-    assert result["refresh"]["triggers"] == [{"host": "agy", "reason": reason, "window": name}]
+    assert result["refresh"]["triggers"] == [
+        {"host": "agy", "reason": reason, "window": name} for reason, name in trigger_entry
+    ]
 
 
 @pytest.mark.parametrize(
     "entry",
     [
-        agent(None, 20.0),
+        agent(session_5h=reported_empty()),
         agent(None, None, enabled=False),
         agent(age=9000, enabled=False),
         agent(None, None, rate_limited=True),
     ],
-    ids=["one-empty-window", "disabled-without-usage", "disabled-stale", "fresh-refusal"],
+    ids=["reported-empty-window", "disabled-without-usage", "disabled-stale", "fresh-refusal"],
 )
 def test_evidence_that_a_probe_cannot_improve_is_left_alone(
     agr: FakeAgr, entry: dict[str, object]
@@ -384,16 +434,123 @@ def test_a_probe_is_not_repeated_within_the_staleness_bound(
         assert result["refresh"]["attempted_at"] is None
 
 
-@pytest.mark.parametrize("attempt, probed", [(-120, True), (-30, False)])
-def test_a_window_that_reset_after_the_last_attempt_is_probed(
-    agr: FakeAgr, attempt: int, probed: bool
-) -> None:
-    entry = agent(session_5h=window(100.0, reset_in=-60), probe={"attempted_at": at(attempt)})
-    agr.show(raw_snapshot(claude=entry))
+@pytest.mark.parametrize("attempt, probed", [(-10, False), (-599, False), (-600, True)])
+def test_a_blank_window_waits_for_the_probe_back_off(agr: FakeAgr, attempt: int, probed: bool) -> None:
+    agr.show(raw_snapshot(claude=agent(session_5h=BLANK, probe={"attempted_at": at(attempt)})))
 
-    refresh(agr)
+    result = refresh(agr)
 
     assert ("probe" in agr.commands()) is probed
+    assert result["refresh"]["reason"] == (None if probed else "recently_attempted")
+
+
+@pytest.mark.parametrize(
+    "attempt, remembered, probed",
+    [(-120, True, True), (-30, True, False), (-120, False, False)],
+    ids=["attempt-before-reset", "attempt-after-reset", "reset-time-unknown"],
+)
+def test_a_reset_dated_by_the_previous_snapshot_is_probed_after_an_earlier_attempt(
+    agr: FakeAgr, attempt: int, remembered: bool, probed: bool
+) -> None:
+    full = window(100.0, reset_in=-60)
+    previous = parse_usage_snapshot(raw_snapshot(claude=agent(session_5h=full), at_time=at(-300)))
+    agr.show(raw_snapshot(claude=agent(session_5h=full, probe={"attempted_at": at(attempt)})))
+
+    result = refresh(agr, previous=previous if remembered else None)
+
+    assert ("probe" in agr.commands()) is probed
+    assert result["refresh"]["triggers"] == [
+        {"host": "claude", "reason": "window_reset" if remembered else "missing", "window": "session_5h"}
+    ]
+
+
+def test_a_full_window_is_probed_at_the_first_call_after_it_resets(agr: FakeAgr) -> None:
+    full = agent(session_5h=window(100.0, reset_in=120), probe={"attempted_at": at(0)})
+    agr.show(raw_snapshot(claude=full))
+    before = refresh(agr)
+    assert before["refresh"]["outcome"] == "fresh"
+
+    later = agent(session_5h=window(100.0, reset_in=120), age=-100, probe={"attempted_at": at(0)})
+    later["weekly_7d"] = window(20.0, age=-100)
+    agr.show(raw_snapshot(claude=later, agy=agent(age=-100), codex=agent(age=-100), at_time=at(130)))
+    after = refresh(agr, now=at(130), previous=before["snapshot"])
+
+    assert after["refresh"]["triggers"] == [
+        {"host": "claude", "reason": "window_reset", "window": "session_5h"}
+    ]
+    assert after["refresh"]["outcome"] == "refreshed"
+
+
+@pytest.mark.parametrize("mode", ["fail", "ok"], ids=["probe-fails", "probe-exits-zero"])
+def test_a_figure_that_a_probe_drops_does_not_erase_an_exhaustion(agr: FakeAgr, mode: str) -> None:
+    # A probe of every host exits 0 even when one host's check failed and its figures were dropped.
+    full = window(100.0, age=2000)
+    agr.mode(mode)
+    agr.show(
+        raw_snapshot(claude=agent(weekly_7d=full)),
+        after_probe=raw_snapshot(claude=agent(weekly_7d=dropped(full))),
+    )
+
+    first = refresh(agr)
+
+    assert agr.commands() == ["show", "probe", "show"]
+    assert first["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"] == 100.0
+    assert first["snapshot"]["agents"]["claude"]["effective_headroom_pct"] == 0.0
+
+    # agr goes on printing no percentage, so the next call needs the snapshot of this one.
+    agr.show(raw_snapshot(claude=agent(weekly_7d=dropped(full), probe={"attempted_at": NOW})))
+    second = refresh(agr, previous=first["snapshot"])
+    for result in (first, second):
+        verdict = evaluate_hard_exhaustion(
+            result["snapshot"], active_host="claude", coord=CoordConfig(), now=NOW
+        )
+        assert [reason["code"] for reason in verdict["reasons"]] == ["weekly_7d_exhausted"]
+
+    forgotten = refresh(agr)
+    assert forgotten["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"] is None
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [
+        dropped(window(100.0, reset_in=7200)),
+        BLANK,
+        reported_empty(),
+        dropped(window(100.0, reset_in=-1)),
+    ],
+    ids=["another-reset-time", "blank", "reported-empty", "reset-passed"],
+)
+def test_an_earlier_figure_is_not_carried_to_another_window(
+    agr: FakeAgr, shown: dict[str, object]
+) -> None:
+    previous = parse_usage_snapshot(raw_snapshot(claude=agent(weekly_7d=window(100.0))))
+    agr.show(raw_snapshot(claude=agent(weekly_7d=shown)))
+
+    result = refresh(agr, previous=previous)
+
+    assert result["snapshot"]["agents"]["claude"]["weekly_7d_used_pct"] is None
+
+
+def test_a_previous_value_that_is_not_a_snapshot_is_an_error(agr: FakeAgr) -> None:
+    with pytest.raises(PortulaError, match="previous"):
+        refresh(agr, previous={"snapshot": None})
+
+
+def test_a_custom_quota_cmd_may_still_print_a_passed_reset(agr: FakeAgr, tmp_path: Path) -> None:
+    custom = tmp_path / "custom-quota"
+    payload = json.dumps(raw_snapshot(claude=agent(session_5h=window(100.0, reset_in=-1))))
+    custom.write_text(f"#!{sys.executable}\nprint({payload!r})\n", encoding="utf-8")
+    custom.chmod(0o755)
+
+    result = refresh(agr, CoordConfig(quota_cmd=(str(custom),)))
+
+    assert result["refresh"]["triggers"] == [
+        {"host": "claude", "reason": "window_reset", "window": "session_5h"}
+    ]
+    verdict = evaluate_hard_exhaustion(
+        result["snapshot"], active_host="claude", coord=CoordConfig(), now=NOW
+    )
+    assert verdict["exhausted"] is False
 
 
 def test_an_unreadable_last_probe_time_is_an_error_even_when_nothing_is_outdated(agr: FakeAgr) -> None:
