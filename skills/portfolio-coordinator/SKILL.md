@@ -298,7 +298,8 @@ project, ask which project (or all of them) before interrupting anything.
   1. Immediately interrupt and stop `<project>`'s background
      `project-coordinator` and any in-flight workers, closing any open worker
      route or background job. For a detached one: `agr interrupt <route_id>`,
-     then the template's `stop_detached`.
+     then, after the reference's `ps` check that the PID is still that command,
+     the template's `stop_detached`.
   2. Record partial progress (branch, worktree, unmerged state) on `<project>`'s
      interrupted tracker tickets and clear their assignees so no ticket stays
      claimed by a stopped worker.
@@ -306,9 +307,10 @@ project, ask which project (or all of them) before interrupting anything.
      `portula org done <node_id> --recursive --label "<project>: stopped by owner"`
      (where `<node_id>` is `<project>`'s non-baton `project-coordinator` node).
 - **"Pause `<project>`" (graceful park):**
-  1. Stop starting new items in `<project>` (send a detached coordinator that
-     request with `agr send`); let an already-running safe landing
-     gate finish or detach external CI/gate jobs cleanly.
+  1. Stop starting new items in `<project>`. Ask a detached coordinator to pause
+     with `agr send` (without agroute it cannot be messaged: let its step finish,
+     or stop it). Let an already-running safe landing gate finish, or detach
+     external CI/gate jobs cleanly.
   2. Record resumable state on the owning ticket(s) and in the portfolio
      registry (`paused`, with branch/PR/next-step pointers). The paused project
      retains its charter scope and ownership until an explicit transfer or stop.

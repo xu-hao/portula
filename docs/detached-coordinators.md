@@ -33,13 +33,14 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 
 **Assumptions:**
 
-1. Linux with util-linux `setsid`.
+1. Linux with util-linux `setsid` and `flock`.
 2. A TUI ends by exiting, by a terminal hangup, or by signals to its process group or its
    descendants, not by killing everything in its control group.
 3. The launch command runs outside any sandbox that ends its children with the command or cuts off
    their network.
 4. The portfolio and its coordinators run as one user, on one machine, with one portula store.
 5. The host CLI can finish its work headless, with the permissions the owner configured.
+6. Whatever adopts an orphaned process collects it when it exits, as PID 1 normally does.
 
 ## From one background command to a detached launch
 
@@ -82,7 +83,7 @@ The template's `detach` function starts the host like this:
 
 ```sh
 as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
-  </dev/null >>"$dir/launch.log" 2>&1
+  </dev/null >>"$dir/launch.log" 2>&1 9>&-
 ```
 
 `$dir` is the project's **run folder**, private and outside every repository. Each part answers one
@@ -94,7 +95,9 @@ failure:
 | `</dev/null` | The coordinator has no one to read from | It keeps the launching command's input and can wait on it |
 | `>>"$dir/launch.log" 2>&1` | Output goes to a file | A host that reads the command's output through a pipe waits for the coordinator to exit: a child that runs 3 s holds the call for 3 s |
 | `chmod 700 "$dir"` | The run folder holds the brief and the logs, and may exist already | Other users may read them; a `umask 077` instead would pass to the coordinator and make every file it writes private |
-| `command -v "$1"` | The child writes its PID before `exec` finds the host | A host that is not installed is reported as launched |
+| `command -v` for the host, `setsid` and `flock` | A missing program is named before anything starts | The child writes its PID before `exec` finds the host, so a host that is not installed is reported as launched |
+| `flock -n 9` on `$dir/lock` | Checking for a coordinator and starting one must happen as one step | 2 calls at the same moment both find none and start 2 coordinators |
+| `9>&-` | The lock belongs to the launch, not to the coordinator | Anything the coordinator leaves running would keep the run folder locked |
 | The check with `kill -0` | A run folder whose coordinator still runs is left alone | A successor that relaunches each project starts a second coordinator, and 2 agents may take one ticket |
 | `rm -f "$dir/pid"` | A PID left by an earlier run says nothing about this launch | A launch that started nothing reports success |
 | The wait of 50 steps of 0.1 s | The PID file appears shortly after `setsid` returns | The next command may find no PID |
@@ -151,8 +154,14 @@ conversation `front-door`, so it still has 1 holder. If no hook runs, the templa
 Nothing tells the portfolio that a detached process finished. `watch_detached` checks the PID every
 30 s and returns when it is gone; the host runs it as a background task, whose end wakes the chat.
 The watcher belongs to the TUI and dies with it. The coordinator does not, so after a handoff the
-successor reads the run folders from the portfolio registry and arms new watchers. The 30 s is a
+successor reads the run folders from the portfolio registry and arms new watchers. A background
+task is a new shell, so it needs the whole template and `dir` again; with no PID to watch,
+`watch_detached` fails rather than returns, because returning would read as an exit. The 30 s is a
 round choice, not a derived one: a shorter interval notices an exit sooner and checks more often.
+
+`stop_detached` sends `SIGTERM` to the coordinator's process group. A kernel can give a finished
+process's number to a new one, so it first compares two ages: if the process that has the number
+started more than 5 s after the PID file was written, it is another one and is left alone.
 
 Only the PID says whether a coordinator runs, because an org row stays `active` after a crash. To
 send a reply, the portfolio uses `agr send` when the optional agroute is installed, which reaches a
@@ -188,6 +197,8 @@ wrote, and it may be another vendor's program. Two rules apply to every handoff 
 | Cold start | No run folder, empty registry | `detach` creates the folder, the child writes its PID, its hook creates the org row |
 | Owner answers after it finished | Row `waiting`, process gone | The reply resumes the conversation, and the new PID goes into the run folder |
 | Must **not** launch: one already runs | The PID in the run folder is alive | `detach` refuses and leaves it alone |
+| Must **not** launch: another launch is under way | A second `detach` while the first holds `$dir/lock` | It refuses, so 2 calls start 1 coordinator |
+| Must **not** stop: the number was reused | A PID file 1 h old, a process 1 s old | `stop_detached` leaves it alone |
 | Must **not** launch: routing says no | Refused plan, exhausted quota, or a trust prompt | Nothing starts, detached or native; the owner is told |
 | Must **not** detach: no managed session or no CLI route | `PORTULA_COORD_MANAGED` unset, or no host CLI | Native subagent, with its lifetime stated and its state kept on the ticket |
 | Sandboxed launch | The command runs in a private PID namespace | The process is gone at the check after launch; launch outside the sandbox or fall back |
@@ -200,8 +211,8 @@ There is no noise or flake rate to settle: no decision here rests on a measured 
 
 How each assumption can fail:
 
-1. **Not Linux, or no `setsid`:** `detach` reports after about 5 s that nothing started. The skill
-   then uses a native subagent.
+1. **Not Linux, or no `setsid` or `flock`:** `detach` names the missing program and starts nothing.
+   The skill then uses a native subagent.
 2. **The whole control group is killed:** `setsid` does not leave the **control group**, the set of
    processes that a service manager tracks together, so stopping that service takes the coordinator
    along. A TUI that registers itself as a **subreaper** also gets its orphans back, so a walk of its
@@ -214,15 +225,20 @@ How each assumption can fail:
    org chart. The template keeps the variable.
 5. **Headless permissions:** work that needs a permission nobody configured stalls or fails. The
    skill never adds permission-bypass flags; the question goes to the owner.
+6. **Orphans nobody collects:** in a container whose PID 1 never waits for them, a finished
+   coordinator stays a **zombie**, a process that has exited but is still listed. `kill -0` counts it
+   as running, so `detach` refuses and `watch_detached` never returns. `ps` shows its state as `Z`;
+   remove `$dir/pid` after that look.
 
 Other limits:
 
 - **It is an instruction, not code.** An agent that does not follow the skill launches as it likes,
   and nothing in portula stops it.
 - **PID reuse.** After a coordinator exits, the kernel can give its number to another process, once
-  the counter passes `/proc/sys/kernel/pid_max` and starts over. `detach` then refuses, and
-  `stop_detached` can signal a stranger. Look at the process with `ps` before stopping it, and delete
-  the PID file only after that look.
+  the counter passes `/proc/sys/kernel/pid_max` and starts over. `detach` then refuses and
+  `watch_detached` keeps waiting. `stop_detached` leaves such a process alone, but a wall clock that
+  is stepped after the PID file was written can mislead its comparison, so look with `ps` when in
+  doubt.
 - **Stopping reaches one process group.** A helper that started its own session survives
   `stop_detached`.
 - **No live steering without agroute.** A running coordinator can be answered only after it exits.

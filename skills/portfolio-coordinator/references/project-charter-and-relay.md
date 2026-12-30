@@ -204,7 +204,7 @@ A **CLI route** is the command that launches the worker from a shell. With the
 optional agroute it is the planned `invocation.argv` when `execution_mode == "cli"`,
 or `fallback.argv` when it is `"native"` (the same model through the CLI: record
 feedback as `fallback.feedback` says). Without agroute it is the host's headless CLI.
-There is none when the host CLI or `setsid` is missing, a native plan has no
+There is none when the host CLI, `setsid` or `flock` is missing, a native plan has no
 `fallback`, or the host will not let a process outlive its command. A refused plan,
 exhausted quota or a trust prompt is not one of these cases: show it to the owner and
 stop.
@@ -216,8 +216,9 @@ outside any host's session scratch, for example
 `${XDG_STATE_HOME:-$HOME/.local/state}/portula-coordinator/<project>`. Shell
 functions do not survive between tool calls, so set `project`, `goal` and `dir`,
 paste the block and add one call, all as a single command run from
-`<launch-repo-dir>`. `detach` refuses while the PID recorded in `$dir` is alive, so
-a project never gets a second coordinator from the same run folder.
+`<launch-repo-dir>`. `detach` locks the run folder while it works and refuses while
+the PID recorded there is alive, so one run folder never has two coordinators, even
+from two calls at once.
 
 ```sh detached-launch
 # Run "$@" as the project's own coordinator: with its registration variables, and
@@ -236,15 +237,22 @@ as_project() {
 # Start "$@" detached: a session and process group of its own, not a child of this
 # shell, no terminal, output in $dir/launch.log, its PID (also its group ID) in $dir/pid.
 detach() (
+  for tool in "$1" setsid flock; do
+    command -v "$tool" >/dev/null || { echo "detach: no $tool on PATH" >&2; exit 1; }
+  done
+  # Only the owner may enter the run folder; the coordinator keeps your umask.
+  mkdir -p "$dir" && chmod 700 "$dir" || exit 1
+  # One launch at a time from this folder, so that check and start cannot interleave.
+  exec 9>"$dir/lock"
+  flock -n 9 || { echo "detach: another launch is using $dir" >&2; exit 1; }
   if kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null; then
     echo "detach: a coordinator already runs from $dir; reply to it or stop it" >&2
     exit 1
   fi
-  command -v "$1" >/dev/null || { echo "detach: no $1 on PATH" >&2; exit 1; }
-  # Only the owner may enter the run folder; the coordinator keeps your umask.
-  mkdir -p "$dir" && chmod 700 "$dir" && rm -f "$dir/pid" || exit 1
+  rm -f "$dir/pid" || exit 1
+  # 9>&- keeps the lock with this launch: the coordinator does not inherit it.
   as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
-    </dev/null >>"$dir/launch.log" 2>&1
+    </dev/null >>"$dir/launch.log" 2>&1 9>&-
   for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done
   echo "detach: nothing started; see $dir/launch.log" >&2
   exit 1
@@ -257,10 +265,24 @@ register_detached() {
 }
 
 # Return when the coordinator exits. Run as the host's background task to be woken.
-watch_detached() { while kill -0 "$(cat "$dir/pid")" 2>/dev/null; do sleep 30; done; }
+# With no PID to watch it fails, so that a missing setting is not read as an exit.
+watch_detached() {
+  [ -s "${dir:?set dir to the run folder}/pid" ] || { echo "watch_detached: no PID in $dir/pid" >&2; return 2; }
+  while kill -0 "$(cat "$dir/pid")" 2>/dev/null; do sleep 30; done
+}
 
-# Stop the coordinator and everything still in its process group.
-stop_detached() { kill -s TERM -- "-$(cat "$dir/pid")"; }
+# Stop the coordinator and everything still in its process group. A process that
+# started after $dir/pid was written only has the same number, so it is left alone.
+stop_detached() {
+  pid=$(cat "${dir:?set dir to the run folder}/pid") || return
+  if [ -e "/proc/$pid" ]; then
+    age=$(ps -o etimes= -p "$pid" | tr -d ' ')
+    written=$(($(date +%s) - $(stat -c %Y "$dir/pid")))
+    [ -n "$age" ] && [ "$((written - age))" -le 5 ] ||
+      { echo "stop_detached: PID $pid may be another process now; check it with ps" >&2; return 1; }
+  fi
+  kill -s TERM -- "-$pid"
+}
 ```
 
 | To launch with | Call |
@@ -288,13 +310,15 @@ configured and never add permission-bypass flags yourself.
    registration variables. With no hook (plugin not installed or not trusted), call
    `register_detached <host>`.
 3. **Record and watch:** put `$dir`, the route ID and the row ID in the portfolio
-   registry, run `watch_detached` as the host's background task, and end your turn.
+   registry. Then start the watcher as the host's background task and end your turn.
+   That task is a new shell: give it the whole block again, with `dir` set, and then
+   `watch_detached`. It fails rather than returns when `dir` or the PID is missing.
 
 ### Wake-ups, replies and liveness
 
 - `watch_detached` returns when the process exits. It belongs to this TUI and dies with
-  it; the coordinator does not. After a handoff, the successor runs it again for every
-  registry entry whose PID is alive.
+  it; the coordinator does not. After a handoff, the successor starts it again (the
+  block, that entry's `dir`, `watch_detached`) for every registry entry whose PID is alive.
 - A detached coordinator is alive while `kill -0 "$(cat "$dir/pid")"` succeeds. Its org
   row stays `active` after a crash, and agroute may list its route as stale once the
   launching conversation has ended, so neither shows liveness.
@@ -446,9 +470,10 @@ keep running.
 ```sh
 # Hard stop ("Stop working on usage-billing"):
 # 1. Interrupt background project-coordinator + in-flight workers and close worker routes.
-#    Detached: `agr interrupt <route_id>` ends its turn and the template's `stop_detached`
-#    ends its process group (check with `ps` first that the PID is still that command);
-#    stop separately any worker that runs in a session of its own.
+#    Detached: first check that the PID is still that command, with
+#    `ps -o args= -p "$(cat "$dir/pid")"`. Then `agr interrupt <route_id>` ends its turn and
+#    the template's `stop_detached` ends its process group (it also leaves alone a process
+#    that only took over the number). Stop separately any worker in a session of its own.
 # 2. Post partial state on this project's interrupted tickets and clear their assignees.
 # 3. Finish the entire active/waiting org subtree in one transaction:
 portula org done <node_id> --recursive --label "usage-billing: stopped by owner"

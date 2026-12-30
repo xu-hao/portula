@@ -6,6 +6,7 @@ environment. Hosts are stand-ins. The tables of docs/detached-coordinators.md ar
 """
 
 from collections.abc import Callable, Iterator
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,17 @@ def wait_for(condition: Callable[[], object], what: str, timeout: float = 20.0) 
 
 def read_pid(path: Path) -> int:
     return int(wait_for(lambda: path.is_file() and path.read_text().strip(), f"a PID in {path}"))
+
+
+def wait_gone(pid: int) -> None:
+    """Wait until *pid* has exited and been collected. Where pytest is PID 1 it adopts detached
+    processes, so it collects this one, as init does elsewhere."""
+    def gone() -> bool:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        return not Path(f"/proc/{pid}").exists()
+
+    wait_for(gone, f"process {pid} to be gone")
 
 
 def processes_mentioning(text: str) -> list[int]:
@@ -169,7 +181,6 @@ def test_a_detached_coordinator_leads_its_own_session(tmp_path: Path, repo: Path
     record = portfolio.launch()
     pid = read_pid(portfolio.run_dir / "pid")
     assert (record["pid"], record["pgid"], record["sid"]) == (pid, pid, pid)
-    assert record["ppid"] != os.getpid() and record["ppid"] not in (0, pid)
     assert record["stdin"] == "/dev/null"
     assert record["argv"] == ["-p", "--", "brief with spaces"]
     wait_for(lambda: "worker started" in (portfolio.run_dir / "launch.log").read_text(), "its output")
@@ -274,10 +285,132 @@ def test_detach_starts_no_second_coordinator_while_one_runs(tmp_path: Path, repo
 
     # Once it has exited, the same run folder takes its successor or its resumed conversation.
     assert portfolio.run("stop_detached").returncode == 0
-    wait_for(lambda: not process.is_pid_alive(first), "the coordinator to stop")
+    wait_gone(first)
     portfolio.record_path.unlink()
     portfolio.launch()
     assert read_pid(portfolio.run_dir / "pid") != first
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_two_detaches_at_once_start_one_coordinator(
+    tmp_path: Path, repo: Path, shell: str  # noqa: F811
+) -> None:
+    portfolio = Portfolio(tmp_path, repo, shell)
+    # Slow to start, so that the second call arrives before the first has written its PID.
+    real = shutil.which("setsid")
+    portfolio.executable("setsid", f'#!/bin/sh\nsleep 1\nexec "{real}" "$@"\n')
+    calls = [
+        subprocess.Popen(
+            [shell, "-eu", "-c", portfolio.script("detach claude -p")], cwd=repo, env=portfolio.env(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(2)
+    ]
+    errors = [call.communicate(timeout=60)[1] for call in calls]
+    assert sorted(call.returncode == 0 for call in calls) == [False, True], errors
+    assert "detach:" in "".join(errors)
+    wait_for(portfolio.record_path.is_file, "the stand-in host")
+    pid = read_pid(portfolio.run_dir / "pid")
+    assert processes_mentioning(str(portfolio.bin / "claude")) == [pid]
+    # The lock belongs to the launch: the coordinator does not keep it.
+    held = {os.readlink(fd) for fd in Path(f"/proc/{pid}/fd").iterdir()}
+    assert str((portfolio.run_dir / "lock").resolve()) not in held
+
+
+@pytest.mark.parametrize("missing", ["setsid", "flock"])
+def test_detach_names_the_util_linux_tool_that_is_missing(
+    tmp_path: Path, repo: Path, missing: str  # noqa: F811
+) -> None:
+    portfolio = Portfolio(tmp_path, repo)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in {"bash", "setsid", "flock"} - {missing}:
+        (tools / name).symlink_to(shutil.which(name))
+    done = portfolio.run("detach claude -p", PATH=f"{portfolio.bin}{os.pathsep}{tools}")
+    assert done.returncode != 0
+    assert f"no {missing} on PATH" in done.stderr
+    assert not (portfolio.run_dir / "pid").exists()
+
+
+def launch_calls() -> dict[str, str]:
+    """The reference's table of what to call ``detach`` with, by program."""
+    calls = {}
+    for line in REFERENCE.read_text(encoding="utf-8").splitlines():
+        if line.startswith("| ") and "| `detach " in line:
+            program, call = (cell.strip() for cell in line.strip("|").split("|"))
+            calls[program] = call.strip("`")
+    return calls
+
+
+LAUNCH_ARGV = {
+    "agroute": ["exec", "--output-file", "{dir}/worker.jsonl", "--stderr-file", "{dir}/worker.err",
+                "route-0123456789ab"],
+    "Claude Code": ["-p", "--verbose", "--output-format", "stream-json", "--", "{brief}"],
+    "Codex": ["exec", "--json", "--", "{brief}"],
+    "Antigravity": ["--output-format", "stream-json", "-p", "{brief}"],
+}
+
+
+@pytest.mark.parametrize("program", LAUNCH_ARGV)
+def test_each_listed_launch_call_reaches_its_program(
+    tmp_path: Path, repo: Path, program: str  # noqa: F811
+) -> None:
+    portfolio = Portfolio(tmp_path, repo)
+    brief = 'Role: project-coordinator\nGoal: keep "Retry-After"; leave $HOME alone'
+    portfolio.run_dir.mkdir(parents=True)
+    (portfolio.run_dir / "brief.md").write_text(brief + "\n", encoding="utf-8")
+    calls = launch_calls()
+    assert list(calls) == list(LAUNCH_ARGV)
+
+    done = portfolio.run(calls[program].replace("<route_id>", "route-0123456789ab"))
+    assert done.returncode == 0, done.stderr
+    wait_for(portfolio.record_path.is_file, "the stand-in host")
+    argv = json.loads(portfolio.record_path.read_text(encoding="utf-8"))["argv"]
+    assert argv == [part.format(dir=portfolio.run_dir, brief=brief) for part in LAUNCH_ARGV[program]]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_the_watcher_fails_without_a_pid_to_watch(
+    tmp_path: Path, repo: Path, shell: str  # noqa: F811
+) -> None:
+    """Returning would wake the chat as though the coordinator had exited."""
+    portfolio = Portfolio(tmp_path, repo, shell)
+    fresh = subprocess.run(  # the block pasted into a new shell, with nothing set
+        [shell, "-c", f"{template()}\nwatch_detached\n"], cwd=repo, env=portfolio.env(),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert fresh.returncode != 0
+    assert "run folder" in fresh.stderr
+    empty = portfolio.run("watch_detached")
+    assert empty.returncode != 0
+    assert "no PID" in empty.stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_stop_leaves_a_process_that_only_has_the_recorded_number(
+    tmp_path: Path, repo: Path, shell: str  # noqa: F811
+) -> None:
+    portfolio = Portfolio(tmp_path, repo, shell)
+    stranger = subprocess.Popen(["sleep", "60"], start_new_session=True)  # leads a group of its own
+    try:
+        portfolio.run_dir.mkdir(parents=True)
+        pid_file = portfolio.run_dir / "pid"
+        pid_file.write_text(f"{stranger.pid}\n")
+        an_hour_ago = time.time() - 3600
+        os.utime(pid_file, (an_hour_ago, an_hour_ago))  # written long before this process started
+
+        done = portfolio.run("stop_detached")
+        assert done.returncode != 0
+        assert "another process" in done.stderr
+        assert stranger.poll() is None
+
+        pid_file.touch()  # as after `agr send` resumed a worker: written once the process runs
+        assert portfolio.run("stop_detached").returncode == 0
+        assert stranger.wait(timeout=20) == -signal.SIGTERM
+    finally:
+        if stranger.poll() is None:
+            stranger.kill()
+            stranger.wait()
 
 
 @pytest.mark.parametrize("shell", SHELLS)
@@ -292,6 +425,8 @@ def test_the_coordinator_outlives_its_tui_and_stops_on_request(
     wait_for(portfolio.record_path.is_file, "the stand-in host")
     pid = read_pid(portfolio.run_dir / "pid")
     plain_child = read_pid(control)
+    # The coordinator is no descendant of the living TUI, so killing those does not reach it.
+    assert plain_child in descendants(tui.pid) and pid not in descendants(tui.pid)
 
     os.killpg(tui.pid, signal.SIGKILL)  # the TUI is terminated with its process group
     tui.wait(timeout=20)
@@ -306,7 +441,7 @@ def test_the_coordinator_outlives_its_tui_and_stops_on_request(
 
     done = portfolio.run("stop_detached")
     assert done.returncode == 0, done.stderr
-    wait_for(lambda: not process.is_pid_alive(pid), "the coordinator to stop")
+    wait_gone(pid)
     assert watcher.wait(timeout=20) == 0
 
 

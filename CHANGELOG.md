@@ -10,11 +10,12 @@
   coordinator TUI exits or the baton moves to another host. The launch sets the four
   registration variables, removes the pane's identity, refuses a second coordinator from
   the same run folder, and falls back to a native subagent, which stops with the TUI, only
-  outside a managed session or without a CLI route. The `portfolio-coordinator` and
-  `coordinator-handoff` skills now require portable handoff surfaces: state on tracker
-  tickets and in the portula store, never on a provider-internal board, with literal URLs,
-  `owner/repo#N` references and raw paths. `docs/detached-coordinators.md` explains the
-  design and its limits (#74).
+  outside a managed session or without a CLI route. The detached launch needs Linux with
+  util-linux `setsid` and `flock`; without them the native subagent is used. The
+  `portfolio-coordinator` and `coordinator-handoff` skills now require portable handoff
+  surfaces: state on tracker tickets and in the portula store, never on a provider-internal
+  board, with literal URLs, `owner/repo#N` references and raw paths.
+  `docs/detached-coordinators.md` explains the design and its limits (#74).
 
 - Open the org chart of `portula tui` on the top-level projects, collapsed, with `▶` and
   the number of nodes each one hides (`▼` marks an expanded node). `Space` expands or

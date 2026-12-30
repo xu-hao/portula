@@ -125,8 +125,11 @@ another host. The launch sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
-session. Outside a managed session, or with no CLI route, the skill falls back to a native
-subagent, which stops with the TUI.
+session.
+
+The detached launch needs Linux with util-linux `setsid` and `flock`. Without them (as on
+macOS or Windows), outside a managed session, or with no CLI route, the skill falls back to a
+native subagent, which stops with the TUI.
 
 This launch is an instruction in the skill, not a portula command: portula records the
 process in the org chart, and neither supervises nor stops it. See

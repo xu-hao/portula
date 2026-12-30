@@ -87,8 +87,9 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   registered with `PORTULA_ROLE=project-coordinator`,
   `PORTULA_PARENT_NODE=baton:portfolio`, `PORTULA_PROJECT="<project>"` and
   `PORTULA_LABEL="<project>: <goal>"`, so it keeps running when the chat's TUI exits or
-  moves to another host. Where no CLI launch is possible it is a native subagent, which
-  stops with the TUI. See
+  moves to another host. The detached launch needs Linux with util-linux `setsid` and
+  `flock`; where those or a CLI route are missing it is a native subagent, which stops with
+  the TUI. See
   [how project coordinators outlive the portfolio TUI](detached-coordinators.md).
 - **Coordinators Coordinate (No Long Work Inline):** `portfolio-coordinator`,
   `project-coordinator`, and `epic-coordinator` keep coordination and communication
