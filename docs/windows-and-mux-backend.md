@@ -8,8 +8,10 @@ boundary](mux-backend.md), [private files](windows-files.md), and [process
 identity](win32-process.md); the rule for who holds a baton is in [the baton
 protocol](baton-protocol.md).
 
-**Nothing in this report has run on Windows.** The Windows branches run on Linux behind
-injected stand-ins for Zellij, the Windows API, and the clock. [What still needs
+**Nothing in this report has run on Windows.** The automated tests run the Windows branches on
+Linux behind injected stand-ins for Zellij, the Windows API, and the clock. The Zellij backend
+was also tested on Linux builds of Zellij 0.44.0, 0.45.1, 0.46.1 and 0.46.2, with stand-in
+hosts. [What still needs
 Windows](#what-still-needs-a-run-on-windows) lists what that leaves open.
 
 ## Objective and tradeoffs
@@ -21,7 +23,9 @@ calling a process the coordinator.
 **What it gives up:** availability. A probe that proves nothing answers `unknown`, and a
 folder with an unfamiliar permission is refused, even when both are fine. That costs a
 person 1 manual step. The Windows path also costs 1 extra `zellij --version` call for each
-`coord` or `attach`, and up to 15 seconds of waiting for a new session.
+`coord` or `attach`, and a second one inside the pane when a session starts. A new session has
+15 seconds to show its coordinator. The start command before that and the last listing can add
+up to 30 seconds each.
 
 **Assumptions:**
 
@@ -38,10 +42,13 @@ These are the values in the code that the examples below use.
 | `mux.ZELLIJ_REFUSED_VERSIONS` | `((0, 46, 0),)` | Newer, but refused |
 | `mux.ZELLIJ_READY_TIMEOUT` | `15.0` | Seconds a new session has to show its coordinator |
 | `mux.ZELLIJ_STOP_TIMEOUT` | `10.0` | Seconds a killed session has to disappear |
+| `mux._ZELLIJ_POLL` | `0.1` | Seconds between two looks at a session that starts or stops |
+| `mux._ZELLIJ_COMMAND_TIMEOUT` | `30.0` | Seconds after which most Zellij commands are stopped |
 | `win32.FILE_ATTRIBUTE_REPARSE_POINT` | `0x400` | Marks a file or folder that can redirect |
 | `win32.PRIVATE_ACCESS` | `0xF00D01FF` | Rights nobody else may have |
 | `win32.LOCK_POLL` | `0.05` | Seconds between two attempts at a lock |
 | `win32.REPLACE_TIMEOUT` | `1.0` | Seconds to retry replacing a file in use |
+| `process._MAX_WIN_CMDLINE_BYTES` | `65534` | Longest Windows command line, in bytes |
 | `state.LOCK_TIMEOUT` | `30.0` | Seconds a command waits for the store |
 | `coord.SESSION_START_LOCK_TIMEOUT` | `20.0` | Seconds a start waits for another start |
 
@@ -57,8 +64,8 @@ second coordinator that the first multiplexer cannot see.
 | Operation | `TmuxBackend` | `ZellijBackend` |
 | --- | --- | --- |
 | `resolve_target` | Find `tmux` | Find `zellij.exe` and check its version |
-| `probe` | 1 call if absent, 2 if present | The same, but no pane query for a session it does not own |
-| `list_states` | 1 call for all batons | 1 call, and 1 more for each live session it owns |
+| `probe` | Look at one session | The same, and compare the launch record |
+| `list_states` | Look at all batons in one listing | One listing, then the panes of each live session it owns |
 | `start` | Create and tag the session in one command | Write 3 files, create the session, wait for its pane |
 | `attach_plan` | The arguments to attach | The same |
 | `attach_command` | One line for a POSIX shell | One line for PowerShell |
@@ -67,6 +74,17 @@ second coordinator that the first multiplexer cannot see.
 | `stop` | Kill by session ID | Kill by name, confirm, remove the files |
 | `socket_label` | Name of the private socket | Path of the private socket folder |
 | `session_label` | `portula-ops` | `portula-ops-<hash>` |
+
+Every look costs calls to the multiplexer, which matters for `portula tui`, because it looks
+again and again.
+
+| What is looked at | tmux calls | Zellij calls |
+| --- | --- | --- |
+| 1 baton without a session | 1 | 1 |
+| 1 baton with its own session | 2 | 2 |
+| 1 baton whose session is not its own | 2 | 1 |
+| 4 running batons at once | 1 | 5 |
+| 0 batons at once | 0 | 0 |
 
 A probe answers with one of 4 states. `absent` allows a start, `alive` a reattachment, and
 `dead` a stop followed by a start. `unknown` allows no start. Folding `unknown` into
@@ -153,15 +171,19 @@ device and a temporary file, which has no end to wait for.
 A successful start command does not prove that the coordinator runs, so portula lists the
 panes every 0.1 seconds until one has the coordinator's title.
 
-| Coordinator's pane appears | Waits | Seconds waited | Result |
+| Coordinator's pane appears | Waits | Seconds elapsed | Result |
 | --- | --- | --- | --- |
 | At the first listing | 0 | 0.0 | started |
 | At the third listing | 2 | 0.2 | started |
 | Never | 151 | 15.1 | stopped |
+| Never, and each listing takes 2 seconds | 7 | 16.7 | stopped |
 
-The last row waits 151 times and not 150 because 0.1 has no exact binary form: on the test
-clock, 150 of them add up to slightly less than 15. If the session cannot be stopped either, its 3 files stay.
-Without them the retry could not recognize the session, and it would be `unknown` for good.
+The budget is a deadline, so the time inside calls counts: in the last row, 8 listings use 16
+of the 16.7 seconds. It is checked only between calls and cannot interrupt one. The third row
+waits 151 times and not 150 because 0.1 has no exact binary form: on the test
+clock, 150 of them add up to slightly less than 15. If the session cannot be stopped either,
+its 3 files stay. Without them the retry could not recognize the session, and it would be
+`unknown` for good.
 
 ### The org chart on the right
 
@@ -185,8 +207,15 @@ chart.
 
 A handoff replaces the host *inside* the coordinator's pane. The pane, its session, and the
 org chart beside it are not restarted, so after a switch from generation 1 to 2 the chart is
-still the same pane. The session ends only when the coordinator exits without a successor or
-the baton is released. `stop` checks ownership once more, kills the session by its exact
+still the same pane. The session ends in one of 3 ways:
+
+- **The host exits without a successor.** The loop in the pane then stops its own session.
+- **The baton was released, and then the host exits.** `portula handoff --release` alone
+  changes only the baton. The session, the chart, and the files stay until the host exits.
+- **A new start replaces it.** `portula coord --force-new` stops a session that still runs, and
+  so does a `portula coord` after a release.
+
+`stop` checks ownership once more, kills the session by its exact
 name, waits up to 10 seconds for it to leave the listing, and then removes its files.
 
 A coordinator that stops its own session is killed by its own command and could not clean up
@@ -372,13 +401,19 @@ None of these keeps a history. After a failure, the next command starts from a n
 | --- | --- | --- |
 | No attackers | A process of the same user can write a launch record or rename itself to `codex.exe`. | Nothing. None of this separates one user's processes. |
 | Zellij behaves as documented | A later release can start and take no keys, as 0.46.0 did, and still read as `alive`. | Nothing detects it. Only known versions are refused. |
-| A failed listing means no session | Zellij also exits with an error when it has no session, so any error exit reads as `absent`. A timeout reads as `unknown`. | A start then uses the same session name. What Zellij does with it was not tested. |
-| A name stays with its session | A session created again under the name between the check and the kill is killed. tmux kills by an ID that is never reused. | The start lock keeps portula's own starts out of that window. |
+| A failed listing means no session | Zellij also exits with an error when it has no session, so any error exit reads as `absent`. A timeout reads as `unknown`. | A start then uses the same session name. What Zellij does with it was not tested. After a kill that failed, `stop` reports success and deletes the launch record. The session then reads as `unknown`, and you must end it by hand. |
+| A name stays with its session | A session created again under the name between the check and the kill is killed. tmux kills by an ID that is never reused. | `coord` and `attach` hold the start lock while they stop a session. The stop when a host exits, after a release or not, does not take it, so it can kill a session that `coord --force-new` has just started. Nothing fully closes that window. |
 | The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
 | Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. |
 | The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. |
 | Folders do not change while they are checked | A parent folder replaced between the check and its use redirects the path. | The lock file is checked again once it is open. Nothing covers the other paths fully. |
-| Calls return | The budgets count sleeps between calls, not a call that hangs. | Zellij commands other than `attach` stop after 30 seconds. A file call has no limit. |
+| Calls return | The budgets include the time spent in calls, but cannot interrupt a call that hangs. | The time limits of Zellij commands below. A file call has no limit. |
+
+| Zellij command | Stopped after |
+| --- | --- |
+| `--version` | 10 seconds |
+| `list-sessions`, `list-panes`, `kill-session`, and the start command | 30 seconds |
+| `attach` | no limit |
 
 ### What still needs a run on Windows
 
@@ -393,11 +428,14 @@ gives that answer. This list has not been run:
 | Reparse points | That junctions are refused on a real drive, and how folders of file-sync tools are marked |
 | Locks | That two processes exclude each other with `LockFileEx`, and that Windows releases the lock of a killed one |
 | Process inspection | That the PEB of a real `codex.exe` can be read, and which origin an ordinary desktop terminal gets |
-| Zellij | Start without pipes, stop from inside the pane, and the width of the org chart |
+| Zellij | That a real `zellij.exe` behaves like the tested Linux builds: start without pipes, stop from inside the pane, and the width of the org chart |
 | Hosts installed as `.cmd` files | How a prompt reaches them; see [#78](https://github.com/xu-hao/portula/issues/78) |
 
 ## Checking this report
 
 `python -m pytest tests/test_windows_report.py` runs the implementation and compares it with
-the constants, the operations, and every table above that has a computed column. The handoff
-and teardown rules are tested in `tests/test_zellij_backend.py`.
+the table of constants, the tables of calls and time limits, and the tables of versions, names,
+probes, starts, key presses, attributes, grants, locks, passes, chains, command lines, and
+origins. Of the table of operations it checks only the names. It does not check the running
+text, the scenarios, or the limits. Handoff and teardown are tested in
+`tests/test_zellij_backend.py`.

@@ -53,6 +53,67 @@ def test_constants(row: list[str]) -> None:
     assert getattr(importlib.import_module(f"portula.{module}"), name) == ast.literal_eval(row[1])
 
 
+def tmux_calls(monkeypatch: pytest.MonkeyPatch, root: Path, names: list[str], tag: str | None) -> int:
+    """How many tmux commands it takes to look at *names*, whose sessions carry *tag* if they exist."""
+    calls = []
+
+    def run(target, args, **_):
+        calls.append(args[0])
+        out = f"0 $1 1 {tag}" if args[0] == "display-message" else ""
+        if args[0] == "list-sessions":
+            out = "".join(f"{mux.tmux_session_name(name)} 0 {mux._session_tag(name)}\n" for name in names)
+        return subprocess.CompletedProcess(args, 0 if tag else 1, out, "")
+
+    monkeypatch.setattr(mux, "_run_tmux", run)
+    monkeypatch.setattr(mux.shutil, "which", lambda *_, **__: "/bin/tmux")
+    backend = mux.TmuxBackend()
+    if len(names) == 1:
+        state = backend.probe(backend.resolve_target(state_root=root, name=names[0], env={}, action="coord"), env={})
+        assert state.state == {None: "absent", mux._session_tag(names[0]): "alive"}.get(tag, "unknown")
+    else:
+        assert all(probe.state == "alive" for probe in backend.list_states(root, names, env={}).values())
+    return len(calls)
+
+
+@rows("What is looked at")
+def test_calls_per_look(zellij: Zellij, monkeypatch: pytest.MonkeyPatch, row: list[str]) -> None:
+    looked_at, tmux, zellij_calls = row
+    names = [f"b{index}" for index in range(int(looked_at.split()[0]))]
+    absent, foreign = "without a session" in looked_at, "not its own" in looked_at
+    targets = [zellij.target(name) if absent else zellij.start(name) for name in names]
+    if foreign:
+        targets[0].launch_path.unlink()
+    zellij.fake.calls.clear()
+    if len(names) == 1:
+        zellij.backend.probe(targets[0], env={})
+    else:
+        zellij.backend.list_states(zellij.state_root, names, env={})
+    assert len(zellij.fake.calls) == int(zellij_calls)
+    tag = None if absent else mux._session_tag("other" if foreign else "b0")
+    assert tmux_calls(monkeypatch, zellij.state_root, names, tag) == int(tmux)
+
+
+def test_time_limits_of_zellij_commands(zellij: Zellij) -> None:
+    limits: dict[str, set[float | None]] = {}
+
+    def run(argv, *, timeout=inspect.signature(mux._subprocess_runner).parameters["timeout"].default, **options):
+        result = zellij.fake(argv, timeout=timeout, **options)
+        command = zellij.fake.calls[-1].command
+        name = "the start command" if "--create-background" in command else command[command[0] == "action"]
+        limits.setdefault(name, set()).add(timeout)
+        return result
+
+    zellij.backend._runner = run
+    target = zellij.start()
+    zellij.backend.attach(target, env={}, action="attach")
+    zellij.backend.stop(target, env={})
+    documented = {}
+    for commands, limit in table("Zellij command"):
+        for command in commands.replace("and ", "").split(", "):
+            documented[command] = {None if limit == "no limit" else float(limit.split()[0])}
+    assert limits == documented
+
+
 def test_operations_are_the_whole_contract() -> None:
     contract = [name for name, _ in inspect.getmembers(mux.MuxBackend, inspect.isfunction) if name[0] != "_"]
     assert sorted(row[0] for row in table("Operation")) == sorted(contract)
@@ -124,7 +185,14 @@ def test_every_probe_of_the_report_is_what_the_backend_answers(zellij: Zellij) -
 
 @rows("Coordinator's pane appears")
 def test_start_waits(zellij: Zellij, row: list[str]) -> None:
-    zellij.fake.unready_polls = {"At the first listing": 0, "At the third listing": 2, "Never": 10**6}[row[0]]
+    zellij.fake.unready_polls = {"At the first listing": 0, "At the third listing": 2, "Never": 10**6}[row[0].split(",")[0]]
+    if "takes 2 seconds" in row[0]:
+
+        def slow(argv, **options):
+            zellij.fake.now += 2 * ("list-panes" in argv)
+            return zellij.fake(argv, **options)
+
+        zellij.backend._runner = slow
     try:
         zellij.start()
         result = "started"
