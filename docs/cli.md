@@ -242,7 +242,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   sets its role. Re-attaches when an active or pending baton exists
   (refusing a conflicting `--host`, `--prompt`, `--parent`, or `--role` unless `--force-new` is
   passed); otherwise selects the explicit `--host` or the healthiest host from
-  `[coord].quota_cmd`, checks the host executable exists, and records a
+  `[coord].quota_cmd`, checks the host executable exists (on Windows, that it is not
+  only a [batch file](#hosts-on-windows)), and records a
   `coordinator_baton` row, its synchronized `baton:<name>` `org_nodes` row, and a
   `coordinator_handoffs` entry. It then starts the detached tmux session
   (killing any session left by a replaced or released baton) and attaches this
@@ -700,6 +701,25 @@ one-line `portula coord: managed coordinator baton=...` banner as a visible top-
   environment, creates the conversation over local HTTP using stdlib
   `urllib.request` (`ConversationService.CreateConversation`).
 
+### Hosts on Windows
+
+Install `claude`, `codex`, and `agy` as native `.exe` programs. Windows runs a `.cmd` or
+`.bat` through `cmd.exe`, which could cut the coordinator's prompt at a newline or run
+parts of it as commands, so portula never starts a host that way:
+
+- A native `.exe` in any `PATH` folder is used, even when a `.cmd` of the same host
+  is in an earlier folder.
+- If only a batch file is found, `portula coord`, `portula attach`, and
+  `portula handoff --to` fail with an error that names it, before a store, baton, or
+  session is created or changed. The pending prompt stays on the baton.
+- Automatic host selection skips such a host, also with `--force`, and gives the
+  reason under `hosts` or in the error.
+
+`agr` may be a batch file, because its arguments are fixed. `[coord].quota_cmd` may be
+one unless its path or an argument holds a character that `cmd.exe` acts on. This has
+been tested with an injected Windows lookup, not on a Windows host. See
+"Host programs and batch files" in [the multiplexer boundary](mux-backend.md).
+
 ### Conversations
 
 `portula attach` resumes the coordinator's own conversation on all three hosts. The
@@ -762,7 +782,8 @@ current folder:
 - The active host is low-credit when `eligible_as_host_native` is `false` or
   `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
   is `min(100 - used_pct)` across non-null `session_5h` and `weekly_7d` windows.
-- Another host (`!= active_host`) is an eligible target when `enabled` is `true`,
+- Another host (`!= active_host`) is an eligible target when this machine can start it
+  (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
   `rate_limited` is `false`, `cooldown_until` is `null`,
   `eligible_as_host_native` is `true`, and
   `effective_headroom_pct >= min_target_headroom_pct`, ranked by highest

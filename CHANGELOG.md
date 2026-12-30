@@ -30,6 +30,15 @@
   Zellij backends, private state on Windows, and process lineage, with its constants and
   tables checked in `tests/test_windows_report.py` (#67).
 
+- On Windows, never start a coordinator host through a `.cmd` or `.bat` file, because
+  `cmd.exe` could cut the prompt at a newline or run parts of it as commands. A native
+  `.exe` anywhere on `PATH` is used even when a batch file comes first; otherwise
+  `portula coord`, `attach`, and `handoff --to` fail with an error that names the file,
+  before the store, baton, or pending prompt changes, and automatic host selection skips
+  that host with the reason. A `[coord].quota_cmd` batch file is refused when its path or
+  arguments hold characters that `cmd.exe` acts on. Tested through an injected Windows
+  lookup, not on a Windows host. Linux and macOS are unchanged (#78).
+
 - Add `ZellijBackend`, the native Windows multiplexer, behind `MuxBackend`. On
   `win32`, `portula coord` and `portula attach` require native `zellij.exe >= 0.44.0`
   on `PATH` and fail with an actionable error before creating any state when it is

@@ -414,11 +414,32 @@ def find_executable(
 
     ``shutil.which`` searches the current directory before PATH on Windows, so a program
     committed to the repository a coordinator works in would run in place of the real one.
-    There the search is ``resolve_win_executable``'s, which never looks in the current directory.
+    There the search is ``resolve_win_executable``'s, which never looks in the current directory,
+    and a native ``.exe`` in any PATH folder comes before a batch file in an earlier one.
     """
     if (sys.platform if platform is None else platform) == "win32":
-        return resolve_win_executable(command, path=path, is_file=is_file)
+        return (
+            resolve_win_executable(command, path=path, pathext=".EXE", is_file=is_file)
+            or resolve_win_executable(command, path=path, is_file=is_file)
+        )
     return shutil.which(command, path=path)
+
+
+def is_batch_file(executable: str, *, platform: str | None = None) -> bool:
+    """Whether this platform runs *executable* through ``cmd.exe``, as Windows does ``.cmd`` and ``.bat``.
+
+    ``cmd.exe`` acts on ``&``, ``|``, ``^`` and ``%VAR%`` in the arguments and cuts them at a newline,
+    whatever CRT quoting they have, so text from outside must never be an argument of such a file.
+    """
+    if (sys.platform if platform is None else platform) != "win32":
+        return False
+    # Windows ignores dots and spaces at the end of a file name.
+    return ntpath.splitext(executable.rstrip(". "))[1].lower() in (".bat", ".cmd")
+
+
+def cmd_exe_would_alter(argv: Sequence[str]) -> bool:
+    """Whether ``cmd.exe`` would act on any text in *argv*, its first element included."""
+    return any(char in '&|<>^%!"' or char < " " for arg in argv for char in arg)
 
 
 def quote_win_cmdline(argv: Sequence[str]) -> str:
@@ -664,5 +685,6 @@ def launch_origin(name: str, *, win32_ops: Win32ProcessOps | None = None) -> Ori
 __all__ = [
     "Origin", "Win32ProcessOps", "ancestor_pids", "is_pid_alive", "launch_origin",
     "process_argv", "runs_baton", "win32_process_executable", "resolve_win_executable",
+    "is_batch_file", "cmd_exe_would_alter",
     "quote_win_cmdline",
 ]

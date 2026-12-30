@@ -930,6 +930,8 @@ def _default_resolver(
         path = env.get("PATH", "")
         if platform == "win32":
             # Only a native image: never a .cmd shim, an MSYS2 or Cygwin script, or the current folder.
+            # So cmd.exe never sees the folder names and tab titles that Zellij gets as arguments;
+            # the panes run sys.executable, which is native too.
             return resolve_win_executable("zellij.exe", path=path, pathext=".EXE", is_file=is_file)
         return shutil.which("zellij", path=path)
 

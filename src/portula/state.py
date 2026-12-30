@@ -123,6 +123,7 @@ def git_path(root: Path, option: str, *, env: Mapping[str, str] | None = None) -
     Raise ``PortulaError`` if Git cannot be run or refuses the repository.
     """
     try:
+        # Windows completes a bare name with .exe only, so *root* never reaches a git.cmd shim.
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", option],
             capture_output=True,

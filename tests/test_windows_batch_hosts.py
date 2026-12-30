@@ -1,0 +1,269 @@
+"""On native Windows nothing portula starts hands outside text to a batch file.
+
+Windows runs a ``.cmd`` or ``.bat`` through ``cmd.exe``, which acts on ``&``, ``|``, ``^`` and
+``%VAR%`` and cuts an argument at a newline. Nothing here needs Windows: the executable lookup is
+the Windows one over a table of files, and the process boundary records what would have run.
+"""
+
+from dataclasses import dataclass, field
+import functools
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from portula import coord, process, quota
+from portula.config import CoordConfig, load_config
+from portula.store import BatonStore
+from portula.validation import PortulaError
+from test_coord_handoff import init_git_repo, make_agent_usage, make_snapshot
+from test_zellij_backend import Zellij, cli, zellij  # noqa: F401  (a fixture)
+
+PROMPT = 'go on & echo owned | more ^ %PATH% "quoted" <in >out\nsecond line'
+SHIMS, NATIVE = "C:\\Shims", "C:\\Native"
+
+
+@dataclass
+class Windows:
+    """The files on a Windows ``PATH`` and every program portula started from it."""
+
+    files: set[str]
+    launched: list[list[str]] = field(default_factory=list)
+    usage: dict[str, object] = field(default_factory=dict)
+
+    def find(self, command: str, *, path: str | None) -> str | None:
+        return process.find_executable(
+            command, path=f"{SHIMS};{NATIVE}", platform="win32", is_file=self.files.__contains__
+        )
+
+    @property
+    def hosts(self) -> list[list[str]]:
+        return [argv for argv in self.launched if "--help" not in argv and "usage" not in argv]
+
+
+@pytest.fixture
+def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
+    fake = Windows({f"{NATIVE}\\agr.exe", f"{NATIVE}\\howhard.exe", f"{SHIMS}\\claude.cmd", f"{NATIVE}\\codex.exe"})
+    real_run = subprocess.run
+
+    def run(argv, **options):
+        if not str(argv[0]).startswith("C:\\"):
+            return real_run(argv, **options)  # git
+        fake.launched.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, json.dumps(fake.usage) if "usage" in argv else "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    batch = functools.partial(process.is_batch_file, platform="win32")
+    for module in (coord, quota):
+        monkeypatch.setattr(module, "find_executable", fake.find)
+        monkeypatch.setattr(module, "is_batch_file", batch)
+    return fake
+
+
+def tree(root: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def baton_on(zellij: Zellij, tmp_path: Path, host: str, **fields: object) -> tuple[BatonStore, object, Path]:  # noqa: F811
+    repo = init_git_repo(tmp_path / "repo")
+    config = load_config(start_dir=repo, state_dir=zellij.state_root, env=zellij.env)
+    store = BatonStore(config.roots, coord=config.coord)
+    store.start_baton(name="ops", host=host, start_dir=repo, launch_mode="zellij", **fields)
+    return store, config, repo
+
+
+def assert_refused(err: str, host: str = "claude", suffix: str = "cmd") -> None:
+    assert f"{SHIMS}\\{host}.{suffix}" in err and "cmd.exe" in err
+    assert f"{host}.exe" in err and "PATH" in err
+
+
+@pytest.mark.parametrize("suffix", ["cmd", "bat"])
+def test_coord_refuses_a_batch_host_before_any_state(
+    zellij: Zellij, windows: Windows, tmp_path: Path, suffix: str  # noqa: F811
+) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    windows.files -= {f"{SHIMS}\\claude.cmd"}
+    windows.files |= {f"{SHIMS}\\claude.{suffix}"}
+    code, out, err = cli(
+        zellij, "coord", "--name", "ops", "--host", "claude", "--prompt", PROMPT, "--no-attach", cwd=repo
+    )
+    assert (code, out) == (1, "")
+    assert_refused(err, suffix=suffix)
+    assert not zellij.state_root.exists()
+    assert windows.launched == [] and zellij.fake.sessions == {}
+
+
+def test_force_new_with_a_batch_host_keeps_the_open_baton(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    store, _config, repo = baton_on(zellij, tmp_path, "codex", status="pending_launch", pending_prompt="keep me")
+    before = store.get_baton("ops"), tree(zellij.state_root)
+    code, _out, err = cli(
+        zellij, "coord", "--name", "ops", "--host", "claude", "--force-new", "--no-attach", cwd=repo
+    )
+    assert code == 1
+    assert_refused(err)
+    assert (store.get_baton("ops"), tree(zellij.state_root)) == before
+
+
+def test_a_native_exe_later_on_path_gets_the_prompt_unchanged(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    windows.files.add(f"{NATIVE}\\claude.exe")
+    store, config, _repo = baton_on(zellij, tmp_path, "claude", status="pending_launch", pending_prompt=PROMPT)
+    coord.run_coord_loop(store=store, config=config, name="ops", env=zellij.env)
+    ((exe, *args),) = windows.hosts
+    assert exe == f"{NATIVE}\\claude.exe" and args[-1] == PROMPT
+    assert store.get_baton("ops")["pending_prompt"] is None
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "agy"])
+def test_the_host_loop_keeps_the_prompt_when_the_host_is_a_batch_file(
+    zellij: Zellij, windows: Windows, tmp_path: Path, host: str  # noqa: F811
+) -> None:
+    """The last guard: the host became a shim after the baton was written."""
+    windows.files -= {f"{NATIVE}\\codex.exe"}
+    windows.files |= {f"{SHIMS}\\{name}.cmd" for name in ("claude", "codex", "agy")}
+    store, config, _repo = baton_on(zellij, tmp_path, host, status="pending_launch", pending_prompt=PROMPT)
+    before = store.get_baton("ops"), tree(zellij.state_root)
+    with pytest.raises(PortulaError) as refused:
+        coord.run_coord_loop(store=store, config=config, name="ops", env=zellij.env)
+    assert_refused(str(refused.value), host)
+    assert (store.get_baton("ops"), tree(zellij.state_root)) == before
+    assert before[0]["pending_prompt"] == PROMPT and windows.launched == []
+
+    # Nothing was lost: with a native program the same baton starts with the same prompt.
+    windows.files.add(f"{NATIVE}\\{host}.exe")
+    coord.run_coord_loop(store=store, config=config, name="ops", env=zellij.env)
+    ((exe, *args),) = windows.hosts
+    assert exe == f"{NATIVE}\\{host}.exe" and args[-1].removeprefix("-i=") == PROMPT
+
+
+def test_attach_refuses_a_batch_host_and_starts_no_session(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    store, _config, repo = baton_on(zellij, tmp_path, "claude", status="pending_launch", pending_prompt=PROMPT)
+    before = store.get_baton("ops")
+    for command in (["attach"], ["coord", "--no-attach"]):
+        code, _out, err = cli(zellij, *command, "--name", "ops", cwd=repo)
+        assert code == 1
+        assert_refused(err)
+    assert store.get_baton("ops") == before
+    assert windows.launched == [] and zellij.fake.sessions == {}
+    assert list(zellij.state_root.glob(".coord-env.*")) == []
+
+
+@pytest.mark.parametrize("options", [[], ["--pre-create"], ["--resume-session-id", "saved-1"], ["--force"]])
+def test_a_handoff_to_a_batch_host_leaves_the_baton_where_it_is(
+    zellij: Zellij, windows: Windows, tmp_path: Path, options: list[str]  # noqa: F811
+) -> None:
+    store, _config, repo = baton_on(zellij, tmp_path, "codex", session_id="thread-1")
+    before = store.get_baton("ops"), tree(zellij.state_root)
+    code, _out, err = cli(
+        zellij, "handoff", "--name", "ops", "--to", "claude", "--prompt", PROMPT, *options, cwd=repo
+    )
+    assert code == 1
+    assert_refused(err)
+    assert (store.get_baton("ops"), tree(zellij.state_root)) == before and windows.launched == []
+
+
+def test_automatic_selection_skips_a_batch_host_and_says_why(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    windows.files.add(f"{NATIVE}\\agy.exe")
+    low, best, good = (make_agent_usage(session_used=used) for used in (99.0, 1.0, 40.0))
+    windows.usage = make_snapshot({"codex": low, "claude": best, "agy": good})
+    store, _config, repo = baton_on(zellij, tmp_path, "codex", session_id="thread-1")
+
+    for force in ([], ["--force"]):
+        code, out, err = cli(zellij, "handoff", "--name", "ops", "--check", "--json", *force, cwd=repo)
+        assert code == 0, err
+        check = json.loads(out)
+        assert check["candidate_targets"] == ["agy"] and check["recommended_target"] == "agy"
+        assert check["hosts"]["claude"]["eligible_as_handoff_target"] is False
+        assert_refused(" ".join(check["hosts"]["claude"]["reasons"]))
+
+    windows.files.remove(f"{NATIVE}\\agy.exe")
+    windows.files.add(f"{SHIMS}\\agy.cmd")
+    before = store.get_baton("ops"), tree(zellij.state_root)
+    for force in ([], ["--force"]):
+        code, out, err = cli(
+            zellij, "handoff", "--name", "ops", "--auto", "--prompt", PROMPT, "--json", *force, cwd=repo
+        )
+        result = json.loads(out)
+        assert (result["handed_off"], result["status"]) == (False, "no_eligible_target"), err
+    assert (store.get_baton("ops"), tree(zellij.state_root)) == before and windows.hosts == []
+
+    windows.files.add(f"{NATIVE}\\claude.exe")
+    code, out, err = cli(
+        zellij, "handoff", "--name", "ops", "--auto", "--prompt", PROMPT, "--json", cwd=repo
+    )
+    assert code == 0, err
+    assert json.loads(out)["baton"]["host"] == "claude"
+
+
+def test_a_new_coordinator_is_not_given_to_a_batch_host(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    windows.usage = make_snapshot({"claude": make_agent_usage(session_used=1.0)})
+    code, _out, err = cli(zellij, "coord", "--name", "ops", "--no-attach", cwd=repo)
+    assert code == 1 and "no healthy host available" in err
+    assert_refused(err)
+    assert not zellij.state_root.exists()
+
+    windows.usage = make_snapshot({
+        "claude": make_agent_usage(session_used=1.0), "codex": make_agent_usage(session_used=50.0),
+    })
+    code, out, err = cli(zellij, "coord", "--name", "ops", "--no-attach", "--json", cwd=repo)
+    assert code == 0, err
+    result = json.loads(out)
+    assert result["baton"]["host"] == "codex"
+    assert_refused(" ".join(result["quota_selection"]["exclusions"]["claude"]))
+
+
+def test_a_batch_quota_command_runs_only_with_arguments_cmd_exe_leaves_alone(
+    windows: Windows, tmp_path: Path
+) -> None:
+    windows.files -= {f"{NATIVE}\\agr.exe"}
+    windows.files |= {f"{SHIMS}\\agr.cmd"}
+    env = {"PATH": "unused"}
+    # The default arguments are fixed and hold nothing that cmd.exe acts on.
+    assert quota.resolve_quota_cmd(CoordConfig(), env=env) == [f"{SHIMS}\\agr.cmd", "usage", "show", "--json"]
+    plain = CoordConfig(quota_cmd=("agr", "usage", "show", "two words"))
+    assert quota.resolve_quota_cmd(plain, env=env)[0] == f"{SHIMS}\\agr.cmd"
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("usage.CMD", "R&D.cmd", "usage.exe"):
+        (scripts / name).touch()
+    for argument in ("a&b", "a|b", "a^b", "%PATH%", "a\nb", 'a"b', "a>b", "a<b", "wow!"):
+        for command in ("agr", str(scripts / "usage.CMD")):
+            with pytest.raises(PortulaError, match=r"quota: .*cmd\.exe.*\.exe"):
+                quota.resolve_quota_cmd(CoordConfig(quota_cmd=(command, argument)), env=env)
+        native = CoordConfig(quota_cmd=(str(scripts / "usage.exe"), argument))
+        assert quota.resolve_quota_cmd(native, env=env)[1] == argument
+    with pytest.raises(PortulaError, match=r"quota: .*cmd\.exe"):  # its own path is text to cmd.exe too
+        quota.resolve_quota_cmd(CoordConfig(quota_cmd=(str(scripts / "R&D.cmd"),)), env=env)
+
+
+def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(tmp_path: Path) -> None:
+    files = {f"{SHIMS}\\claude.cmd", f"{SHIMS}\\agr.bat", f"{NATIVE}\\claude.exe"}
+    find = functools.partial(process.find_executable, platform="win32", is_file=files.__contains__)
+    path = f"{SHIMS};{NATIVE}"
+    assert find("claude", path=path) == f"{NATIVE}\\claude.exe"
+    assert find("agr", path=path) == f"{SHIMS}\\agr.bat"
+    assert find("claude.cmd", path=path) == f"{SHIMS}\\claude.cmd"  # asked for by its full name
+    assert find("codex", path=path) is None
+
+    for name in ("a.cmd", "a.BAT", "a.cmd. ", "a.exe.bat"):
+        assert process.is_batch_file(f"C:\\{name}", platform="win32")
+        assert not process.is_batch_file(f"/bin/{name}", platform="linux")
+    for name in ("a.exe", "a", "cmd", "a.cmd.exe"):
+        assert not process.is_batch_file(f"C:\\{name}", platform="win32")
+
+    script = tmp_path / "usage.cmd"
+    script.touch()
+    command = (str(script), "a&b")
+    assert quota.resolve_quota_cmd(CoordConfig(quota_cmd=command), env={}) == list(command)
