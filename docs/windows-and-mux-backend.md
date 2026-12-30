@@ -70,7 +70,7 @@ second coordinator that the first multiplexer cannot see.
 
 A probe answers with one of 4 states. `absent` allows a start, `alive` a reattachment, and
 `dead` a stop followed by a start. `unknown` allows no start. Folding `unknown` into
-`absent` would start a second coordinator whenever Zellij is slow to answer.
+`absent` would let portula start a second coordinator when Zellij does not answer in time.
 
 ### The version gate
 
@@ -159,8 +159,8 @@ panes every 0.1 seconds until one has the coordinator's title.
 | At the third listing | 2 | 0.2 | started |
 | Never | 151 | 15.1 | stopped |
 
-The last row waits 151 times and not 150 because 0.1 has no exact binary form: 150 of them
-add up to slightly less than 15. If the session cannot be stopped either, its 3 files stay.
+The last row waits 151 times and not 150 because 0.1 has no exact binary form: on the test
+clock, 150 of them add up to slightly less than 15. If the session cannot be stopped either, its 3 files stay.
 Without them the retry could not recognize the session, and it would be `unknown` for good.
 
 ### The org chart on the right
@@ -240,7 +240,7 @@ nothing to anyone, and is private. Denials are ignored: subtracting them could o
 unsafe object look safe. The Windows system account gets no exception, so a folder with the
 permissions that Windows usually hands down, full control for that account included, is
 refused. portula creates its own folders with 1 entry, for you, which new files inherit. It
-never repairs an existing folder, because it cannot know whose data that would hide.
+checks an existing folder but never rewrites its permissions.
 
 ### Locks and the first writer
 
@@ -294,9 +294,9 @@ chain is cut at the first one that changed.
 | `300:30 → 200:31 → 100:10 → 0` | `300` |
 | `300:30 → 200:20 → 300` | `300, 200` |
 
-Checking only the PID would accept all of the third chain. The check is necessary but not
-sufficient: a reused PID with an *older* creation time cannot exist unless the clock was set
-back.
+Checking only the PID would accept all of the third chain. A PID that was reused after the
+child started belongs to a newer process, so a reuse stays hidden only within the same tick or
+if the clock was set back.
 
 ### Reading a command line
 
@@ -323,7 +323,7 @@ cannot be read. They differ in 4 ways:
 - The layout of the PEB depends on the processor. portula reads only a process of its own
   kind, x86 or x64, and any other gives an empty list.
 - A process may rewrite its own command line. On Windows portula therefore also asks the
-  system for the program file, and a host must match by *that* name.
+  system for the program file, and a native host must match by *that* name.
 
 ### From a chain to an answer
 
@@ -345,10 +345,9 @@ The fourth row is one session: a script that starts the real program of the same
 directly. Linux recognizes such a pair by its terminal group, which Windows does not have.
 
 `gone` is a parent that has already ended. Below it, "no loop above me" is not proven, so the
-answer is `unknown`. The last row shows that a gap *above* the loop does no harm. The same
-environment therefore gets different answers. `portula handoff` refuses `nested` and
-`outside`, but not `unknown`, because a sandbox may hide the processes of an honest
-coordinator.
+answer is `unknown`. The last row shows that a gap *above* the loop does no harm. `portula handoff`
+refuses `nested` and `outside`, but not `unknown`, because a sandbox may hide the processes
+of an honest coordinator.
 
 ## Scenarios
 
@@ -373,12 +372,13 @@ None of these keeps a history. After a failure, the next command starts from a n
 | --- | --- | --- |
 | No attackers | A process of the same user can write a launch record or rename itself to `codex.exe`. | Nothing. None of this separates one user's processes. |
 | Zellij behaves as documented | A later release can start and take no keys, as 0.46.0 did, and still read as `alive`. | Nothing detects it. Only known versions are refused. |
+| A failed listing means no session | Zellij also exits with an error when it has no session, so any error exit reads as `absent`. A timeout reads as `unknown`. | A start then uses the same session name. What Zellij does with it was not tested. |
 | A name stays with its session | A session created again under the name between the check and the kill is killed. tmux kills by an ID that is never reused. | The start lock keeps portula's own starts out of that window. |
 | The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
 | Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. |
 | The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. |
-| Folders do not change while they are checked | A parent folder replaced between the check and its use redirects the path. | The opened lock file is checked again, other files are not. |
-| Calls return | The budgets count sleeps between calls, not a call that hangs. | Zellij commands stop after 30 seconds. A file call has no limit. |
+| Folders do not change while they are checked | A parent folder replaced between the check and its use redirects the path. | The lock file is checked again once it is open. Nothing covers the other paths fully. |
+| Calls return | The budgets count sleeps between calls, not a call that hangs. | Zellij commands other than `attach` stop after 30 seconds. A file call has no limit. |
 
 ### What still needs a run on Windows
 
