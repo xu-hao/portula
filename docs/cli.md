@@ -885,8 +885,8 @@ current folder:
 - The active host is low-credit when `eligible_as_host_native` is `false` or
   `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
   is `min(100 - used_pct)` across non-null `session_5h` and `weekly_7d` windows.
-- Another host (`!= active_host`) is an eligible target when this machine can start it
-  (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
+- Another host (`!= active_host`) is an eligible target when it is not refused as a
+  batch file (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
   `rate_limited` is `false`, `cooldown_until` is `null`,
   `eligible_as_host_native` is `true`, and
   `effective_headroom_pct >= min_target_headroom_pct`, ranked by highest
