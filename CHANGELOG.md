@@ -4,6 +4,19 @@
 
 ### Changed
 
+- The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
+  background CLI process by default in a managed `portula coord` session (the planned
+  `agr exec`, or the host's headless CLI without agroute), so it keeps running when the
+  coordinator TUI exits or the baton moves to another host. The launch sets the four
+  registration variables, removes the pane's identity, refuses a second coordinator from
+  the same run folder, and falls back to a native subagent, which stops with the TUI, only
+  outside a managed session or without a CLI route. The detached launch needs Linux with
+  util-linux `setsid` and `flock`; without them the native subagent is used. The
+  `portfolio-coordinator` and `coordinator-handoff` skills now require portable handoff
+  surfaces: state on tracker tickets and in the portula store, never on a provider-internal
+  board, with literal URLs, `owner/repo#N` references and raw paths.
+  `docs/detached-coordinators.md` explains the design and its limits (#74).
+
 - Open the org chart of `portula tui` on the top-level projects, collapsed, with `▶` and
   the number of nodes each one hides (`▼` marks an expanded node). `Space` expands or
   collapses the selected node, `Right` expands it or goes to its first child, `Left`
@@ -32,8 +45,34 @@
   `portula coord`, `attach`, and `handoff --to` fail with an error that names the file,
   before the store, baton, or pending prompt changes, and automatic host selection skips
   that host with the reason. A `[coord].quota_cmd` batch file is refused when its path or
-  arguments hold characters that `cmd.exe` acts on. Tested through an injected Windows
+  arguments hold characters that `cmd.exe` acts on, and so is a batch-file `agr` with such a
+  path. `portula attach --help` names Zellij too. Tested through an injected Windows
   lookup, not on a Windows host. Linux and macOS are unchanged (#78).
+
+- Declare native Windows in the package metadata and document it across the README,
+  quickstart, CLI reference, and contributor guide: the accepted Zellij versions (0.44.0 or
+  newer except 0.46.0), the absence of any tmux, WSL, or foreground fallback, the
+  `%LOCALAPPDATA%\portula` and `%APPDATA%\portula\portula.toml` paths, the right-hand
+  org chart, and the known limits. Nothing has been run on a Windows machine yet.
+  `scripts/verify-wheel.py` and `scripts/check-plugins.py` handle the Windows virtual
+  environment layout, user folders, native validators, and a `CLAUDE.md` that Git wrote as a
+  plain file, and the wheel check now requires every tracked file of the package instead of
+  a hand-kept list that had missed `mux.py` and `win32.py`. The plugin descriptions and
+  `portula coord --help` name Zellij too, and documentation pages can link to each
+  other's headings (#66).
+
+- Add a live quota refresh and a hard-exhaustion evaluation to `portula.quota`, for a
+  coordinator supervisor to call. `refresh_usage_snapshot` runs `agr usage probe` when an
+  enabled host's usage is missing (including a window that `agr` shows empty once it has
+  reset) or older than the new `[coord].quota_stale_after_seconds` (default 600), and reports
+  why it skipped a probe. It does not repeat a probe within that bound, except after a reset
+  that the caller's previous snapshot dates, and ends one that runs longer than
+  `[coord].quota_probe_timeout_seconds` (default 60). It keeps a percentage that `agr` drops
+  from an unexpired window after a failed probe, unless `agr` marks the window `allowed`.
+  `evaluate_hard_exhaustion` reports a host at 0% of its 5h or 7d window, or rate-limited,
+  and the hosts that could take over. No command calls them yet; `handoff --check` and
+  `--auto` are unchanged, and `config show` lists the two settings. Document the rules and
+  limits in `docs/quota-exhaustion.md` (#75).
 
 - Add `ZellijBackend`, the native Windows multiplexer, behind `MuxBackend`. On
   `win32`, `portula coord` and `portula attach` require native `zellij.exe >= 0.44.0`
@@ -42,10 +81,13 @@
   turned off; there is no tmux, WSL, or foreground fallback. Each baton gets
   an isolated session with its own `config.kdl`, `layout.kdl`, and launch record under
   `<state-root>/zellij/`, a private `ZELLIJ_SOCKET_DIR`, no session serialization, a
-  live tab title, and the same keys as tmux: `Ctrl+] d` detaches, `Ctrl+] o` toggles
+  live tab title, and tmux's key bindings: `Ctrl+] d` detaches, `Ctrl+] o` toggles
   the org chart in a right-hand split pane (never floating, never duplicated),
-  and `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus. The org pane
-  survives handoffs and closes with the session on permanent exit or release. Batons
+  and `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus. Unlike in tmux,
+  punctuation, capitals, and other `Ctrl` combinations after `Ctrl+]` leave the key
+  mode on until `Esc` or a bound key. The org pane
+  survives handoffs and closes with the session when the host exits without a handoff;
+  `portula handoff --release` alone leaves both open until then. Batons
   record the new `zellij` launch mode (older stores are upgraded on their first write
   without losing rows), the session-start lock uses `LockFileEx` on Windows, and
   `portula tui` shows Zellij session states, `—` when Zellij is unavailable. On

@@ -237,9 +237,11 @@ command decides what the key meant:
 With zero org panes a press leaves one; with one, a press leaves zero. A second
 chart is never stacked, and nothing floats. The org pane is a sibling of the
 coordinator's pane, so a handoff, which restarts only the host inside the
-coordinator's pane, does not touch it. On a permanent exit (`/exit` without a
-handoff, or `portula handoff --release`) the coordinator loop stops the session
-with the exact-name `kill-session` above, which closes the org pane too.
+coordinator's pane, does not touch it. `portula handoff --release` alone changes only
+the baton: the session, the org chart, and the session's files stay until the host
+exits. When the host exits after a release, or without a handoff (`/exit`), the
+coordinator loop stops the session with the exact-name `kill-session` above, which
+closes the org pane too, and the session's files are removed.
 
 ### Coordinator wiring
 
@@ -263,11 +265,22 @@ through `cmd.exe`. The cost is that a host installed only as a script, as npm
 does with `claude.cmd`, is refused until its native `.exe` is installed.
 
 A *batch file* is a `.cmd` or `.bat`. Windows does not run one itself: it starts
-`cmd.exe`, which reads the whole command line again under its own rules. There `&`
-and `|` separate commands, `^` escapes the next character, `%PATH%` is replaced by the
-variable's value, and a newline ends the command. The usual quoting of arguments
-is for the C runtime and does not protect against this. With the prompt
-`fix it & del notes.txt`, `cmd.exe` can treat `del notes.txt` as a second command.
+`cmd.exe`, which reads the whole command line again under its own rules. Outside double
+quotes, `&` and `|` separate commands and `^` escapes the next character. Inside or
+outside them, `%PATH%` is replaced by the variable's value and a newline ends the command.
+
+An argument with a space is passed in double quotes, so the `&` in the prompt
+`fix it & del notes.txt` does nothing. A quote inside the prompt undoes that. The
+prompt `say "fix & del notes.txt"` is passed as
+
+```text
+"say \"fix & del notes.txt\""
+```
+
+The backslash marks an inner quote for the C runtime, but `cmd.exe` does not know that
+rule: every `"` switches quoting on or off. The first turns it on and the second, before
+`fix`, turns it off, so the `&` is outside quotes and `del notes.txt` begins a second
+command.
 
 On `win32`, `find_executable` therefore looks for `<host>.exe` in every `PATH` folder
 first and only then in `PATHEXT` order. If what it finds is a batch file, portula
@@ -285,10 +298,10 @@ The check runs before anything would be lost:
 | Command | When it refuses | What stays as it was |
 | --- | --- | --- |
 | `portula coord`, new or `--force-new` | Before the store is created or a baton written | No state directory; an open baton keeps its generation and prompt |
-| `portula coord` or `portula attach` on an open baton | Before a session starts | The baton and its pending prompt |
+| `portula coord` or `portula attach` on an open baton | Before a session starts | The baton and its pending prompt. A running session is re-attached without this check; one whose coordinator has exited is stopped before the refusal |
 | `portula handoff --to` | Before a pre-create or the handoff is committed | The baton stays with its holder |
 | `portula handoff --auto`, `--check`, and `coord` without `--host` | The host is skipped and the error above is its reason; `--force` does not override this | With no other host, `no_eligible_target`, or an error from `coord` |
-| The host loop in the pane | Before the pending prompt is cleared | The prompt; `portula attach` delivers it once the `.exe` is there |
+| The host loop in the pane | Before the pending prompt is cleared | The prompt. The pane shows the error and waits for Enter; once it is closed and the `.exe` is there, the next `portula attach` delivers the prompt |
 
 The other programs portula starts on Windows follow the same rule:
 
@@ -297,14 +310,14 @@ The other programs portula starts on Windows follow the same rule:
 | `codex --help`, `codex queue` | The prompt, for `queue` | Refused as a batch file, like the host |
 | `zellij.exe` | Folder names; the tab title, with the repository name | Only a `.exe` is ever looked up |
 | Pane commands | Folder names | They run `sys.executable`, the native Python |
-| `agr` | None: always `usage show --json` | A batch file is allowed |
+| `agr` | None: always `usage show --json` or `usage probe --json` | A batch file is allowed unless its path holds a character that `cmd.exe` acts on (listed below); see [#88](https://github.com/xu-hao/portula/issues/88) |
 | `[coord].quota_cmd` | Only what the user configured | A batch file is allowed unless its path or an argument holds a character that `cmd.exe` acts on (listed below) |
 | `howhard` | Never started, only looked up | A batch file is allowed |
-| `git` | The repository path | Started by its bare name, which Windows completes with `.exe` only |
+| `git` | The repository path | Started by its bare name, which Windows completes with `.exe` only; the folders searched are the subject of [#88](https://github.com/xu-hao/portula/issues/88) |
 
 Those characters are `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, and control characters.
 `tests/test_windows_batch_hosts.py` asserts the lookup, each refusal with the state
-before and after it, and the `quota_cmd` rule.
+before and after it, the prompt example above, and the rule for `agr` and `quota_cmd`.
 
 ## Limits
 
@@ -314,14 +327,16 @@ lookup and record what would have been started. Only the file name is judged, so
 native `.exe` that itself starts a batch file with its arguments (as some shim
 generators produce) is not detected, and nothing bounds that case. A handoff judges the
 `PATH` of the terminal that runs it; if the pane has another `PATH`, the check in the
-host loop still stops the launch and keeps the prompt. A handoff does not check that a
-host is installed at all, on any platform; a missing one is reported in the pane. An
+host loop still stops the launch and keeps the prompt. Only a
+handoff to `codex` with `--pre-create` checks that the host is installed; for the others
+a missing one is reported in the pane. An
 allowed batch file such as `agr.cmd` runs in the start folder, where `cmd.exe` looks for
-the programs that the file names before it searches `PATH`; a native `agr.exe` avoids that.
+the programs that the file names before it searches `PATH`; a native `agr.exe`
+avoids that, and [#88](https://github.com/xu-hao/portula/issues/88) tracks it.
 
-The Zellij backend has been exercised only through an injected command runner
-(`tests/test_zellij_backend.py`), not against a live `zellij.exe` on Windows; a
-review ran it on Linux builds of Zellij 0.44.0 to 0.46.2. A difference in a real
+The Zellij backend has been exercised through an injected command runner
+(`tests/test_zellij_backend.py`) and tested on Linux builds of Zellij 0.44.0, 0.45.1,
+0.46.1 and 0.46.2 with stand-in hosts; never run on Windows. A difference in a real
 build is not always a clean failure: the 0.46 setup screen left a session that
 started and read `alive` while its keys did nothing, which is why 0.46.0 is
 refused and the option is set. A later release can change behavior in the same

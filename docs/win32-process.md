@@ -9,8 +9,9 @@ never existed. No measured false-positive rate is claimed.
 The implementation lives in `src/portula/process.py`. Windows uses only Python's
 standard library and `ctypes`, Python's interface to native DLL functions. Linux
 and macOS keep the existing `/proc` implementation, including its behavior when
-`/proc` is unavailable. This process-inspection foundation does not by itself
-make the tmux coordinator or the rest of the CLI work on Windows.
+`/proc` is unavailable. This report covers process
+inspection only; [native Windows](cli.md#native-windows) describes how `portula coord`
+runs there and its known limits.
 
 The worked outcomes below have deterministic tests but remain unverified until
 the check listed at the end passes on this revision. Native Windows DLL execution
@@ -138,8 +139,10 @@ Windows path semantics even in injected Linux tests. An explicit directory is
 honored without searching `PATH`; empty entries do not implicitly add the current
 directory. The default suffix order is `.COM;.EXE;.BAT;.CMD`. An explicit suffix
 is preserved. Callers can inject `is_file` for deterministic tests. `find_executable`,
-which every caller uses for a program on `PATH`, first makes this search with `.EXE`
-alone, so `C:\b\claude.exe` wins over `C:\a\claude.cmd` whatever the folder order.
+which finds the hosts, `agr`, `howhard`, and a `quota_cmd` given by name, first makes
+this search with `.EXE` alone, so `C:\b\claude.exe` wins over `C:\a\claude.cmd` whatever the folder order.
+Zellij is searched for as `zellij.exe` only, and `git` is started by its bare name without
+this search ([#88](https://github.com/xu-hao/portula/issues/88)).
 
 `quote_win_cmdline` uses the standard library's Windows CRT quoting rules for
 `CreateProcess`: pass a normal executable path in `argv[0]`, and spaces, empty
@@ -148,7 +151,7 @@ It rejects NULs and non-string arguments. Because the CRT treats `argv[0]`
 specially, literal quotes inside `argv[0]` do not round-trip the same way. This
 is not shell escaping: `.cmd`/`.bat` files require a separate shell invocation,
 and neither `cmd.exe` nor PowerShell quoting is supplied here. `is_batch_file` tells
-such files; "Host programs and batch files" in [the multiplexer report](mux-backend.md) says
+such files; [the multiplexer report](mux-backend.md#host-programs-and-batch-files) says
 where portula refuses them.
 
 ## Limits and safeguards

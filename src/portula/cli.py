@@ -185,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     coord_parser = subparsers.add_parser(
         "coord",
         parents=[common],
-        help="Start or re-attach a single-baton coordinator in an isolated tmux session (tmux required).",
+        help="Start or re-attach a single-baton coordinator in an isolated session (needs tmux, or Zellij on Windows).",
     )
     coord_parser.add_argument("--host", choices=HOSTS, default=None, help="Explicit host to launch.")
     coord_parser.add_argument(
@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-attach",
         action="store_true",
         default=False,
-        help="Start the coordinator tmux session detached without attaching this terminal.",
+        help="Start the coordinator's tmux or Zellij session detached without attaching this terminal.",
     )
     coord_parser.add_argument(
         "--force-new",
@@ -223,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     attach_parser = subparsers.add_parser(
         "attach",
         parents=[common],
-        help="Attach to the coordinator tmux session, recreating it from the persisted baton if needed.",
+        help="Attach to the coordinator's tmux session (Zellij on Windows), recreating it from the persisted baton if needed.",
     )
     attach_parser.add_argument(
         "--name",
@@ -234,13 +234,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-loop",
         action="store_true",
         default=False,
-        help="When (re)creating the tmux session, exit after the current TUI instead of switching across handoffs.",
+        help="When (re)creating the tmux or Zellij session, exit after the current TUI instead of switching across handoffs.",
     )
     attach_parser.add_argument(
         "--print-command",
         action="store_true",
         default=False,
-        help="Print the resolved `tmux -L <socket> attach-session -t =<session>` command without launching.",
+        help=(
+            "Print the resolved attach command (`tmux -L <socket> attach-session -t =<session>`, or a "
+            "PowerShell line for Zellij on Windows) without launching."
+        ),
     )
 
     # portula _coord-run (internal: the coordinator loop executed inside the tmux pane)
@@ -559,6 +562,8 @@ def _format_config_text(config: Config) -> str:
             f"  low_headroom_pct = {config.coord.low_headroom_pct}",
             f"  min_target_headroom_pct = {config.coord.min_target_headroom_pct}",
             f"  cooldown_seconds = {config.coord.cooldown_seconds}",
+            f"  quota_stale_after_seconds = {config.coord.quota_stale_after_seconds}",
+            f"  quota_probe_timeout_seconds = {config.coord.quota_probe_timeout_seconds}",
         ]
     )
     return "\n".join(lines) + "\n"
