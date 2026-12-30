@@ -221,7 +221,7 @@ process that stays behind cannot keep the call waiting.
 | Probe exits with an error | `skipped`, snapshot read again | `probe_failed` |
 | Probe exceeds its time | `skipped`, snapshot read again | `probe_timeout` |
 | Second read fails | `skipped`, first snapshot returned | `snapshot_reread_failed`, or the probe's reason |
-| `agr` absent, no `quota_cmd` | `skipped`, no snapshot | `agr_not_found` |
+| `agr` absent, or a Windows batch file whose path `cmd.exe` would alter (`detail` says which); no `quota_cmd` | `skipped`, no snapshot | `agr_not_found` |
 | `quota_cmd = []` | `skipped`, no snapshot | `quota_disabled` |
 
 The first snapshot command failing is an error, as it is for `handoff --check`: there is then
@@ -250,6 +250,9 @@ nothing to evaluate.
 - **A changed tool (assumption 6).** If `agr` printed dropped or reset windows differently,
   figures might not be put back, and a reset might be noticed only when other figures grow
   old. No check detects such a change.
+- **Hosts that cannot start.** A caller has to pass `unstartable`, the hosts this machine
+  cannot start with the reason for each (on Windows, those that are only a batch file).
+  Without it such a host can be named as a target; the coordinator still refuses to start it.
 - **Back and forth.** The function does not apply `cooldown_seconds`. If two hosts' figures
   are wrong or old, a caller that acts on every answer could move between them repeatedly.
   Only the caller can bound that.

@@ -49,7 +49,8 @@
   `portula coord`, `attach`, and `handoff --to` fail with an error that names the file,
   before the store, baton, or pending prompt changes, and automatic host selection skips
   that host with the reason. A `[coord].quota_cmd` batch file is refused when its path or
-  arguments hold characters that `cmd.exe` acts on. Tested through an injected Windows
+  arguments hold characters that `cmd.exe` acts on, and so is a batch-file `agr` with such a
+  path. `portula attach --help` names Zellij too. Tested through an injected Windows
   lookup, not on a Windows host. Linux and macOS are unchanged (#78).
 
 - Declare native Windows in the package metadata and document it across the README,
@@ -89,7 +90,8 @@
   and `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus. Unlike in tmux,
   punctuation, capitals, and other `Ctrl` combinations after `Ctrl+]` leave the key
   mode on until `Esc` or a bound key. The org pane
-  survives handoffs and closes with the session on permanent exit or release. Batons
+  survives handoffs and closes with the session when the host exits without a handoff;
+  `portula handoff --release` alone leaves both open until then. Batons
   record the new `zellij` launch mode (older stores are upgraded on their first write
   without losing rows), the session-start lock uses `LockFileEx` on Windows, and
   `portula tui` shows Zellij session states, `—` when Zellij is unavailable. On

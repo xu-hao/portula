@@ -811,15 +811,17 @@ parts of it as commands, so portula never starts a host that way:
 - A native `.exe` in any `PATH` folder is used, even when a `.cmd` of the same host
   is in an earlier folder.
 - If only a batch file is found, `portula coord`, `portula attach`, and
-  `portula handoff --to` fail with an error that names it, before a store, baton, or
-  session is created or changed. The pending prompt stays on the baton.
+  `portula handoff --to` fail with an error that names it, before the store or baton
+  changes. The pending prompt stays on the baton. A running session is left alone, but
+  one whose coordinator has already exited may be cleaned up before the error.
 - Automatic host selection skips such a host, also with `--force`, and gives the
   reason under `hosts` or in the error.
 
-`agr` may be a batch file, because its arguments are fixed. `[coord].quota_cmd` may be
+`agr` may be a batch file, because its arguments are fixed; what such a file can run from
+the current folder is tracked in [#88](https://github.com/xu-hao/portula/issues/88). `[coord].quota_cmd` may be
 one unless its path or an argument holds a character that `cmd.exe` acts on. This has
 been tested with an injected Windows lookup, not on a Windows host. See
-"Host programs and batch files" in [the multiplexer boundary](mux-backend.md).
+[host programs and batch files](mux-backend.md#host-programs-and-batch-files).
 
 ### Conversations
 

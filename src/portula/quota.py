@@ -511,6 +511,8 @@ def refresh_usage_snapshot(
             f"quota: already probed within the last {stale_after:g}s",
         )
 
+    # A batch-file agr is as safe here as for a read: resolve_quota_cmd has checked its path,
+    # and these arguments are fixed words too.
     failure = _run_probe(
         [agr, *DEFAULT_PROBE_CMD[1:]],
         cwd=cwd,
@@ -716,13 +718,15 @@ def evaluate_hard_exhaustion(
     active_host: str,
     coord: CoordConfig,
     now: str | None = None,
+    unstartable: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Report whether the active host has nothing left, and which hosts could take over.
 
     The active host is exhausted when a ``session_5h`` or ``weekly_7d`` window that has not
     reset is at 100%, or when it is rate-limited. Unknown usage is never exhaustion.
     ``eligible_targets`` follow ``host_priority``; ``recommended_target`` is the first of
-    them when the active host is exhausted, else ``None``. Cooldown is not applied.
+    them when the active host is exhausted, else ``None``. Cooldown is not applied. As in
+    ``evaluate_handoff``, no host that *unstartable* gives a reason for is a target.
     """
     norm_active = normalize_host(active_host, field="active_host")
     now_iso = utc_now(now)
@@ -766,7 +770,7 @@ def evaluate_hard_exhaustion(
                     )
                 refusals = [str(reason["code"]) for reason in reasons]
             else:
-                refusals = _hard_availability_reasons(info)
+                refusals = _hard_availability_reasons(info, (unstartable or {}).get(host))
                 if headroom is None:
                     refusals.append("unknown headroom (no current session_5h or weekly_7d usage)")
                 elif headroom <= 0.0:  # also with min_target_headroom_pct = 0

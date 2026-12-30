@@ -98,12 +98,15 @@ def test_force_new_with_a_batch_host_keeps_the_open_baton(
     zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
 ) -> None:
     store, _config, repo = baton_on(zellij, tmp_path, "codex", status="pending_launch", pending_prompt="keep me")
+    target = zellij.start()  # the open baton's coordinator is running
     before = store.get_baton("ops"), tree(zellij.state_root)
     code, _out, err = cli(
         zellij, "coord", "--name", "ops", "--host", "claude", "--force-new", "--no-attach", cwd=repo
     )
     assert code == 1
     assert_refused(err)
+    assert zellij.backend.probe(target, env=zellij.env).state == "alive"
+    assert zellij.fake.commands("kill-session") == []
     assert (store.get_baton("ops"), tree(zellij.state_root)) == before
 
 
@@ -152,6 +155,23 @@ def test_attach_refuses_a_batch_host_and_starts_no_session(
     assert store.get_baton("ops") == before
     assert windows.launched == [] and zellij.fake.sessions == {}
     assert list(zellij.state_root.glob(".coord-env.*")) == []
+
+
+def test_attach_after_the_coordinator_exited_refuses_and_keeps_the_prompt(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    """The exited session is cleaned up first, as the docs say; the baton is what must not change."""
+    store, _config, repo = baton_on(zellij, tmp_path, "claude", status="pending_launch", pending_prompt=PROMPT)
+    target = zellij.start()
+    for pane in zellij.fake.sessions[target.session]["panes"]:
+        pane["exited"] = True
+    assert zellij.backend.probe(target, env=zellij.env).state == "dead"
+    before = store.get_baton("ops")
+    code, _out, err = cli(zellij, "attach", "--name", "ops", cwd=repo)
+    assert code == 1
+    assert_refused(err)
+    assert store.get_baton("ops") == before and before["pending_prompt"] == PROMPT
+    assert zellij.fake.sessions == {} and windows.launched == []
 
 
 @pytest.mark.parametrize("options", [[], ["--pre-create"], ["--resume-session-id", "saved-1"], ["--force"]])
@@ -246,6 +266,46 @@ def test_a_batch_quota_command_runs_only_with_arguments_cmd_exe_leaves_alone(
         assert quota.resolve_quota_cmd(native, env=env)[1] == argument
     with pytest.raises(PortulaError, match=r"quota: .*cmd\.exe"):  # its own path is text to cmd.exe too
         quota.resolve_quota_cmd(CoordConfig(quota_cmd=(str(scripts / "R&D.cmd"),)), env=env)
+
+
+def test_the_quota_probe_follows_the_same_rule(windows: Windows, monkeypatch: pytest.MonkeyPatch) -> None:
+    windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
+    probes: list[list[str]] = []
+    monkeypatch.setattr(quota, "_run_probe", lambda argv, **_options: probes.append(argv))
+    for folder, allowed in ((SHIMS, True), ("C:\\R&D", False)):
+        windows.launched.clear()
+        probes.clear()
+        agr = f"{folder}\\agr.cmd"
+        monkeypatch.setattr(quota, "find_executable", lambda command, *, path, found=agr: found)
+        result = quota.refresh_usage_snapshot(CoordConfig(), env={"PATH": "unused"})
+        if allowed:
+            assert probes == [[agr, "usage", "probe", "--json"]]
+        else:
+            assert result["snapshot"] is None and "cmd.exe" in result["refresh"]["detail"]
+            assert probes == [] and windows.launched == []
+
+
+def test_a_host_that_cannot_start_never_takes_over_from_an_exhausted_one() -> None:
+    snapshot = quota.parse_usage_snapshot(make_snapshot({
+        "codex": make_agent_usage(session_used=100.0),
+        "claude": make_agent_usage(session_used=1.0), "agy": make_agent_usage(session_used=40.0),
+    }))
+    verdict = quota.evaluate_hard_exhaustion(
+        snapshot, active_host="codex", coord=CoordConfig(), unstartable={"claude": "only a batch file"},
+    )
+    assert verdict["eligible_targets"] == ["agy"]
+    assert verdict["hosts"]["claude"]["reasons"] == ["only a batch file"]
+
+
+def test_the_documented_prompt_puts_its_ampersand_outside_quotes_for_cmd_exe() -> None:
+    """cmd.exe switches quoting at every quote, and does not know the C runtime's backslash rule."""
+    def outside(prompt: str) -> bool:
+        line = process.quote_win_cmdline([f"{SHIMS}\\claude.cmd", prompt])
+        return line[: line.index("&")].count('"') % 2 == 0
+
+    assert process.quote_win_cmdline(['say "fix & del notes.txt"']) == r'"say \"fix & del notes.txt\""'
+    assert outside('say "fix & del notes.txt"')
+    assert not outside("fix it & del notes.txt")
 
 
 def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(tmp_path: Path) -> None:
