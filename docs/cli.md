@@ -785,6 +785,9 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
       ancestor's current `project` (otherwise inheriting the ancestor's current
       `project`, including `None`, even when replacing a stale project on an existing
       `org_nodes` row).
+    The Windows process helpers use Toolhelp snapshots and verified creation times;
+    see [Windows process identity and launch origin](win32-process.md) for the
+    inspection contract, injected tests, and architecture/access limits.
     A recorded delegated role is never promoted, and cannot hand off or release a
     baton. `portfolio-coordinator` is never delegated. A session that a coordinator starts
     inherits that coordinator's own `PORTULA_ROLE`, so to delegate the same role (an epic
