@@ -9,8 +9,9 @@ never existed. No measured false-positive rate is claimed.
 The implementation lives in `src/portula/process.py`. Windows uses only Python's
 standard library and `ctypes`, Python's interface to native DLL functions. Linux
 and macOS keep the existing `/proc` implementation, including its behavior when
-`/proc` is unavailable. This process-inspection foundation does not by itself
-make the tmux coordinator or the rest of the CLI work on Windows.
+`/proc` is unavailable. This report covers process
+inspection only; [native Windows](cli.md#native-windows) describes how `portula coord`
+runs there and its known limits.
 
 The worked outcomes below have deterministic tests but remain unverified until
 the check listed at the end passes on this revision. Native Windows DLL execution

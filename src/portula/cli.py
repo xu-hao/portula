@@ -185,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     coord_parser = subparsers.add_parser(
         "coord",
         parents=[common],
-        help="Start or re-attach a single-baton coordinator in an isolated tmux session (tmux required).",
+        help="Start or re-attach a single-baton coordinator in an isolated session (needs tmux, or Zellij on Windows).",
     )
     coord_parser.add_argument("--host", choices=HOSTS, default=None, help="Explicit host to launch.")
     coord_parser.add_argument(
@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-attach",
         action="store_true",
         default=False,
-        help="Start the coordinator tmux session detached without attaching this terminal.",
+        help="Start the coordinator's tmux or Zellij session detached without attaching this terminal.",
     )
     coord_parser.add_argument(
         "--force-new",

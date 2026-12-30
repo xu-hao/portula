@@ -5,7 +5,7 @@ build-backend = "flit_core.buildapi"
 [project]
 name = "portula"
 dynamic = ["version"]
-description = "Keep one agent coordinator going across Codex, Claude Code, and Antigravity: a single baton, an isolated tmux pane, and quota-aware handoff."
+description = "Keep one agent coordinator going across Codex, Claude Code, and Antigravity: a single baton, an isolated tmux or Zellij pane, and quota-aware handoff."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -17,12 +17,15 @@ keywords = [
   "codex",
   "antigravity",
   "tmux",
+  "zellij",
+  "windows",
   "handoff",
 ]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",

@@ -2,16 +2,14 @@
 
 `portula` is a Python 3.11+ package (console command `portula`). Its core CLI and
 hooks use the standard library only; its one runtime dependency, Textual, is imported
-only by [`portula tui`](#interactive-view-portula-tui). It needs Linux and `tmux`.
+only by [`portula tui`](#interactive-view-portula-tui). It needs Linux and `tmux`, or
+[native Windows](#native-windows) and Zellij. Where this page says tmux without mentioning
+Windows, it describes Linux.
 
 ## Durable state
 
-The Windows filesystem foundation uses `%LOCALAPPDATA%\portula` for state and
-`%APPDATA%\portula\portula.toml` for configuration, with known-folder fallback,
-SID/DACL privacy checks, junction refusal, and bounded byte-range locking. See
-[Windows private files and locking](windows-files.md) for the protocol, error
-behavior, and limits. This foundation does not yet make every command Windows-ready.
-The POSIX behavior below is unchanged.
+This section gives the Linux paths and permissions. On Windows the store is
+`%LOCALAPPDATA%\portula\portula.sqlite3`; see [native Windows](#native-windows).
 
 portula keeps one SQLite store for the user, at
 `${XDG_STATE_HOME:-~/.local/state}/portula/portula.sqlite3`. It holds every
@@ -115,6 +113,26 @@ Most owners need one baton, the global `portfolio`, and let that coordinator del
 project and epic coordinators as ordinary agent sessions. Start another baton only for a
 coordinator that needs its own tmux session and its own handoffs between hosts.
 
+### Project coordinators launched from the portfolio
+
+In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordinator` skill
+launches each `project-coordinator` as a detached background CLI process by default: the
+planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
+process group, so it keeps running when the coordinator TUI exits or the baton moves to
+another host. The launch sets `PORTULA_ROLE=project-coordinator`,
+`PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
+pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
+along with the hosts' conversation IDs, so the process does not pose as the portfolio's
+session.
+
+The detached launch needs Linux with util-linux `setsid` and `flock`. Without them (as on
+macOS or Windows), outside a managed session, or with no CLI route, the skill falls back to a
+native subagent, which stops with the TUI.
+
+This launch is an instruction in the skill, not a portula command: portula records the
+process in the org chart, and neither supervises nor stops it. See
+[how project coordinators outlive the portfolio TUI](detached-coordinators.md).
+
 ### Batons, names, roles, and start folders
 
 A baton stands for one coordinator: whoever holds it coordinates, and only one session
@@ -191,7 +209,8 @@ Settings come from one file, because a baton does not belong to one repository:
 
 1. the file given with `--config PATH`, if any (a `pyproject.toml` path reads its
    `[tool.portula]` table);
-2. otherwise the user's `${XDG_CONFIG_HOME:-~/.config}/portula/portula.toml`, if it exists;
+2. otherwise the user's `${XDG_CONFIG_HOME:-~/.config}/portula/portula.toml`
+   (`%APPDATA%\portula\portula.toml` on Windows), if it exists;
 3. otherwise the defaults below.
 
 Files are never merged. A repository's `portula.toml` or `[tool.portula]` table, which
@@ -239,7 +258,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   repository file that is ignored, the state root, and the `[coord]` settings.
 - `portula coord [--host {agy,claude,codex}] [--name NAME] [--role ROLE] [--parent BATON] [--prompt TEXT] [--no-attach] [--force-new] [--json]` —
   start or re-attach the coordinator of one baton, `portfolio` by default (see
-  [names and roles](#batons-names-roles-and-start-folders)), inside its isolated tmux session. Requires `tmux`, agroute
+  [names and roles](#batons-names-roles-and-start-folders)), inside its isolated tmux session. Requires `tmux` (an accepted
+  [`zellij.exe`](#native-windows) on Windows), agroute
   (`agr`) and howhard (`howhard`) on `PATH`. Run `gardenia host setup` or see the
   [quickstart](quickstart.md). The companion check precedes host selection,
   baton changes and tmux access even for `--host`, `--force-new` and reattachment.
@@ -352,7 +372,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   session is recreated: the pane exits after the current TUI instead of switching
   across handoffs. `--print-command` prints
   `tmux -L <socket> attach-session -t =<session>` (the `=` makes tmux match the
-  session name exactly, never a longer name it is a prefix of); `--json` also
+  session name exactly, never a longer name it is a prefix of), or on Windows one
+  PowerShell line that attaches to the Zellij session; `--json` also
   includes the host command the pane runs. Neither launches anything.
 - `portula handoff (--check | --release | --to {agy,claude,codex} | --auto) [--name NAME] [--prompt TEXT | --prompt-file PATH] [--reason TEXT] [--expected-generation N] [--resume-session-id ID] [--pre-create] [--force] [--json]` —
   evaluate quota, cooldown, and hysteresis (`--check`, read-only), release the
@@ -474,7 +495,7 @@ python -m pytest -q tests/test_org_hierarchy.py tests/test_hooks.py tests/test_s
 
 ## Interactive view: `portula tui`
 
-`portula tui` runs in any terminal, and `Ctrl+] o` opens it over a running coordinator
+`portula tui` runs in any terminal, and `Ctrl+] o` opens it beside a running coordinator
 (see [isolated tmux session](#isolated-tmux-session)). It shows two tables, each with a detail pane for the selected row and a
 status line with the state root, the open and total batons, any damaged batons,
 and the time of the last read. It reads the store and asks tmux for its sessions off
@@ -506,7 +527,7 @@ columns up.
 - **Batons**: one row per baton. Columns: `STATE` (`active`, `pending_launch`,
   `released`, or `damaged`), `BATON`, `ROLE`, `PARENT`, `HOST`, `GEN`, `TMUX` (`alive`,
   `dead`, `absent`, or `—` when tmux cannot tell or the session belongs to something
-  else), `FOLDER` (the start folder), `SWAPS` (handoffs since the baton started),
+  else; the column is named `ZELLIJ` on Windows), `FOLDER` (the start folder), `SWAPS` (handoffs since the baton started),
   and `AGE`. The detail pane has the baton's state, role, start folder, tmux socket and
   session, attach command, and latest handoff.
 
@@ -588,6 +609,12 @@ Every other command works without it.
 [How the baton protocol keeps one coordinator](baton-protocol.md) explains the rules below and
 their limits.
 
+A successor may be another vendor's program. The `coordinator-handoff` skill therefore keeps
+handoff state on tracker tickets and in this store, never on a provider-internal board, and
+writes literal URLs, `owner/repo#N` references and plain paths rather than `[label](target)`
+or `file://` links. A handoff stops no detached
+[project coordinator](#project-coordinators-launched-from-the-portfolio).
+
 Running `claude`, `codex`, or `agy` directly continues to work normally with
 manual handoffs. When you opt into `portula coord`, `portula.sqlite3` tracks each baton in `coordinator_baton`
 alongside an append-only `coordinator_handoffs` audit log. All baton writes run
@@ -605,11 +632,12 @@ goes by the environment and the session ID alone.
 
 ### Isolated tmux session
 
+The [multiplexer boundary](mux-backend.md) explains target resolution, session
+ownership, batch probes, and how the coordinator uses the tmux backend. On Windows, read
+[native Windows](#native-windows) instead of this section.
+
 `portula coord` and `portula attach` run every coordinator TUI inside a dedicated
 tmux server, never your own:
-
-The [multiplexer boundary](mux-backend.md) explains target resolution, session
-ownership, batch probes, and how the coordinator uses the tmux backend.
 
 - **Socket:** `tmux -L portula-<hash>`, where `<hash>` is the first 12 hex digits
   of the SHA-256 of the resolved state root, so the user has one server with one
@@ -632,7 +660,7 @@ ownership, batch probes, and how the coordinator uses the tmux backend.
 - **Keys**. The prefix table contains only `Ctrl+] d` to detach, `Ctrl+] Ctrl+]`
   to send a literal `Ctrl+]`, `Ctrl+] o` to toggle
   [`portula tui`](#interactive-view-portula-tui) in a right-hand split pane (~45%
-  width) while keeping focus in the coordinator chat pane, and `Ctrl+] Left`,
+  width, never floating) while keeping focus in the coordinator chat pane, and `Ctrl+] Left`,
   `Ctrl+] Right`, and `Ctrl+] ;` to move focus between the panes (mouse clicks
   also work). Press `q` inside the org pane (or `Ctrl+] o` from either pane) to
   close it. Without Textual the split pane shows `portula org` until you press
@@ -689,6 +717,75 @@ shell. A later `portula attach` recreates the session from the persisted baton.
 If the loop fails (for example, a host executable disappears), the pane shows
 the error and waits for Enter before closing.
 
+### Native Windows
+
+On native Windows, `portula coord` and `portula attach` run each coordinator in an isolated
+Zellij session. The commands, the handoff rules, and the pane loop described above are the
+same. These parts differ:
+
+- **Zellij versions.** portula accepts a native `zellij.exe` on `PATH` that is 0.44.0 or
+  newer, except 0.46.0, whose floating setup screen cannot be turned off. 0.44.x, 0.45.x, and
+  0.46.1 pass. A `zellij.cmd` shim or a `zellij.exe` in the current folder is not used. If
+  the check fails, `coord` and `attach` exit with an error, and `coord` has created no state.
+- **No fallback.** portula never uses tmux, WSL, or a foreground coordinator on Windows, and
+  it has no `--no-mux` option. Python inside WSL is Linux and uses tmux there; Python from
+  MSYS2 or Cygwin that does not report `win32` as its platform also uses tmux.
+- **State and configuration.** The state root is `%LOCALAPPDATA%\portula` and the user's
+  configuration is `%APPDATA%\portula\portula.toml`. If a variable is missing or not an
+  absolute path, portula asks Windows for the folder. `--state-dir`, `PORTULA_STATE_DIR`,
+  `state_dir`, and `--config` work as on Linux. Instead of checking modes, portula refuses a
+  state root that another account owns or can access, and it refuses junctions and other
+  reparse points as it does symlinks. See
+  [Windows private files and locking](windows-files.md).
+- **Sessions.** Each baton has a session named `portula-<name>-<hash>`. Its generated
+  configuration is in `<state-root>\zellij\<session>\`, and your own Zellij configuration
+  and sessions are not touched. The tab title shows the status that the tmux status bar shows.
+- **JSON.** `coord` and `attach` describe the session under `mux`, with
+  `"backend": "zellij"`, instead of under `tmux`. New batons have `launch_mode = "zellij"`.
+- **Programs.** Hosts, `agr`, and `howhard` are looked up on `PATH` only, never in the current
+  folder.
+
+The live org chart opens as a tiled pane to the right of the coordinator, about 45% wide. It
+is never a floating pane, and a second one never stays open.
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+] o` | Open the org chart; press it again from either pane to close it. The focus stays in, or returns to, the coordinator. |
+| `Ctrl+] Left`, `Ctrl+] Right` | Move the focus to the pane on that side. |
+| `Ctrl+] ;` | Move the focus to the other pane. |
+| `q` | In the org chart: close it. |
+| `Ctrl+] d` | Detach; the coordinator and an open org chart keep running. |
+| `Ctrl+] Ctrl+]` | Send `Ctrl+]` to the host. |
+| `Ctrl+] Esc` | Cancel after `Ctrl+]`. |
+
+An open chart survives a handoff, which restarts only the host in the coordinator's pane. It
+closes with the session when the host exits without a handoff. After
+`portula handoff --release`, both stay open until the host exits.
+Without Textual the pane prints `portula org` and closes when you press Enter.
+
+**Known limits:**
+
+- None of this has been run on a Windows machine. The tests simulate the Windows calls and
+  the Zellij commands on Linux, and the Zellij part was tested on Linux builds of Zellij
+  0.44.0, 0.45.1, 0.46.1, and 0.46.2 with stand-in hosts.
+- A Zellij release newer than those is accepted without having been tried.
+- If Zellij refuses to resize the new pane, the org chart keeps half the width. Pressing
+  `Ctrl+] o` several times within a moment can leave no chart or a very narrow one.
+- After `Ctrl+]`, a key that portula does not bind, such as a capital letter or punctuation,
+  is swallowed, and portula keeps waiting for one of its keys. Press `Esc` to get out.
+- portula refuses to attach from inside the same session, but it does not detect a longer
+  loop of nested sessions. See [how Portula checks tmux attachments](tmux-attachment.md).
+- The text forms of `portula org` contain characters that some Windows code pages lack. When
+  the output goes to a pipe or a file in such a code page, the command fails with
+  `UnicodeEncodeError`. Set `$env:PYTHONUTF8 = "1"` first, or use `--json`, which is plain ASCII.
+  [Issue #84](https://github.com/xu-hao/portula/issues/84) tracks this.
+- If a host starts through a launcher that is itself a host process, portula can take the
+  coordinator for a nested agent, which gets no role and cannot hand off. See
+  [Windows process identity](win32-process.md#limits-and-safeguards).
+
+[The Zellij backend](mux-backend.md#the-zellij-backend-on-native-windows) explains the version
+gate, session ownership, start and stop, and the remaining limits.
+
 ### Exported environment and host mechanics
 
 Coordinator TUIs receive `PORTULA_COORD_MANAGED=1`, `PORTULA_BATON_NAME`,
@@ -700,7 +797,7 @@ host=<host>` to the session summary (plus concise conversational front-door guid
 when the managed baton's role is `portfolio-coordinator`) and, for Claude Code, emits the
 one-line `portula coord: managed coordinator baton=...` banner as a visible top-level
 `systemMessage`. Every baton launches with
-`launch_mode = "tmux"`, except successors pre-created with `codex-queue` or
+`launch_mode = "tmux"` (`"zellij"` on Windows), except successors pre-created with `codex-queue` or
 `agy-ls`.
 
 - **Claude Code (`claude`):** launches with

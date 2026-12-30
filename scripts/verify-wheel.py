@@ -12,7 +12,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-from typing import NamedTuple
+from typing import Mapping, NamedTuple
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +66,29 @@ def indexed_files() -> dict[str, Entry]:
     return files
 
 
+def links_are_plain_files() -> bool:
+    """Whether Git writes a symlink here as a file naming its target, as Git for Windows usually does."""
+    configured = subprocess.run(
+        ["git", "config", "--type=bool", "core.symlinks"], cwd=ROOT, capture_output=True, text=True, check=False
+    )
+    return configured.stdout.strip() == "false"
+
+
+def archived_files(
+    files: dict[str, Entry], *, plain_links: bool, platform: str = sys.platform
+) -> dict[str, Entry]:
+    """Return *files* as an archive built from this checkout on *platform* can record them.
+
+    Windows files have no executable bit, so an archive built there has none either.
+    """
+    archived = {}
+    for path, entry in files.items():
+        if entry.kind == "symlink" and plain_links or entry == EXECUTABLE and platform == "win32":
+            entry = REGULAR
+        archived[path] = entry
+    return archived
+
+
 def include_directories(files: dict[str, Entry]) -> None:
     for name in list(files):
         for parent in Path(name).parents:
@@ -117,6 +140,7 @@ def check_wheel(wheel: Path, expected: str) -> None:
         dist_info = f"portula-{expected}.dist-info"
         wanted = {path.removeprefix("src/"): entry for path, entry in indexed_files().items()
                   if path.startswith("src/portula/")}
+        package_files = sorted(wanted)
         members = []
         for info in archive.infolist():
             name = info.filename.removesuffix("/")
@@ -138,26 +162,7 @@ def check_wheel(wheel: Path, expected: str) -> None:
         include_directories(wanted)
         check_members(wheel, members, wanted)
         names = set(archive.namelist())
-        for member in (
-            "portula/__init__.py",
-            "portula/__main__.py",
-            "portula/py.typed",
-            "portula/cli.py",
-            "portula/config.py",
-            "portula/coord.py",
-            "portula/files.py",
-            "portula/frame.py",
-            "portula/hooks.py",
-            "portula/ledger.py",
-            "portula/org.py",
-            "portula/process.py",
-            "portula/quota.py",
-            "portula/state.py",
-            "portula/store.py",
-            "portula/supervise.py",
-            "portula/tui.py",
-            "portula/validation.py",
-        ):
+        for member in package_files:
             assert member in names, f"Missing {member} in wheel"
         assert not any(name.startswith("portula/skills/") for name in names), (
             "Wheel must not duplicate skills/ inside the Python package"
@@ -189,7 +194,9 @@ def check_sdist(sdist: Path, expected: str) -> None:
     prefix = f"portula-{expected}"
     with tarfile.open(sdist) as archive:
         files = indexed_files()
-        wanted = {f"{prefix}/{path}": entry for path, entry in files.items()}
+        plain_links = links_are_plain_files()
+        archived = archived_files(files, plain_links=plain_links)
+        wanted = {f"{prefix}/{path}": entry for path, entry in archived.items()}
         wanted[f"{prefix}/PKG-INFO"] = REGULAR
         include_directories(wanted)
         members = []
@@ -208,6 +215,13 @@ def check_sdist(sdist: Path, expected: str) -> None:
         required = set(PACKAGE_FILES) | {path for path in files if path.split("/", 1)[0] in PACKAGE_DIRS}
         for path in sorted(required):
             assert f"{prefix}/{path}" in names, f"Missing {path} in sdist"
+        if plain_links:
+            for path, entry in files.items():
+                if entry.kind == "symlink":
+                    content = archive.extractfile(f"{prefix}/{path}").read()
+                    assert content == os.fsencode(entry.target), (
+                        f"{path} in sdist must name its link target {entry.target!r}, got {content[:80]!r}"
+                    )
         assert not any(name.startswith(f"{prefix}/docs/_build") for name in names), (
             "sdist must exclude docs/_build"
         )
@@ -262,6 +276,91 @@ def test_unpacked_sdist(sdist: Path, expected: str) -> None:
         subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=root, env=env, check=True)
 
 
+def venv_commands(venv_dir: Path, *, platform: str = sys.platform) -> tuple[Path, Path]:
+    """Return the interpreter and the ``portula`` command of a virtual environment."""
+    if platform == "win32":
+        return venv_dir / "Scripts" / "python.exe", venv_dir / "Scripts" / "portula.exe"
+    return venv_dir / "bin" / "python", venv_dir / "bin" / "portula"
+
+
+def isolated_environment(
+    base: Mapping[str, str], home: Path, *, platform: str = sys.platform
+) -> tuple[dict[str, str], Path]:
+    """Return *base* without the caller's session, user folders, or state, and portula's state root."""
+    env = {
+        k: v
+        for k, v in base.items()
+        if not k.startswith("PORTULA_")
+        and k not in (
+            "PYTHONPATH",
+            "CODEX_THREAD_ID",
+            "CLAUDE_SESSION_ID",
+            "AGY_CONVERSATION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+        )
+    }
+    local = home / "AppData" / "Local"
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        XDG_STATE_HOME=str(home / ".local" / "state"),
+        XDG_CONFIG_HOME=str(home / ".config"),
+        LOCALAPPDATA=str(local),
+        APPDATA=str(home / "AppData" / "Roaming"),
+    )
+    return env, (local if platform == "win32" else home / ".local" / "state") / "portula"
+
+
+def check_zellij_refusal(result: "subprocess.CompletedProcess[str]", state_root: Path) -> None:
+    """Check that ``portula coord`` refused an unusable ``zellij.exe`` before creating any state."""
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "zellij.exe >= 0.44.0 is required" in output, output
+    assert "Traceback" not in output, output
+    assert not state_root.exists(), "a refused coord must not create state"
+
+
+def smoke_test_tui_and_hooks(portula: Path, work_dir: Path, env: dict[str, str]) -> None:
+    # Without Textual, `portula tui` says what is missing and names the scriptable view.
+    tui_out = subprocess.run(
+        [str(portula), "tui"], cwd=work_dir, env=env, capture_output=True, text=True, check=False
+    )
+    tui_text = tui_out.stdout + tui_out.stderr
+    assert tui_out.returncode == 2, tui_text
+    assert "the org TUI needs Textual" in tui_text and "portula org" in tui_text, tui_text
+    assert "Traceback" not in tui_text, tui_text
+
+    # Hook smoke checks in the clean stdlib-only wheel venv.
+    hook_start = subprocess.run(
+        [str(portula), "hook", "session-start", "--host", "claude"],
+        input=json.dumps({"session_id": "wheel-hook-worker", "cwd": str(work_dir)}),
+        cwd=work_dir,
+        env={**env, "PORTULA_ROLE": "leaf-worker"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hook_start.returncode == 0, hook_start.stdout + hook_start.stderr
+    assert json.loads(hook_start.stdout)["hookSpecificOutput"] == {
+        "hookEventName": "SessionStart",
+        "additionalContext": "portula: role=leaf-worker",
+    }
+
+    hook_inv = subprocess.run(
+        [str(portula), "hook", "pre-invocation", "--host", "agy"],
+        input=json.dumps({"conversationId": "wheel-agy", "invocationNum": 0, "cwd": str(work_dir)}),
+        cwd=work_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hook_inv.returncode == 0, hook_inv.stdout + hook_inv.stderr
+    assert json.loads(hook_inv.stdout) == {}, "unknown agy sessions get no context"
+
+
 def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
     with tempfile.TemporaryDirectory(prefix="portula-wheel-") as directory:
         # portula refuses symlinks in every path prefix, and TMPDIR may traverse one (agc's tmpfs, macOS).
@@ -270,30 +369,10 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         work_dir = root / "project"
         work_dir.mkdir()
 
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith("PORTULA_")
-            and k not in (
-                "PYTHONPATH",
-                "CODEX_THREAD_ID",
-                "CLAUDE_SESSION_ID",
-                "AGY_CONVERSATION_ID",
-                "ANTIGRAVITY_CONVERSATION_ID",
-                "ANTIGRAVITY_LS_ADDRESS",
-                "ANTIGRAVITY_CSRF_TOKEN",
-            )
-        }
-
         # The installed CLI must not see the real user's state or configuration.
         home = root / "home"
         home.mkdir()
-        env.update(
-            HOME=str(home),
-            XDG_STATE_HOME=str(home / ".local" / "state"),
-            XDG_CONFIG_HOME=str(home / ".config"),
-        )
-        state_root = home / ".local" / "state" / "portula"
+        env, state_root = isolated_environment(os.environ, home)
 
         # Keep coord smoke tests independent of installed hosts and routing companions.
         fake_bin = root / "fake-bin"
@@ -315,8 +394,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         # A clean venv without --system-site-packages, and the wheel installed with --no-deps: every
         # command below but `portula tui` then proves that it imports the standard library only.
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-        python = venv_dir / "bin" / "python"
-        portula = venv_dir / "bin" / "portula"
+        python, portula = venv_commands(venv_dir)
 
         subprocess.run(
             [str(python), "-m", "pip", "install", "--quiet", "--no-deps", "--no-index", str(wheel.resolve())],
@@ -356,6 +434,20 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
         assert org_empty["format"] == "portula-org-v1"
         assert org_empty["nodes"] == []
         assert not state_root.exists(), "org must not create state"
+
+        if sys.platform == "win32":
+            # The tmux stub below is a POSIX script. A stub cannot stand in for zellij.exe, which must be
+            # a native program, so what is checked here is that coord refuses a broken one.
+            for command in ("agr", "howhard"):
+                (fake_bin / f"{command}.cmd").write_text("@exit /b 0\n", encoding="utf-8")
+            (fake_bin / "zellij.exe").write_text("not a program", encoding="utf-8")
+            refused = subprocess.run(
+                [str(portula), "coord", "--name", "smoke", "--host", "codex", "--no-attach", "--json"],
+                cwd=work_dir, env=env, capture_output=True, text=True, check=False,
+            )
+            check_zellij_refusal(refused, state_root)
+            smoke_test_tui_and_hooks(portula, work_dir, env)
+            return
 
         coord_out = json.loads(
             subprocess.check_output(
@@ -624,42 +716,7 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
             assert default_out["baton"]["generation"] == 1
             assert default_out["action"] == ("created" if folder == work_dir else "reattach")
 
-        # Without Textual, `portula tui` says what is missing and names the scriptable view.
-        tui_out = subprocess.run(
-            [str(portula), "tui"], cwd=work_dir, env=env, capture_output=True, text=True, check=False
-        )
-        tui_text = tui_out.stdout + tui_out.stderr
-        assert tui_out.returncode == 2, tui_text
-        assert "the org TUI needs Textual" in tui_text and "portula org" in tui_text, tui_text
-        assert "Traceback" not in tui_text, tui_text
-
-        # Hook smoke checks in the clean stdlib-only wheel venv.
-        hook_start = subprocess.run(
-            [str(portula), "hook", "session-start", "--host", "claude"],
-            input=json.dumps({"session_id": "wheel-hook-worker", "cwd": str(work_dir)}),
-            cwd=work_dir,
-            env={**env, "PORTULA_ROLE": "leaf-worker"},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert hook_start.returncode == 0, hook_start.stdout + hook_start.stderr
-        assert json.loads(hook_start.stdout)["hookSpecificOutput"] == {
-            "hookEventName": "SessionStart",
-            "additionalContext": "portula: role=leaf-worker",
-        }
-
-        hook_inv = subprocess.run(
-            [str(portula), "hook", "pre-invocation", "--host", "agy"],
-            input=json.dumps({"conversationId": "wheel-agy", "invocationNum": 0, "cwd": str(work_dir)}),
-            cwd=work_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert hook_inv.returncode == 0, hook_inv.stdout + hook_inv.stderr
-        assert json.loads(hook_inv.stdout) == {}, "unknown agy sessions get no context"
+        smoke_test_tui_and_hooks(portula, work_dir, env)
 
 
 def main() -> None:
@@ -675,7 +732,10 @@ def main() -> None:
     sdist = ROOT / "dist" / f"portula-{expected}.tar.gz"
     check_wheel(wheel, expected)
     check_sdist(sdist, expected)
-    test_unpacked_sdist(sdist, expected)
+    if sys.platform == "win32":
+        print("Skipped the unpacked sdist's test suite and the coordinator smoke checks: they need POSIX and tmux")
+    else:
+        test_unpacked_sdist(sdist, expected)
     smoke_test_installed_wheel(wheel, expected)
     print(f"Verified portula {expected} wheel, sdist, and isolated stdlib-only CLI smoke checks")
 

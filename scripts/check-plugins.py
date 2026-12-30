@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -12,10 +13,25 @@ SKILL_COUNT = 2
 HOOK_COUNT = 1
 
 
-def run(*command):
-    print("$ " + " ".join(map(str, command)), flush=True)
+def native_command(name, *, platform=sys.platform, path=None):
+    """Return how to run the validator *name*.
+
+    Windows starts only a native ``.exe`` without ``cmd.exe``, which would interpret the
+    characters of the checkout's path, so a ``.cmd`` shim does not count there.
+    """
+    if platform != "win32":
+        return name
+    found = shutil.which(f"{name}.exe", path=path)
+    if found is None:
+        raise FileNotFoundError(f"{name}.exe was not found on PATH; a {name}.cmd shim is not enough")
+    return found
+
+
+def run(name, *arguments):
+    print("$ " + " ".join(map(str, (name, *arguments))), flush=True)
     result = subprocess.run(
-        command, cwd=ROOT, text=True, capture_output=True, timeout=60
+        (native_command(name), *arguments), cwd=ROOT, capture_output=True, timeout=60,
+        text=True, encoding="utf-8", errors="replace",
     )
     print(result.stdout, flush=True)
     if result.stderr:
@@ -41,13 +57,15 @@ def validate_agy(path, *, strict=False):
 
 
 def main():
+    # The validators print UTF-8, which a Windows console or pipe may be unable to encode.
+    sys.stdout.reconfigure(errors="backslashreplace")
     run("claude", "plugin", "validate", str(ROOT), "--strict")
     validate_agy(ROOT)
 
     # The checkout includes portable metadata and contributor instructions that
     # Antigravity intentionally ignores. Check its exact host payload strictly.
-    # Copy only these paths: CLAUDE.md -> AGENTS.md stays untouched in the
-    # checkout and is never copied as a dangling symlink into the host payload.
+    # Copy only these paths: CLAUDE.md stays untouched in the checkout, whether Git
+    # wrote it as a link to AGENTS.md or as a file, and never reaches the host payload.
     with tempfile.TemporaryDirectory(prefix=f"{ROOT.name}-native-plugin-") as directory:
         payload = Path(directory)
         shutil.copytree(ROOT / ".antigravity-plugin", payload / ".antigravity-plugin")

@@ -235,9 +235,12 @@ def native_check(tmp_path):
         binary.chmod(0o755)
     log = tmp_path / "native-calls.jsonl"
 
-    def run(case, *, without=()):
+    def run(case, *, without=(), plain_instructions=False):
         for name in without:
             (package / name).unlink()
+        if plain_instructions:  # what Git writes for the link where core.symlinks is false
+            (package / "CLAUDE.md").unlink()
+            (package / "CLAUDE.md").write_text("AGENTS.md")
         env = {
             **os.environ,
             "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
@@ -251,16 +254,21 @@ def native_check(tmp_path):
         )
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         # Validation must never rewrite the checkout or leave a temporary payload.
-        assert (package / "CLAUDE.md").is_symlink()
-        assert (package / "CLAUDE.md").read_bytes() == (ROOT / "AGENTS.md").read_bytes()
+        if plain_instructions:
+            assert not (package / "CLAUDE.md").is_symlink()
+            assert (package / "CLAUDE.md").read_text() == "AGENTS.md"
+        else:
+            assert (package / "CLAUDE.md").is_symlink()
+            assert (package / "CLAUDE.md").read_bytes() == (ROOT / "AGENTS.md").read_bytes()
         assert not list(tmp_path.glob("portula-ticket-test-package-native-plugin-*"))
         return result, calls
 
     return run
 
 
-def test_native_check_runs_all_hosts_and_cleans_payload(native_check):
-    result, calls = native_check("success")
+@pytest.mark.parametrize("plain_instructions", [False, True])
+def test_native_check_runs_all_hosts_and_cleans_payload(native_check, plain_instructions):
+    result, calls = native_check("success", plain_instructions=plain_instructions)
     assert result.returncode == 0, result.stdout + result.stderr
     assert [call["host"] for call in calls] == ["claude", "agy", "agy"]
     assert "--strict" not in calls[1]["args"]
@@ -286,6 +294,21 @@ def test_native_check_fails_without_strict_payload_file_before_strict_validation
     assert result.returncode != 0
     assert missing_file in result.stderr
     assert [call["host"] for call in calls] == ["claude", "agy"]
+
+
+def test_native_check_needs_a_native_validator_on_windows(tmp_path):
+    checker = script_module("check-plugins")
+    (tmp_path / "claude.cmd").write_text("a shim that cmd.exe would interpret")
+    (tmp_path / "claude").write_text("a POSIX script")
+    for file in tmp_path.iterdir():
+        file.chmod(0o755)
+    with pytest.raises(FileNotFoundError, match=r"claude\.exe.*PATH"):
+        checker.native_command("claude", platform="win32", path=str(tmp_path))
+    native = tmp_path / "claude.exe"
+    native.write_text("")
+    native.chmod(0o755)
+    assert checker.native_command("claude", platform="win32", path=str(tmp_path)) == str(native)
+    assert checker.native_command("claude", platform="linux", path=str(tmp_path)) == "claude"
 
 
 def test_hook_manifests_register_only_session_context_hooks():
@@ -322,13 +345,17 @@ def test_no_unused_host_specific_skill_copies():
                 assert path.read_bytes() not in canonical, f"Duplicate host skill copy: {path}"
 
 
-def verifier_module():
+def script_module(name):
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("verify_wheel", ROOT / "scripts" / "verify-wheel.py")
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "scripts" / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def verifier_module():
+    return script_module("verify-wheel")
 
 
 def test_python_build_metadata_contract():
@@ -346,6 +373,8 @@ def test_python_build_metadata_contract():
     assert set(data["dependency-groups"]["dev"]) == set(extras["test"]) | set(extras["docs"])
     assert data["tool"]["pytest"]["ini_options"]["asyncio_mode"] == "strict"
     assert set(extras["docs"]) == {"sphinx>=8", "myst-parser>=4", "furo"}
+    systems = {name for name in data["project"]["classifiers"] if name.startswith("Operating System :: ")}
+    assert systems == {"Operating System :: POSIX :: Linux", "Operating System :: Microsoft :: Windows"}
 
 
 @pytest.fixture
@@ -383,8 +412,8 @@ def test_wheel_verifier_rejects_wrong_metadata(tmp_path, change, verifier):
         verifier.check_wheel(wheel, "0.6.0")
 
 
-def write_wheel(wheel, version, metadata, modes=None):
-    """Write a wheel with explicit modes, including any extra test member."""
+def write_wheel(wheel, version, metadata, modes=None, missing=None):
+    """Write a wheel with explicit modes, including any extra test member, without *missing*."""
     import zipfile
 
     modes = modes or {}
@@ -394,6 +423,7 @@ def write_wheel(wheel, version, metadata, modes=None):
     members[f"portula-{version}.dist-info/entry_points.txt"] = b"[console_scripts]\nportula=portula.cli:main\n"
     for name in modes:
         members.setdefault(name, b"")
+    members.pop(missing, None)
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, data in members.items():
             info = zipfile.ZipInfo(name)
@@ -455,6 +485,16 @@ def test_wheel_member_contract(tmp_path, verifier, name, mode, expected):
     wheel = tmp_path / "test.whl"
     write_wheel(wheel, version, metadata, {name: mode})
     with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*{mode:04o}.*{expected}"):
+        verifier.check_wheel(wheel, version)
+
+
+@pytest.mark.parametrize("missing", ["portula/cli.py", "portula/mux.py", "portula/py.typed", "portula/win32.py"])
+def test_wheel_verifier_rejects_any_missing_package_file(tmp_path, verifier, missing):
+    version = verifier.read_checkout_version()
+    metadata = f"Version: {version}\nRequires-Python: >=3.11\nProvides-Extra: test\nProvides-Extra: docs\n"
+    wheel = tmp_path / "test.whl"
+    write_wheel(wheel, version, metadata, missing=missing)
+    with pytest.raises(AssertionError, match=f"Missing {re.escape(missing)} in wheel"):
         verifier.check_wheel(wheel, version)
 
 
@@ -542,6 +582,109 @@ def test_committed_build_under_private_umask(tmp_path):
             path = member.filename
             expected = 0o644 if path.startswith(f"portula-{version}.dist-info/") else modes[f"src/{path}"]
             assert stat.S_IMODE(member.external_attr >> 16) == expected, path
+
+
+@pytest.fixture
+def plain_link_checkout(tmp_path):
+    """Clone the checkout as Git for Windows does by default: the link is a file naming its target."""
+    clone = tmp_path / "plain-links"
+    subprocess.run(["git", "clone", "-q", "--no-local", "-c", "core.symlinks=false", ROOT, clone], check=True)
+    assert not (clone / "CLAUDE.md").is_symlink()
+    assert (clone / "CLAUDE.md").read_bytes() == b"AGENTS.md"
+    return clone
+
+
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="requires the committed source checkout")
+@pytest.mark.parametrize("change", ["none", "links-supported", "other-content"])
+def test_sdist_of_a_checkout_without_symlinks(tmp_path, plain_link_checkout, change):
+    clone = plain_link_checkout
+    if change == "links-supported":  # a plain file is then a damaged checkout
+        subprocess.run(["git", "config", "core.symlinks", "true"], cwd=clone, check=True)
+    elif change == "other-content":
+        (clone / "CLAUDE.md").write_text("LICENSE")
+    subprocess.run([sys.executable, "-m", "build", "--sdist", "--no-isolation"], cwd=clone, check=True)
+    verifier = verifier_module()
+    verifier.ROOT = clone
+    version = verifier.read_checkout_version(clone)
+    sdist, = (clone / "dist").glob("*.tar.gz")
+    if change == "none":
+        verifier.check_sdist(sdist, version)
+    else:
+        with pytest.raises(AssertionError, match="CLAUDE.md"):
+            verifier.check_sdist(sdist, version)
+
+
+def test_windows_archives_cannot_carry_the_executable_bit():
+    verifier = verifier_module()
+    files = {"scripts/check": verifier.EXECUTABLE, "README.md": verifier.REGULAR}
+    assert verifier.archived_files(files, plain_links=False, platform="linux") == files
+    assert verifier.archived_files(files, plain_links=False, platform="win32") == {
+        "scripts/check": verifier.REGULAR, "README.md": verifier.REGULAR,
+    }
+
+
+@pytest.mark.parametrize(("platform", "python", "command"), [
+    ("linux", "bin/python", "bin/portula"),
+    ("darwin", "bin/python", "bin/portula"),
+    ("win32", "Scripts/python.exe", "Scripts/portula.exe"),
+])
+def test_verifier_uses_the_platform_venv_layout(tmp_path, platform, python, command):
+    assert verifier_module().venv_commands(tmp_path, platform=platform) == (tmp_path / python, tmp_path / command)
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_verifier_isolates_the_installed_command_from_the_real_user(tmp_path, monkeypatch, platform):
+    from portula.config import user_config_path
+    from portula.state import user_directory
+    from portula import win32
+
+    real = {
+        "PATH": "kept", "HOME": "/real", "USERPROFILE": "/real", "LOCALAPPDATA": "/real/local",
+        "APPDATA": "/real/roaming", "XDG_STATE_HOME": "/real/state", "XDG_CONFIG_HOME": "/real/config",
+        "PORTULA_STATE_DIR": "/real/store", "CLAUDE_SESSION_ID": "real", "PYTHONPATH": "/real/src",
+    }
+    env, state_root = verifier_module().isolated_environment(real, tmp_path, platform=platform)
+    assert env["PATH"] == "kept"
+    assert not [name for name, value in env.items() if "real" in value]
+
+    # portula itself, not the script, says where these variables put its files.
+    # PureWindowsPath.is_absolute needs a drive, so the Windows branch gets one.
+    monkeypatch.setattr(win32, "is_windows", lambda: platform == "win32")
+    if platform == "win32":
+        drive = {**env, **{name: "C:" + env[name].replace("/", "\\") for name in ("LOCALAPPDATA", "APPDATA")}}
+        wanted_state = "C:" + str(state_root).replace("/", "\\")
+        assert str(user_directory(drive, "XDG_STATE_HOME", ".local/state")) == wanted_state
+        assert str(user_config_path(drive)).startswith("C:" + str(tmp_path).replace("/", "\\"))
+    else:
+        assert user_directory(env, "XDG_STATE_HOME", ".local/state") == state_root
+        assert user_config_path(env).is_relative_to(tmp_path)
+
+
+def test_verifier_recognizes_the_refusal_of_a_zellij_that_cannot_run(tmp_path):
+    """The Windows smoke test puts a broken ``zellij.exe`` first on PATH; portula's own error must match."""
+    from portula.mux import ZellijBackend
+    from portula.validation import PortulaError
+
+    def broken(argv, **_):
+        raise OSError(193, "not a valid Win32 application")
+
+    backend = ZellijBackend(resolver=lambda env: "zellij.exe", runner=broken)
+    with pytest.raises(PortulaError) as refusal:
+        backend.resolve_target(state_root=tmp_path / "state", name="smoke", env={}, action="coord")
+
+    verifier = verifier_module()
+    refused = subprocess.CompletedProcess([], 1, "", f"portula: {refusal.value}\n")
+    verifier.check_zellij_refusal(refused, tmp_path / "state")
+    for wrong in (
+        subprocess.CompletedProcess([], 0, "", refused.stderr),
+        subprocess.CompletedProcess([], 1, "", "portula: coord: 'codex' was not found on PATH\n"),
+        subprocess.CompletedProcess([], 1, "", refused.stderr + "Traceback (most recent call last):\n"),
+    ):
+        with pytest.raises(AssertionError):
+            verifier.check_zellij_refusal(wrong, tmp_path / "state")
+    (tmp_path / "state").mkdir()
+    with pytest.raises(AssertionError, match="state"):
+        verifier.check_zellij_refusal(refused, tmp_path / "state")
 
 
 @pytest.fixture
