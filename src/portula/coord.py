@@ -1,16 +1,14 @@
-"""Opt-in single-baton coordinator: isolated tmux session, in-pane host loop, and handoff."""
+"""Opt-in single-baton coordinator: isolated multiplexer session, in-pane host loop, and handoff."""
 
 from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -22,19 +20,25 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from . import win32
 from .config import Config, repository_state_dir
 from .files import refuse_symlink
 from .mux import (
     STATUS_RIGHT,
     TMUX_BACKEND,
+    ZELLIJ_SELECTOR_ENV,
     TmuxTarget,
+    ZellijTarget,
+    backend_for,
+    select_mux_backend,
     tmux_conf_text,
     tmux_env,
     tmux_session_name,
     tmux_socket_name,
     write_tmux_conf,
+    zellij_status_text,
 )
-from .process import Origin, launch_origin
+from .process import Origin, find_executable, launch_origin
 from .quota import evaluate_handoff, fetch_usage_snapshot, select_initial_host
 from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format
 from .store import BatonStore, DamagedBatonError
@@ -53,6 +57,9 @@ from .validation import (
     normalize_reason,
     normalize_role,
 )
+
+if not win32.is_windows():
+    import fcntl
 
 _HOST_SESSION_ENV_VARS: tuple[tuple[str, str], ...] = (
     ("CODEX_THREAD_ID", "codex"),
@@ -371,7 +378,7 @@ def build_attach_plan(
 
 
 def _resolve_executable(name: str, env: Mapping[str, str], *, action: str) -> str:
-    resolved = shutil.which(name, path=env.get("PATH"))
+    resolved = find_executable(name, path=env.get("PATH"))
     if resolved is None:
         raise PortulaError(f"{action}: host executable {name!r} was not found on PATH")
     return resolved
@@ -384,6 +391,9 @@ def _resolve_executable(name: str, env: Mapping[str, str], *, action: str) -> st
 # Variables tmux itself sets for a pane; everything else comes from the caller's snapshot.
 _PANE_OWNED_ENV: tuple[str, ...] = ("TMUX", "TMUX_PANE", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
 _PANE_ENV_EXCLUDE: frozenset[str] = frozenset({*_PANE_OWNED_ENV, *_SESSION_ENV_KEYS_TO_STRIP})
+# The same for a Zellij pane, whose session and socket folder must not come from the caller.
+_ZELLIJ_PANE_OWNED_ENV: tuple[str, ...] = (*ZELLIJ_SELECTOR_ENV, "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+MuxTargets = TmuxTarget | ZellijTarget
 _ENV_SNAPSHOT_PREFIX = ".coord-env."
 _ENV_SNAPSHOT_SUFFIX = ".json"
 SESSION_START_LOCK_TIMEOUT = 20.0
@@ -403,9 +413,24 @@ def resolve_tmux_target(
     return TMUX_BACKEND.resolve_target(state_root=state_root, name=name, env=env, action=action)
 
 
-def tmux_session_state(target: TmuxTarget, *, env: Mapping[str, str]) -> str:
+def resolve_mux_target(
+    *, state_root: Path, name: str, env: Mapping[str, str], action: str,
+    platform: str | None = None,
+) -> MuxTargets:
+    """Resolve *platform*'s private session target: Zellij on native Windows, tmux elsewhere."""
+    return select_mux_backend(platform).resolve_target(
+        state_root=state_root, name=name, env=env, action=action
+    )
+
+
+def pane_owned_env(mux: str | None) -> tuple[str, ...]:
+    """Return the variables the *mux* multiplexer sets for a pane, which a snapshot never replaces."""
+    return _ZELLIJ_PANE_OWNED_ENV if mux == "zellij" else _PANE_OWNED_ENV
+
+
+def tmux_session_state(target: MuxTargets, *, env: Mapping[str, str]) -> str:
     """Return the owned session's ``absent``, ``alive``, or ``dead`` state."""
-    probe = TMUX_BACKEND.probe(target, env=env)
+    probe = backend_for(target).probe(target, env=env)
     if probe.error is not None:
         raise PortulaError(probe.error)
     return probe.state
@@ -417,13 +442,13 @@ def tmux_session_states(
     """Batch poll sessions; preserve the legacy ``—`` display for unknown states."""
     return {
         name: "—" if probe.state == "unknown" else probe.state
-        for name, probe in TMUX_BACKEND.list(state_root, batons, env=env).items()
+        for name, probe in select_mux_backend().list_states(state_root, batons, env=env).items()
     }
 
 
-def tmux_kill_session(target: TmuxTarget, *, env: Mapping[str, str]) -> bool:
+def tmux_kill_session(target: MuxTargets, *, env: Mapping[str, str]) -> bool:
     """Stop an owned session if present."""
-    return TMUX_BACKEND.stop(target, env=env)
+    return backend_for(target).stop(target, env=env)
 
 
 def _status_text(text: str) -> str:
@@ -457,14 +482,21 @@ def format_status_left(
 
 
 def tmux_set_status(
-    target: TmuxTarget,
+    target: MuxTargets,
     *,
     repo: str,
     baton: Mapping[str, object],
     env: Mapping[str, str],
     note: str | None = None,
 ) -> None:
-    """Best-effort live update of the session ``status-left`` for *baton*."""
+    """Best-effort live update of the session ``status-left`` (the tab title in Zellij) for *baton*."""
+    if isinstance(target, ZellijTarget):
+        body = _status_body(
+            repo=repo, name=baton["name"], generation=baton["generation"],
+            host=baton["host"], role=baton["role"],
+        )
+        backend_for(target).update_status(target, text=zellij_status_text(body, note=note), env=env)
+        return
     TMUX_BACKEND.update_status(
         target,
         text=format_status_left(
@@ -479,13 +511,16 @@ def tmux_set_status(
     )
 
 
-def write_env_snapshot(state_root: Path, session: str, env: Mapping[str, str]) -> Path:
+def write_env_snapshot(
+    state_root: Path, session: str, env: Mapping[str, str], *, exclude: Sequence[str] = ()
+) -> Path:
     """Write the caller's environment to a new private file for ``_coord-run`` to consume.
 
     Values must not go through tmux argv: the server keeps its first client's argv for its
     lifetime (readable by other users in ``/proc``), and tmux caps the length of a command.
     """
-    snapshot = {k: v for k, v in env.items() if k not in _PANE_ENV_EXCLUDE}
+    excluded = {*_PANE_ENV_EXCLUDE, *exclude}
+    snapshot = {k: v for k, v in env.items() if k not in excluded}
     path: Path | None = None
     try:
         # mkstemp creates the file 0600 with O_EXCL, so it never follows or reuses a symlink.
@@ -519,6 +554,26 @@ def _sweep_env_snapshots(state_root: Path, session: str) -> None:
             continue
         except OSError as exc:
             raise PortulaError(f"env-file: cannot remove stale environment snapshot {path}: {exc}") from exc
+
+
+def _acquire_win32_session_start_lock(
+    path: Path, *, timeout: float, ops: win32.Win32Ops | None = None
+) -> win32.FileLock:
+    """Return an exclusive ``LockFileEx`` lock on *path*, waiting at most *timeout* seconds."""
+    try:
+        lock = win32.acquire_file_lock(path, exclusive=True, timeout=timeout, ops=ops)
+    except PortulaError as exc:
+        if "timed out" not in str(exc):
+            raise PortulaError(f"coord: {exc}") from exc
+        raise PortulaError(
+            f"coord: timed out after {timeout:g}s waiting for the session-start lock "
+            f"{path}; another `portula coord` or `portula attach` is starting a session "
+            "for this baton. Retry once it has finished"
+        ) from None
+    except OSError as exc:
+        raise PortulaError(f"coord: cannot acquire session-start lock {path}: {exc}") from exc
+    assert lock is not None  # an exclusive lock creates its file
+    return lock
 
 
 def _acquire_session_start_lock(path: Path, *, timeout: float) -> int:
@@ -558,35 +613,55 @@ def _acquire_session_start_lock(path: Path, *, timeout: float) -> int:
 
 
 @contextlib.contextmanager
-def _session_start_lock(state_root: Path, name: str, *, timeout: float | None = None) -> Iterator[None]:
-    """Serialize the starts of *name*'s tmux session; other batons never wait.
+def _session_start_lock(
+    state_root: Path,
+    name: str,
+    *,
+    timeout: float | None = None,
+    platform: str | None = None,
+    win32_ops: win32.Win32Ops | None = None,
+) -> Iterator[None]:
+    """Serialize the starts of *name*'s session; other batons never wait.
 
     It also keeps a sweep from deleting another caller's unstarted snapshot.
 
     The lock is a private file: ``flock`` needs only read access, so a lock on anything other
     users can open would let them block session starts. The file is never unlinked, since a
     waiter on the old inode and a later caller on a new one could then both hold the lock.
+    On Windows the same file is locked with ``LockFileEx``, which the system releases if the
+    holder dies.
     """
-    fd = _acquire_session_start_lock(
-        Path(state_root) / f"coord-start.{tmux_session_name(name)}.lock",
-        timeout=SESSION_START_LOCK_TIMEOUT if timeout is None else timeout,
-    )
+    path = Path(state_root) / f"coord-start.{tmux_session_name(name)}.lock"
+    wait = SESSION_START_LOCK_TIMEOUT if timeout is None else timeout
+    if (sys.platform if platform is None else platform) == "win32":
+        lock = _acquire_win32_session_start_lock(path, timeout=wait, ops=win32_ops)
+        try:
+            yield
+        finally:
+            win32.release_file_lock(lock)
+        return
+    fd = _acquire_session_start_lock(path, timeout=wait)
     try:
         yield
     finally:
         os.close(fd)
 
 
-def load_env_snapshot(path: Path, pane_env: Mapping[str, str]) -> dict[str, str]:
+def load_env_snapshot(
+    path: Path, pane_env: Mapping[str, str], *, owned: Sequence[str] = _PANE_OWNED_ENV
+) -> dict[str, str]:
     """Read and remove a ``write_env_snapshot`` file, returning the pane's environment.
 
-    The result is the caller's environment plus the variables tmux set for this pane. Nothing
-    else is taken from *pane_env*, which includes the environment of the tmux server's first caller.
+    The result is the caller's environment plus the *owned* variables the multiplexer set for
+    this pane. Nothing else is taken from *pane_env*, which includes the environment of the
+    multiplexer server's first caller.
     """
     if not (path.name.startswith(_ENV_SNAPSHOT_PREFIX) and path.name.endswith(_ENV_SNAPSHOT_SUFFIX)):
         raise PortulaError(f"_coord-run: {path} is not a portula environment snapshot")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        if win32.is_windows():  # no O_NOFOLLOW there: links are refused by their attributes
+            refuse_symlink(path, label="_coord-run")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             snapshot = json.load(handle)
     except (OSError, ValueError) as exc:
@@ -596,34 +671,36 @@ def load_env_snapshot(path: Path, pane_env: Mapping[str, str]) -> dict[str, str]
             path.unlink()
     if not isinstance(snapshot, dict) or not all(isinstance(v, str) for v in snapshot.values()):
         raise PortulaError(f"_coord-run: invalid environment snapshot {path}")
-    return {**snapshot, **{k: pane_env[k] for k in _PANE_OWNED_ENV if k in pane_env}}
+    return {**snapshot, **{k: pane_env[k] for k in owned if k in pane_env}}
 
 
 def build_coord_run_argv(
     *,
     config: Config,
     name: str,
-    target: TmuxTarget,
+    target: MuxTargets,
     cwd: Path,
     env_file: Path,
     no_loop: bool = False,
 ) -> list[str]:
-    """Build the internal ``portula _coord-run`` argv the tmux pane executes."""
+    """Build the internal ``portula _coord-run`` argv the session's pane executes."""
     # -P keeps the pane's working directory (the repository) off sys.path, so a file such as
     # json.py in the repository is not imported and executed in place of a real module.
     argv = [sys.executable, "-P", "-m", "portula", "_coord-run"]
     if config.config_path is not None:
         argv.extend(["--config", str(config.config_path)])
+    identity = (
+        ["--mux-backend", "zellij", "--mux-session", target.session]
+        if isinstance(target, ZellijTarget)
+        else ["--tmux-socket", target.socket, "--tmux-session", target.session]
+    )
     argv.extend(
         [
             "--state-dir",
             str(config.roots.state_root),
             "--name",
             name,
-            "--tmux-socket",
-            target.socket,
-            "--tmux-session",
-            target.session,
+            *identity,
             "--cwd",
             str(cwd),
             "--env-file",
@@ -636,7 +713,7 @@ def build_coord_run_argv(
 
 
 def tmux_start_session(
-    target: TmuxTarget,
+    target: MuxTargets,
     *,
     config: Config,
     name: str,
@@ -644,21 +721,25 @@ def tmux_start_session(
     env: Mapping[str, str],
     no_loop: bool = False,
 ) -> None:
-    """Create the detached isolated tmux session running the coordinator loop."""
-    write_tmux_conf(config.roots.state_root)
-    env_file = write_env_snapshot(config.roots.state_root, target.session, env)
+    """Create the detached isolated session running the coordinator loop."""
+    zellij = isinstance(target, ZellijTarget)
+    if not zellij:
+        write_tmux_conf(config.roots.state_root)
+    env_file = write_env_snapshot(
+        config.roots.state_root, target.session, env, exclude=pane_owned_env("zellij") if zellij else ()
+    )
     command = build_coord_run_argv(
         config=config, name=name, target=target, cwd=cwd, env_file=env_file, no_loop=no_loop
     )
     try:
-        TMUX_BACKEND.start(target, command=command, cwd=cwd, env=env, prepared=True)
+        backend_for(target).start(target, command=command, cwd=cwd, env=env, prepared=not zellij)
     except BaseException:
         env_file.unlink(missing_ok=True)
         raise
 
 
 def ensure_tmux_session(
-    target: TmuxTarget,
+    target: MuxTargets,
     *,
     baton: Mapping[str, object],
     config: Config,
@@ -677,7 +758,7 @@ def ensure_tmux_session(
 
 
 def _start_session_locked(
-    target: TmuxTarget,
+    target: MuxTargets,
     *,
     baton: Mapping[str, object],
     config: Config,
@@ -705,9 +786,9 @@ def _start_session_locked(
     return True
 
 
-def tmux_attach(target: TmuxTarget, *, env: Mapping[str, str], action: str) -> int:
+def tmux_attach(target: MuxTargets, *, env: Mapping[str, str], action: str) -> int:
     """Attach through the backend, preserving the public helper name."""
-    return TMUX_BACKEND.attach(target, env=env, action=action)
+    return backend_for(target).attach(target, env=env, action=action)
 
 
 def repo_label(config: Config) -> str:
@@ -862,7 +943,7 @@ def _transition_instructions(
         return (
             f"Baton transferred to {target} (baton={name}, generation={gen}). "
             f"Exit this {from_host} TUI cleanly (/exit or Ctrl+D) so `portula coord` launches "
-            f"{target} in the same tmux pane (or re-attach later with `{hint}`)."
+            f"{target} in the same {select_mux_backend().name} pane (or re-attach later with `{hint}`)."
         )
     return (
         f"Baton transferred to {target} (baton={name}, generation={gen}). "
@@ -904,10 +985,10 @@ def run_coord_loop(
     loop: bool = True,
     now: str | None = None,
     status_stream: TextIO | None = None,
-    tmux_target: TmuxTarget | None = None,
+    tmux_target: MuxTargets | None = None,
     max_switches: int = 100,
 ) -> dict[str, object]:
-    """Run the baton holder's TUI in this terminal (the tmux pane), switching on handoffs."""
+    """Run the baton holder's TUI in this terminal (the session's pane), switching on handoffs."""
     norm_name = normalize_baton_name(name)
     attachments: list[dict[str, object]] = []
     exited_reason = "exited"
@@ -1094,8 +1175,17 @@ def run_coord_loop(
     }
 
 
+def _mux_key(target: MuxTargets) -> str:
+    """Return the key of the session object in JSON results: ``tmux`` stays as it always was."""
+    return "mux" if isinstance(target, ZellijTarget) else "tmux"
+
+
+def _attach_verb(target: MuxTargets) -> str:
+    return "zellij attach" if isinstance(target, ZellijTarget) else "tmux attach-session"
+
+
 def _final_attach_result(
-    store: BatonStore, name: str, target: TmuxTarget, *, env: Mapping[str, str]
+    store: BatonStore, name: str, target: MuxTargets, *, env: Mapping[str, str]
 ) -> dict[str, object]:
     final_baton = store.get_baton(name)
     alive = tmux_session_state(target, env=env) != "absent"
@@ -1157,8 +1247,9 @@ def coord_start(
     cwd: Path,
     env: Mapping[str, str],
     now: str | None = None,
+    platform: str | None = None,
 ) -> dict[str, object]:
-    """Start or re-attach a single-baton coordinator inside its isolated tmux session."""
+    """Start or re-attach a single-baton coordinator inside its isolated multiplexer session."""
     norm_name = normalize_baton_name(name)
     norm_role = (
         normalize_role(role, field="--role", allowed=COORDINATOR_ROLES) if role is not None else None
@@ -1170,12 +1261,16 @@ def coord_start(
     norm_prompt = normalize_prompt(prompt, field="--prompt") if prompt is not None else None
     state_root = config.roots.state_root
     for command in ("agr", "howhard"):
-        if shutil.which(command, path=env.get("PATH", "")) is None:
+        if find_executable(command, path=env.get("PATH", "")) is None:
             raise PortulaError(
                 f"coord: required executable {command!r} was not found on PATH; "
                 "run gardenia host setup or install agroute and howhard on PATH"
             )
-    target = resolve_tmux_target(state_root=state_root, name=norm_name, env=env, action="coord")
+    # Fail closed here, before any state or baton exists, if the multiplexer is missing or too old.
+    target = resolve_mux_target(
+        state_root=state_root, name=norm_name, env=env, action="coord", platform=platform
+    )
+    mux = backend_for(target)
 
     def reattachable() -> dict[str, object] | None:
         try:
@@ -1232,7 +1327,7 @@ def coord_start(
                     start_repository=repository,
                     parent_name=norm_parent,
                     role=norm_role,
-                    launch_mode="tmux",
+                    launch_mode=mux.name,
                     status="pending_launch",
                     pending_prompt=norm_prompt,
                     force_new=force_new,
@@ -1249,7 +1344,7 @@ def coord_start(
         "name": norm_name,
         "baton": baton,
         "attach_plan": build_attach_plan(baton, state_root=state_root, env=env),
-        "tmux": target.to_dict(started=started),
+        _mux_key(target): target.to_dict(started=started),
         "attach_hint": _attach_hint(norm_name),
         "quota_selection": quota_selection,
     }
@@ -1258,7 +1353,7 @@ def coord_start(
 
     returncode = tmux_attach(target, env=env, action="coord")
     if returncode != 0:
-        raise PortulaError(f"coord: tmux attach-session exited with status {returncode}")
+        raise PortulaError(f"coord: {_attach_verb(target)} exited with status {returncode}")
     return {**result, "attached": True, **_final_attach_result(store, norm_name, target, env=env)}
 
 
@@ -1270,12 +1365,14 @@ def coord_attach(
     no_loop: bool = False,
     print_only: bool = False,
     env: Mapping[str, str],
+    platform: str | None = None,
 ) -> dict[str, object]:
-    """Attach to (or recreate from the persisted baton) the baton's tmux session."""
+    """Attach to (or recreate from the persisted baton) the baton's multiplexer session."""
     norm_name = normalize_baton_name(name)
-    target = resolve_tmux_target(
-        state_root=config.roots.state_root, name=norm_name, env=env, action="attach"
+    target = resolve_mux_target(
+        state_root=config.roots.state_root, name=norm_name, env=env, action="attach", platform=platform
     )
+    mux = backend_for(target)
     baton = store.get_baton(norm_name)
     if baton is None or baton["status"] == "released":
         raise PortulaError(
@@ -1283,17 +1380,17 @@ def coord_attach(
             f"start one with `portula coord --name {shlex.quote(norm_name)}`"
         )
     plan = build_attach_plan(baton, state_root=config.roots.state_root, env=env)
-    attach_argv = TMUX_BACKEND.attach_plan(target)
+    attach_argv = mux.attach_plan(target)
     result: dict[str, object] = {
         "format": "portula-attach-v1",
         "name": norm_name,
         "baton": baton,
         "argv": attach_argv,
-        "command": shlex.join(attach_argv),
+        "command": mux.attach_command(target),
         "host_argv": plan["argv"],
         "host_command": plan["command"],
         "env": plan["env"],
-        "tmux": target.to_dict(),
+        _mux_key(target): target.to_dict(),
         "attached": False,
     }
     if print_only:
@@ -1304,11 +1401,11 @@ def coord_attach(
     )
     returncode = tmux_attach(target, env=env, action="attach")
     if returncode != 0:
-        raise PortulaError(f"attach: tmux attach-session exited with status {returncode}")
+        raise PortulaError(f"attach: {_attach_verb(target)} exited with status {returncode}")
     return {
         **result,
         "attached": True,
-        "tmux": target.to_dict(started=started),
+        _mux_key(target): target.to_dict(started=started),
         **_final_attach_result(store, norm_name, target, env=env),
     }
 
@@ -1524,16 +1621,18 @@ def handoff_execute(
     pre_created = False
     pre_create_skipped_reason: str | None = None
 
+    # A successor that starts in the coordinator's pane is recorded under this platform's multiplexer.
+    pane_mode = select_mux_backend().name
     if target_host == "claude":
-        launch_mode = "tmux"
+        launch_mode = pane_mode
         if pre_create:
             pre_create_skipped_reason = (
-                "claude successors launch directly in the portula coord tmux pane"
+                f"claude successors launch directly in the portula coord {pane_mode} pane"
             )
     elif target_host == "codex":
         if pre_create:
             if codex_runs_alone(pre_env):
-                launch_mode = "tmux"
+                launch_mode = pane_mode
                 pre_create_skipped_reason = (
                     "codex queue needs Codex's shared background server, which coordinators do not "
                     "use; the pane delivers the prompt when it starts codex"
@@ -1550,16 +1649,16 @@ def handoff_execute(
                 pending_prompt = None
                 pre_created = True
             else:
-                launch_mode = "tmux"
+                launch_mode = pane_mode
                 pre_create_skipped_reason = (
                     "codex pre-create requires both --resume-session-id and a prompt"
                 )
         else:
-            launch_mode = "tmux"
+            launch_mode = pane_mode
     elif target_host == "agy":
         if pre_create:
             if norm_resume is not None:
-                launch_mode = "tmux"
+                launch_mode = pane_mode
                 pre_create_skipped_reason = (
                     "--resume-session-id was specified; preserving existing conversation for "
                     "`agy -r` instead of creating a new conversation"
@@ -1580,13 +1679,13 @@ def handoff_execute(
                     pending_prompt = None
                     pre_created = True
                 else:
-                    launch_mode = "tmux"
+                    launch_mode = pane_mode
                     pre_create_skipped_reason = (
                         "ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are not set; "
                         "successor launches via agy -i on attach"
                     )
         else:
-            launch_mode = "tmux"
+            launch_mode = pane_mode
     else:
         raise PortulaError(f"handoff: unsupported target host {target_host!r}")
 
@@ -1700,9 +1799,11 @@ __all__ = [
     "handoff_release",
     "load_env_snapshot",
     "old_store_notices",
+    "pane_owned_env",
     "precreate_agy_conversation",
     "precreate_codex_queue",
     "require_start_dir",
+    "resolve_mux_target",
     "resolve_tmux_target",
     "resolve_baton_name",
     "run_coord_loop",

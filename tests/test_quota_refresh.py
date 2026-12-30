@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from portula import quota
 from portula.cli import main as cli_main
 from portula.config import CoordConfig, load_config
 from portula.process import is_pid_alive
@@ -364,6 +365,20 @@ def test_a_probe_that_cannot_start_falls_back(agr: FakeAgr, monkeypatch: pytest.
     assert result["refresh"]["reason"] == "probe_failed"
     assert "exec format error" in result["refresh"]["detail"]
     assert result["snapshot"] is not None
+
+
+def test_the_probe_runs_the_program_that_the_shared_lookup_finds(
+    agr: FakeAgr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On Windows that lookup never searches the current folder; the probe must not search by itself.
+    found = str(agr.folder / "agr")
+    monkeypatch.setattr(quota, "find_executable", lambda command, **_: found)
+    agr.show(raw_snapshot(claude=agent(age=900)))
+
+    result = refresh(agr, env={**agr.env(), "PATH": str(tmp_path / "nothing")})
+
+    assert result["refresh"]["outcome"] == "refreshed", result["refresh"]["detail"]
+    assert agr.commands() == ["show", "probe", "show"]
 
 
 def test_a_custom_quota_cmd_is_never_probed(agr: FakeAgr, tmp_path: Path) -> None:

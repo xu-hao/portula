@@ -7,12 +7,12 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import tempfile
 
 from .config import CoordConfig
+from .process import find_executable
 from .validation import (
     HOSTS,
     PortulaError,
@@ -56,14 +56,14 @@ def resolve_quota_cmd(
             if not candidate.exists():
                 raise PortulaError(f"quota: configured quota_cmd executable not found: {exe}")
             return [str(candidate), *coord.quota_cmd[1:]]
-        resolved = shutil.which(exe, path=path_str)
+        resolved = find_executable(exe, path=path_str)
         if resolved is None:
             raise PortulaError(
                 f"quota: configured quota_cmd executable {exe!r} was not found on PATH"
             )
         return [resolved, *coord.quota_cmd[1:]]
 
-    agr_path = shutil.which(DEFAULT_QUOTA_CMD[0], path=path_str)
+    agr_path = find_executable(DEFAULT_QUOTA_CMD[0], path=path_str)
     if agr_path is None:
         raise PortulaError(
             "quota: 'agr' was not found on PATH and [coord].quota_cmd is not configured; "
@@ -450,7 +450,7 @@ def refresh_usage_snapshot(
 
     if not coord.quota_cmd:
         try:
-            resolve_quota_cmd(coord, env=env_map)
+            agr = resolve_quota_cmd(coord, env=env_map)[0]  # the probe runs the same program
         except PortulaError as exc:
             missing = "agr_not_found" if coord.quota_cmd is None else "quota_disabled"
             return result(None, "skipped", missing, str(exc))
@@ -496,7 +496,6 @@ def refresh_usage_snapshot(
             f"quota: already probed within the last {stale_after:g}s",
         )
 
-    agr = shutil.which(DEFAULT_PROBE_CMD[0], path=env_map.get("PATH")) or DEFAULT_PROBE_CMD[0]
     failure = _run_probe(
         [agr, *DEFAULT_PROBE_CMD[1:]],
         cwd=cwd,
