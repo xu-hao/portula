@@ -12,7 +12,7 @@ import threading
 from typing import TextIO
 
 from . import frame, process
-from .coord import tmux_session_name, tmux_session_states, tmux_socket_name
+from .mux import TMUX_BACKEND
 from .org import (
     MOBILE_ROLE_SHORT,
     _format_step_seconds,
@@ -205,7 +205,12 @@ def read_snapshot(
         if baton["status"] != "released"
     ]
     tmux = (
-        tmux_session_states(store.roots.state_root, open_batons, env=env)
+        {
+            name: "—" if probe.state == "unknown" else probe.state
+            for name, probe in TMUX_BACKEND.list(
+                store.roots.state_root, open_batons, env=env
+            ).items()
+        }
         if open_batons
         else {}
     )
@@ -225,7 +230,7 @@ def read_snapshot(
     return {
         "captured_at": utc_now(now),
         "state_root": str(store.roots.state_root),
-        "tmux_socket": tmux_socket_name(store.roots.state_root),
+        "tmux_socket": TMUX_BACKEND.socket_name(store.roots.state_root),
         "store": snap,
         "tmux": tmux,
         "ledger_events": events,
@@ -586,7 +591,7 @@ def baton_detail(row: Mapping[str, object] | None, snapshot: Mapping[str, object
         f"role {row['role']} · parent {_shown(row.get('parent_name'))} · session {_shown(row.get('session_id'))}",
         f"folder {_shown(row.get('start_dir'))}",
         f"tmux {row['tmux']} · socket {snapshot['tmux_socket']}"
-        f" · session {tmux_session_name(str(row['name']))}",
+        f" · session {TMUX_BACKEND.session_name(str(row['name']))}",
     ]
     if row["state"] != "released":
         lines.append(f"attach {_attach_command(row['name'])}")
@@ -631,7 +636,7 @@ def baton_modal(name: str, snapshot: Mapping[str, object]) -> str:
             f"last handoff {_when(row.get('last_handoff_at'))}",
             "",
             f"tmux {row['tmux']} · socket {snapshot['tmux_socket']}"
-            f" · session {tmux_session_name(name)}",
+            f" · session {TMUX_BACKEND.session_name(name)}",
             f"attach {_attach_command(name)}"
             if row["state"] != "released"
             else f"start again with: portula coord --name {shlex.quote(name)}",
