@@ -51,6 +51,8 @@ _ORG_NODE_COL = 6
 _ORG_FLEXIBLE = 7
 _BATON_FLEXIBLE = 7
 _DETAIL_LINES = 8
+# The nodes directly under a root, which are the top-level projects, start collapsed.
+_COLLAPSED_DEPTH = 1
 
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -340,14 +342,21 @@ def _fit_node_id(node_id: object, budget: int) -> str:
 
 
 def _node_cell_text(node: Mapping[str, object], width: int) -> str:
-    """Format an org row's tree branch and identifier to remain legible within *width* cells."""
+    """Format an org row's tree branch and identifier to remain legible within *width* cells.
+
+    A node with children has ``▼`` before its identifier, or ``▶`` and the number of nodes it hides.
+    """
     full_tree = str(node["tree"])
     compact_id = _compact_node_id(node["node_id"])
-    full = f"{full_tree}{compact_id}"
+    hidden = node.get("hidden")
+    marker = "" if hidden is None else f"▶{hidden} " if hidden else "▼ "
+    full = f"{full_tree}{marker}{compact_id}"
     if len(full) <= width:
         return full
-    max_prefix = max(2, width - 7)
-    prefix = _compact_tree_prefix(full_tree, max_prefix)
+    if not hidden:
+        marker = marker.rstrip()
+    max_prefix = max(2, width - 7 - len(marker))
+    prefix = _compact_tree_prefix(full_tree, max_prefix) + marker
     budget = max(1, width - len(prefix))
     return f"{prefix}{_fit_node_id(node['node_id'], budget)}"
 
@@ -411,6 +420,30 @@ def org_rows(
             tree += "└─ " if last[index] else "├─ "
         rows.append({**node, "tree": tree})
     return rows
+
+
+def fold_rows(
+    rows: Sequence[Mapping[str, object]], expanded: Mapping[str, bool]
+) -> tuple[list[dict[str, object]], dict[str, str]]:
+    """The ``org_rows`` outside collapsed nodes, and the collapsed node over each of the others.
+
+    Each row gets ``hidden``: ``None`` for a leaf, ``0`` for a node whose children are shown, and
+    the number of its descendants among *rows* for a collapsed one.
+    """
+    shown: list[dict[str, object]] = []
+    hidden_under: dict[str, str] = {}
+    collapsed: dict[str, object] | None = None
+    for index, row in enumerate(rows):
+        depth = int(row["depth"])
+        node_id = str(row["node_id"])
+        if collapsed is not None and depth > int(collapsed["depth"]):
+            collapsed["hidden"] = int(collapsed["hidden"]) + 1
+            hidden_under[node_id] = str(collapsed["node_id"])
+            continue
+        parent = index + 1 < len(rows) and int(rows[index + 1]["depth"]) > depth
+        shown.append({**row, "hidden": 0 if parent else None})
+        collapsed = shown[-1] if parent and not expanded[node_id] else None
+    return shown, hidden_under
 
 
 def _under_baton(batons: Mapping[str, Mapping[str, object]], name: str, root: str) -> bool:
@@ -787,7 +820,8 @@ def _fitted_widths(
     header_height = table.header_height if table.show_header else 0
     if table.size.width >= _COMPACT_TABLE_WIDTH and row_count + header_height > table.size.height:
         fixed = sum(widths) - widths[flexible_column] + 2 * table.cell_padding * len(widths)
-        available = table.size.width - table.scrollbar_size_vertical
+        # The style's size: the table's own is 0 until the rows being added bring the scrollbar.
+        available = table.size.width - table.styles.scrollbar_size_vertical
         widths[flexible_column] = max(1, min(widths[flexible_column], available - fixed))
     return widths
 
@@ -936,6 +970,19 @@ def build_app(
             if self.resize_callback is not None:
                 self.call_after_refresh(self.resize_callback)
 
+    class OrgTable(RunTable):
+        # The tree keys are bound on this table alone, so that Left and Right go on scrolling the
+        # batons sideways; here Shift+Left and Shift+Right do that.
+        BINDINGS = [
+            Binding("space", "app.tree_toggle", "expand or collapse", show=False),
+            Binding("right", "app.tree_right", "expand", show=False),
+            Binding("left", "app.tree_left", "collapse", show=False),
+            Binding("E", "app.tree_expand_all", "expand all", show=False),
+            Binding("C", "app.tree_collapse_all", "collapse all", show=False),
+            Binding("shift+right", "cursor_right", "scroll right", show=False),
+            Binding("shift+left", "cursor_left", "scroll left", show=False),
+        ]
+
     class OrgApp(App):
         TITLE = "portula"
         CSS = frame.CSS + f"""
@@ -977,6 +1024,10 @@ def build_app(
             self._snapshot: dict[str, object] | None = None
             self._org_view: dict[str, object] | None = None
             self._org_rows: dict[str, dict[str, object]] = {}
+            # Whether each node is expanded: what the keys set, else what it started as when it
+            # was first seen under its parent. A filter that changes its depth changes neither.
+            self._org_toggled: dict[str, bool] = {}
+            self._org_started: dict[tuple[str, object], bool] = {}
             self._baton_rows: dict[str, dict[str, object]] = {}
             self._detail_target: tuple[str, str | None] = ("org", None)
             self._subjects = {"org": "PORTULA │ ORG │ loading", "batons": "PORTULA │ BATONS │ loading"}
@@ -989,7 +1040,7 @@ def build_app(
         def compose(self) -> ComposeResult:
             with Vertical():
                 yield Static(self._subjects["org"], markup=False, classes="subject", id="subject")
-                yield RunTable(id="org", cursor_type="row")
+                yield OrgTable(id="org", cursor_type="row")
                 yield RunTable(id="batons", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="rule")
                 with VerticalScroll(id="detail-scroll", can_focus=False):
@@ -1092,8 +1143,16 @@ def build_app(
             widths: list[int],
             rendered: dict[str, tuple[Text, ...]],
             flexible_column: int,
+            hidden_under: Mapping[str, str] | None = None,
+            reveal: bool = False,
         ) -> None:
+            """Show *rendered*. A selected row that a collapse hides gives way to the collapsed one.
+
+            The viewport stays, except that *reveal* or such a move brings the selection into it.
+            """
             selected = self._cursor_key(table)
+            if hidden_under and selected in hidden_under:
+                selected, reveal = hidden_under[selected], True
             viewport = (table.scroll_x, table.scroll_y)
             columns = table.ordered_columns
             resized = [column.width for column in columns] != widths
@@ -1130,16 +1189,16 @@ def build_app(
                 table.move_cursor(row=desired.index(selected), scroll=False)
             # A structural change can make the cursor watcher scroll the selection into view
             # once dimensions settle; put the user's viewport back after that.
-            table.call_after_refresh(
-                table.scroll_to,
-                x=viewport[0],
-                y=viewport[1],
-                animate=False,
-                force=True,
-                immediate=True,
-            )
+            def settle() -> None:
+                table.scroll_to(
+                    x=viewport[0], y=viewport[1], animate=False, force=True, immediate=True
+                )
+                if reveal:
+                    table.move_cursor(row=table.cursor_row)
 
-        def _render_snapshot(self) -> None:
+            table.call_after_refresh(settle)
+
+        def _render_snapshot(self, *, reveal: bool = False) -> None:
             snapshot = self._snapshot
             assert snapshot is not None
             snap = snapshot["store"]
@@ -1177,12 +1236,25 @@ def build_app(
                 if view is not None
                 else []
             )
-            self._org_rows = {str(node["node_id"]): node for node in nodes}
+            # Forget nodes that left the store, and the parents that nodes had before.
+            recorded = {(str(n["node_id"]), n.get("parent_node_id")) for n in snap.org_nodes}
+            recorded_ids = {node_id for node_id, _parent in recorded}
+            self._org_started = {k: v for k, v in self._org_started.items() if k in recorded}
+            self._org_toggled = {k: v for k, v in self._org_toggled.items() if k in recorded_ids}
+            expanded: dict[str, bool] = {}
+            for node in nodes:
+                node_id = str(node["node_id"])
+                started = self._org_started.setdefault(
+                    (node_id, node.get("parent_node_id")), int(node["depth"]) != _COLLAPSED_DEPTH
+                )
+                expanded[node_id] = self._org_toggled.get(node_id, started)
+            rows, hidden_under = fold_rows(nodes, expanded)
+            self._org_rows = {str(row["node_id"]): row for row in rows}
             violation_fibers = snapshot.get("violation_fibers") or set()
             dead_pids = snapshot.get("dead_pids") or set()
             org_table = self.query_one("#org", DataTable)
             org_widths = _fitted_widths(
-                org_table, _ORG_COLUMNS, _ORG_GROWTH, len(nodes), _ORG_FLEXIBLE, shrink=_ORG_SHRINK
+                org_table, _ORG_COLUMNS, _ORG_GROWTH, len(rows), _ORG_FLEXIBLE, shrink=_ORG_SHRINK
             )
             full_roles = org_widths[_ORG_ROLE_COL] >= _FULL_ROLE_WIDTH
             node_col_width = org_widths[_ORG_NODE_COL]
@@ -1211,9 +1283,11 @@ def build_app(
                         _cell(_shown(node.get("label"))),
                         _cell(node["age"]),
                     )
-                    for node in nodes
+                    for node in rows
                 },
                 _ORG_FLEXIBLE,
+                hidden_under,
+                reveal,
             )
 
             batons = baton_rows(
@@ -1386,6 +1460,54 @@ def build_app(
             if self._snapshot is not None:
                 self._render_snapshot()
 
+        # The tree: rows are in tree order, so a node's first child is the row below it.
+
+        def _expand(self, node: Mapping[str, object], expanded: bool) -> None:
+            self._org_toggled[str(node["node_id"])] = expanded
+            self._render_snapshot(reveal=True)
+
+        def action_tree_toggle(self) -> None:
+            node = self._selected_node()
+            if node is not None and node["hidden"] is not None:
+                self._expand(node, node["hidden"] != 0)
+
+        def action_tree_right(self) -> None:
+            node = self._selected_node()
+            if node is None or node["hidden"] is None:
+                return
+            if node["hidden"]:
+                self._expand(node, True)
+            else:
+                table = self.query_one("#org", DataTable)
+                table.move_cursor(row=table.cursor_row + 1)
+
+        def action_tree_left(self) -> None:
+            node = self._selected_node()
+            if node is None:
+                return
+            if node["hidden"] == 0:
+                self._expand(node, False)
+                return
+            table = self.query_one("#org", DataTable)
+            rows = list(self._org_rows.values())
+            for index in range(table.cursor_row - 1, -1, -1):
+                if int(rows[index]["depth"]) < int(node["depth"]):
+                    table.move_cursor(row=index)
+                    return
+
+        def action_tree_expand_all(self) -> None:
+            if self._snapshot is not None:
+                snap = self._snapshot["store"]
+                assert isinstance(snap, BatonSnapshot)
+                self._org_toggled = {str(node["node_id"]): True for node in snap.org_nodes}
+                self._render_snapshot(reveal=True)
+
+        def action_tree_collapse_all(self) -> None:
+            if self._snapshot is not None:
+                self._org_toggled.clear()
+                self._org_started.clear()
+                self._render_snapshot(reveal=True)
+
         def _pick(
             self, title: str, all_label: str, choices: list[str], attribute: str
         ) -> None:
@@ -1441,6 +1563,11 @@ def build_app(
                         for key, meaning in (
                             ("v, tab", "switch between the org chart and the batons"),
                             ("enter", "everything about the selected row"),
+                            ("space", "expand or collapse the selected org node"),
+                            ("right", "expand the org node, or go to its first child"),
+                            ("left", "collapse the org node, or go to its parent"),
+                            ("E", "expand every org node"),
+                            ("C", "collapse back to the top-level projects"),
                             ("[, ]", "scroll the detail pane up or down"),
                             ("h", f"{history} finished and released history"),
                             ("P", f"{probes} probe fibers"),
@@ -1454,6 +1581,8 @@ def build_app(
                             ("q", "quit"),
                         )
                     )
+                    + "\n\nLeft and Right scroll a narrow batons table sideways;"
+                    + "\nShift+Left and Shift+Right scroll a narrow org chart."
                     + "\n\nThe view only reads. Change the org chart with `portula org`,"
                     + "\nand batons with `portula coord` and `portula handoff`.",
                 )
@@ -1487,6 +1616,7 @@ __all__ = [
     "baton_rows",
     "build_app",
     "chat_preview",
+    "fold_rows",
     "node_detail",
     "node_modal",
     "org_rows",
