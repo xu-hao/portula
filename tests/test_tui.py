@@ -111,6 +111,13 @@ async def loaded(pilot) -> None:
     await pilot.pause()
 
 
+async def opened(pilot) -> None:
+    """Wait for the first read, then expand the whole org chart."""
+    await loaded(pilot)
+    await pilot.press("E")
+    await pilot.pause()
+
+
 async def refresh(pilot) -> None:
     """Press `r` and wait for the read it starts."""
     before = pilot.app._snapshot
@@ -242,7 +249,7 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
     monkeypatch.setattr(process, "is_pid_alive", lambda _pid: True)
     app = build(store)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         table = app.query_one("#org", DataTable)
         assert [str(c.label) for c in table.ordered_columns] == [
             "STATE", "PROJECT", "ROLE", "HOST", "BATON", "GEN", "NODE", "LABEL", "AGE",
@@ -254,21 +261,21 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         ]
         expected_initial_nodes = (
             [
-                "pf:all",
-                "└─ pj:portula",
-                "   └─ baton:ops",
+                "▼ pf:all",
+                "└─ ▼ pj:portula",
+                "   └─ ▼ baton:ops",
                 "  ├─baton:ops-api",
-                "      └─ epic:19",
+                "      └─ ▼ epic:19",
                 "         ├─ leaf:21",
                 "         └─ rev:21",
             ]
             if size[0] >= 100
             else [
-                "pf:all",
-                "└─ pj:portula",
-                " └─baton:ops",
+                "▼ pf:all",
+                "└─▼pj:portula",
+                " └─▼baton:ops",
                 "  ├─b:ops-api",
-                "  └─epic:19",
+                "  └─▼epic:19",
                 "   ├─leaf:21",
                 "   └─rev:21",
             ]
@@ -322,22 +329,22 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         await refresh(pilot)
         expected_refreshed_nodes = (
             [
-                "pf:all",
-                "└─ pj:portula",
-                "   └─ baton:ops",
+                "▼ pf:all",
+                "└─ ▼ pj:portula",
+                "   └─ ▼ baton:ops",
                 "  ├─baton:ops-api",
                 "      ├─ epic:18",
-                "      └─ epic:19",
+                "      └─ ▼ epic:19",
                 "         └─ leaf:21",
             ]
             if size[0] >= 100
             else [
-                "pf:all",
-                "└─ pj:portula",
-                " └─baton:ops",
+                "▼ pf:all",
+                "└─▼pj:portula",
+                " └─▼baton:ops",
                 "  ├─b:ops-api",
                 "  ├─epic:18",
-                "  └─epic:19",
+                "  └─▼epic:19",
                 "   └─leaf:21",
             ]
         )
@@ -360,7 +367,7 @@ async def test_a_refresh_keeps_the_scrolled_viewport_and_fits_a_scrollbar(store:
         )
     app = build(store)
     async with app.run_test(size=(80, 24)) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         table = app.query_one("#org", DataTable)
         assert table.row_count == 47 and table.max_scroll_y > 0
         assert table.max_scroll_x == 0, "LABEL leaves room for the vertical scrollbar"
@@ -462,7 +469,7 @@ async def test_history_and_the_baton_role_and_host_filters(
 ) -> None:
     app = build(store)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         assert "leaf:20" not in keys(app, "org") and "baton:old" not in keys(app, "org")
 
         await pilot.press("h")
@@ -488,9 +495,9 @@ async def test_history_and_the_baton_role_and_host_filters(
         assert len(keys(app, "org")) == 7, "Esc keeps the current filter"
         await pick(pilot, "f", "review")
         expected_reviewer_nodes = (
-            ["pf:all", "└─ pj:portula", "   └─ baton:ops", "      └─ epic:19", "         └─ rev:21"]
+            ["▼ pf:all", "└─ ▼ pj:portula", "   └─ ▼ baton:ops", "      └─ ▼ epic:19", "         └─ rev:21"]
             if size[0] >= 100
-            else ["pf:all", "└─ pj:portula", " └─baton:ops", "  └─epic:19", "   └─rev:21"]
+            else ["▼ pf:all", "└─▼pj:portula", " └─▼baton:ops", "  └─▼epic:19", "   └─rev:21"]
         )
         assert column(app, "org", "NODE") == expected_reviewer_nodes
         assert rendered_table_column(app, "org", "NODE") == expected_reviewer_nodes
@@ -666,7 +673,7 @@ async def test_enter_shows_a_node_with_its_ancestors_children_and_baton(
 ) -> None:
     app = build(store, refresh_interval=0.05)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         await pilot.press("down", "down", "enter")
         await pilot.pause()
         assert text(app, "#show-title") == "portfolio-coordinator · baton:ops"
@@ -742,9 +749,14 @@ async def test_m_previews_the_chat_renderings_and_question_mark_lists_the_keys(
         await pilot.pause()
         assert text(app, "#show-title") == "Keys"
         listed = text(app, "#show-body")
-        assert listed.splitlines()[:13] == [
+        assert listed.splitlines()[:18] == [
             "v, tab switch between the org chart and the batons",
             "enter  everything about the selected row",
+            "space  expand or collapse the selected org node",
+            "right  expand the org node, or go to its first child",
+            "left   collapse the org node, or go to its parent",
+            "E      expand every org node",
+            "C      collapse back to the top-level projects",
             "[, ]   scroll the detail pane up or down",
             "h      hide finished and released history",
             "P      show probe fibers",
@@ -829,7 +841,7 @@ async def test_narrow_split_pane_widths_render_cleanly(
         assert node_end <= table.size.width, (
             f"NODE column ends at {node_end}, exceeding split width {table.size.width}"
         )
-        assert rendered_table_column(app, "org", "NODE")[0] == "pf:all"
+        assert rendered_table_column(app, "org", "NODE")[0] == "▼ pf:all"
         # Switching to batons view also renders without errors.
         await pilot.press("v")
         await pilot.pause()
@@ -894,7 +906,7 @@ async def test_org_table_project_and_label_budget_and_compact_uuid_nodes(
 
     app = build(store)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         table = app.query_one("#org", DataTable)
         widths = {str(col.label): col.width for col in table.ordered_columns}
         assert table.virtual_size.width <= table.size.width and table.max_scroll_x == 0
@@ -949,7 +961,7 @@ async def test_rendered_short_human_ids_remain_visible_across_depths_zero_to_fou
 ) -> None:
     app = build(store)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         rendered_nodes = rendered_table_column(app, "org", "NODE")
         assert len(rendered_nodes) == 7
         for cell, expected_id in zip(
@@ -996,7 +1008,7 @@ async def test_detail_pane_renders_all_metadata_with_four_uuid_ancestors_without
 
     app = build(store)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         await pilot.press("down", "down", "down", "down")
         await pilot.pause()
         assert selected(app, "org") == leaf_id
@@ -1069,7 +1081,7 @@ async def test_p_project_filter_picker_subject_and_chat_preview(
 
     app = build(store)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "leaf:alpha-1", "pj:beta"]
 
         # Opening `p` lists known projects and Esc preserves current filter.
@@ -1157,7 +1169,7 @@ async def test_tui_preserves_stable_project_ordering_across_host_switch_and_cont
 
     app = build(store)
     async with app.run_test(size=size) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         assert keys(app, "org") == ["baton:portfolio", alpha_old, "legacy:old", "worker:legacy-1", beta_id]
 
         # project-alpha switches hosts; legacy:old is replaced and its older live worker is reparented.
@@ -1174,6 +1186,9 @@ async def test_tui_preserves_stable_project_ordering_across_host_switch_and_cont
         store.update_org_node("worker:legacy-1", parent_node_id="legacy:new", now="2026-12-20T12:25:30Z")
 
         await refresh(pilot)
+        assert keys(app, "org") == ["baton:portfolio", alpha_new, "legacy:new", beta_id]
+        await pilot.press("E")
+        await pilot.pause()
         # Active view: project-alpha stays before legacy:new (anchored to 12:02:30Z), both before project-beta.
         assert keys(app, "org") == ["baton:portfolio", alpha_new, "legacy:new", "worker:legacy-1", beta_id]
 
@@ -1220,7 +1235,7 @@ async def test_p_picker_empty_state_combined_baton_host_filters_and_chat_shell_q
 
     app = build(store)
     async with app.run_test(size=(80, 24)) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
 
         # (b) Empty project picker when no non-null projects exist.
         await pilot.press("p")
@@ -1418,6 +1433,9 @@ async def test_tui_loads_deep_hidden_finished_history_without_recursion_error(re
         await loaded(pilot)
         assert keys(app, "org") == ["active:root"]
         await pilot.press("h")
+        await pilot.pause()
+        assert column(app, "org", "NODE")[:2] == ["▼ hist:0000", "└─▶1148 hist:0001"]
+        await pilot.press("E")
         await pilot.pause()
         assert len(keys(app, "org")) == 1151
 
@@ -1646,6 +1664,349 @@ async def test_tui_enter_modal_shows_chronological_fiber_timeline_and_dead_pid_w
         await pilot.pause()
 
 
+@pytest.fixture
+def projects(repo: Path) -> BatonStore:
+    """A portfolio baton above three projects: a two-level one, a one-level one, and a leaf."""
+    store = store_for(repo)
+    store.start_baton(
+        name="portfolio", host="claude", start_dir=repo, session_id="coord-1", status="active",
+        now="2026-12-20T12:00:00Z",
+    )
+    for minute, (node_id, role, parent) in enumerate(
+        (
+            ("pj:alpha", "project-coordinator", "baton:portfolio"),
+            ("epic:a", "epic-coordinator", "pj:alpha"),
+            ("leaf:a1", "leaf-worker", "epic:a"),
+            ("rev:a2", "reviewer", "epic:a"),
+            ("pj:beta", "project-coordinator", "baton:portfolio"),
+            ("leaf:b1", "leaf-worker", "pj:beta"),
+            ("pj:gamma", "project-coordinator", "baton:portfolio"),
+        ),
+        start=1,
+    ):
+        store.upsert_org_node(
+            node_id=node_id, role=role, parent_node_id=parent, host="claude",
+            now=f"2026-12-20T12:{minute:02d}:00Z",
+        )
+    return store
+
+
+OVERVIEW = ["baton:portfolio", "pj:alpha", "pj:beta", "pj:gamma"]
+WHOLE = [
+    "baton:portfolio", "pj:alpha", "epic:a", "leaf:a1", "rev:a2", "pj:beta", "leaf:b1", "pj:gamma",
+]
+
+
+async def press(pilot, *pressed: str) -> None:
+    await pilot.press(*pressed)
+    await pilot.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [*SIZES, (55, 24)])
+async def test_the_org_chart_opens_on_the_top_level_projects_with_hidden_counts(
+    projects: BatonStore, size: tuple[int, int]
+) -> None:
+    app = build(projects)
+    async with app.run_test(size=size) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == OVERVIEW
+        shown = rendered_table_column(app, "org", "NODE")
+        # The marker and the count stay when the identifier has to be cut.
+        assert shown == {
+            100: ["▼ baton:portfolio", "├─ ▶3 pj:alpha", "├─ ▶1 pj:beta", "└─ pj:gamma"],
+            80: ["▼b:portfolio", "├─▶3 pj:alpha", "├─ ▶1 pj:beta", "└─ pj:gamma"],
+            55: ["▼portfolio", "├─▶3 pj:a…", "├─▶1 pj:b…", "└─pj:gamma"],
+        }[size[0]]
+        # The header still counts the nodes that a collapsed project hides.
+        assert "8 active · 0 waiting" in text(app, "#subject")
+
+        await press(pilot, "down", "space")
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "epic:a", "leaf:a1", "rev:a2", "pj:beta", "pj:gamma"]
+        assert ["▼" in cell for cell in rendered_table_column(app, "org", "NODE")] == [
+            True, True, True, False, False, False, False,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_space_toggles_the_highlighted_node_and_enter_still_opens_it(projects: BatonStore) -> None:
+    app = build(projects)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await press(pilot, "space")  # the root itself collapses, over nested collapsed projects
+        assert keys(app, "org") == ["baton:portfolio"]
+        assert column(app, "org", "NODE") == ["▶7 baton:portfolio"]
+        await press(pilot, "space")
+        assert keys(app, "org") == OVERVIEW, "nested state comes back as it was"
+
+        await press(pilot, "down", "down", "space")
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "pj:beta", "leaf:b1", "pj:gamma"]
+        assert selected(app, "org") == "pj:beta" and "id pj:beta" in text(app, "#detail")
+        await press(pilot, "enter")
+        assert text(app, "#show-title") == "project-coordinator · pj:beta"
+        await press(pilot, "space", "left", "right", "escape")  # not the modal's keys
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "pj:beta", "leaf:b1", "pj:gamma"]
+        await press(pilot, "space")
+        assert keys(app, "org") == OVERVIEW
+
+        await press(pilot, "end", "down", "down", "space")  # a leaf has nothing to toggle
+        assert selected(app, "org") == "pj:gamma" and keys(app, "org") == OVERVIEW
+
+
+@pytest.mark.asyncio
+async def test_right_and_left_walk_the_tree(projects: BatonStore) -> None:
+    app = build(projects)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        steps = [
+            ("right", "pj:alpha", 4),  # the root is expanded: its first child
+            ("right", "pj:alpha", 7),  # expands
+            ("right", "epic:a", 7),
+            ("right", "leaf:a1", 7),
+            ("right", "leaf:a1", 7),  # a leaf has nowhere to go
+            ("down", "rev:a2", 7),
+            ("left", "epic:a", 7),  # the parent, not the sibling above
+            ("left", "epic:a", 5),  # collapses
+            ("left", "pj:alpha", 5),  # already collapsed: the parent
+            ("left", "pj:alpha", 4),
+            ("left", "baton:portfolio", 4),
+            ("left", "baton:portfolio", 1),
+            ("left", "baton:portfolio", 1),  # a collapsed root has no parent
+            ("right", "baton:portfolio", 4),
+        ]
+        for number, (key, node_id, count) in enumerate(steps):
+            await press(pilot, key)
+            assert (selected(app, "org"), len(keys(app, "org"))) == (node_id, count), (number, key)
+            assert f"id {node_id} ·" in text(app, "#detail")
+        # epic:a was collapsed before pj:alpha was, and still is.
+        await press(pilot, "right", "right")
+        assert column(app, "org", "NODE")[1:3] == ["├─ ▼ pj:alpha", "│  └─ ▶2 epic:a"]
+
+
+@pytest.mark.asyncio
+async def test_expand_all_and_collapse_all_keep_the_highlight_on_a_visible_row(projects: BatonStore) -> None:
+    app = build(projects)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await press(pilot, "down", "down", "E")
+        assert keys(app, "org") == WHOLE and selected(app, "org") == "pj:beta"
+        await press(pilot, "up", "up")
+        assert selected(app, "org") == "leaf:a1"
+        await press(pilot, "C")
+        assert keys(app, "org") == OVERVIEW
+        assert selected(app, "org") == "pj:alpha", "the collapsed ancestor, not the row that took its place"
+        assert "id pj:alpha ·" in text(app, "#detail")
+
+        # C is the startup view even from a collapsed root or a collapsed epic.
+        await press(pilot, "left", "left")
+        assert keys(app, "org") == ["baton:portfolio"]
+        await press(pilot, "C")
+        assert keys(app, "org") == OVERVIEW and selected(app, "org") == "baton:portfolio"
+
+        # E also reaches nodes that a filter leaves out at the time.
+        await pick(pilot, "f", "review")
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha"]
+        assert column(app, "org", "NODE")[1] == "└─ ▶2 pj:alpha", "the count follows the filter"
+        await press(pilot, "E")
+        assert keys(app, "org") == ["baton:portfolio", "pj:alpha", "epic:a", "rev:a2"]
+        await pick(pilot, "f", "all")
+        assert keys(app, "org") == WHOLE
+
+
+@pytest.mark.asyncio
+async def test_expand_state_and_highlight_survive_refresh_filters_and_resize(projects: BatonStore) -> None:
+    app = build(projects, refresh_interval=0.05)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await press(pilot, "down", "space", "down")
+        shown = ["baton:portfolio", "pj:alpha", "epic:a", "leaf:a1", "rev:a2", "pj:beta", "pj:gamma"]
+        assert keys(app, "org") == shown and selected(app, "org") == "epic:a"
+
+        # Several timed reads.
+        for _ in range(3):
+            before = app._snapshot
+            await until(pilot, lambda: app._snapshot is not before, what="a periodic read")
+        assert keys(app, "org") == shown and selected(app, "org") == "epic:a"
+
+        await pilot.resize_terminal(80, 24)
+        await pilot.pause()
+        assert keys(app, "org") == shown and selected(app, "org") == "epic:a"
+
+        # A baton filter, whose own top level is one deeper, and a role filter.
+        projects.start_baton(
+            name="api", host="codex", start_dir=projects.roots.state_root.parent,
+            now="2026-12-20T12:30:00Z",
+        )
+        projects.update_org_node("baton:api", parent_node_id="pj:alpha")
+        projects.upsert_org_node(
+            node_id="epic:api", role="epic-coordinator", parent_node_id="baton:api",
+            now="2026-12-20T12:31:00Z",
+        )
+        projects.upsert_org_node(
+            node_id="leaf:api", role="leaf-worker", parent_node_id="epic:api",
+            now="2026-12-20T12:32:00Z",
+        )
+        api = ["baton:api", "epic:api", "leaf:api"]
+        await until(pilot, lambda: "leaf:api" in keys(app, "org"), what="the new baton")
+        await press(pilot, "down", "down", "down", "down")
+        assert selected(app, "org") == "epic:api"
+        await pick(pilot, "b", "api")
+        assert keys(app, "org") == api and selected(app, "org") == "epic:api"
+        await pick(pilot, "f", "leaf")
+        assert keys(app, "org") == api and selected(app, "org") == "epic:api"
+        await press(pilot, "space")
+        assert keys(app, "org") == api[:2]
+        await pick(pilot, "f", "all")
+        await pick(pilot, "b", "all")
+        assert keys(app, "org") == [*shown[:5], *api[:2], *shown[5:]]
+        assert selected(app, "org") == "epic:api"
+
+        # The batons view and back.
+        await press(pilot, "v", "space", "E", "C", "right", "left", "v")
+        assert keys(app, "org") == [*shown[:5], *api[:2], *shown[5:]]
+        assert selected(app, "org") == "epic:api"
+
+
+@pytest.mark.asyncio
+async def test_new_nodes_follow_the_startup_rule(projects: BatonStore) -> None:
+    def add(node_id: str, parent: str | None, second: int) -> None:
+        projects.upsert_org_node(
+            node_id=node_id, role="leaf-worker", parent_node_id=parent, host="codex",
+            now=f"2026-12-20T13:00:{second:02d}Z",
+        )
+
+    app = build(projects)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await press(pilot, "down", "down", "space")  # expand pj:beta only
+        add("leaf:a3", "epic:a", 1)  # under a collapsed project: hidden, and counted
+        add("leaf:b2", "pj:beta", 2)  # under an expanded one: shown
+        add("leaf:g1", "pj:gamma", 3)  # a leaf project's first child
+        add("pj:delta", "baton:portfolio", 4)  # a new top-level project
+        add("epic:d", "pj:delta", 5)
+        add("leaf:d1", "epic:d", 6)
+        add("pf:other", None, 7)  # a new root, with a project of its own
+        add("pj:other", "pf:other", 8)
+        add("leaf:o1", "pj:other", 9)
+        await refresh(pilot)
+        assert column(app, "org", "NODE") == [
+            "▼ baton:portfolio", "├─ ▶4 pj:alpha", "├─ ▼ pj:beta", "│  ├─ leaf:b1", "│  └─ leaf:b2",
+            "├─ ▶1 pj:gamma", "└─ ▶2 pj:delta", "▼ pf:other", "└─ ▶1 pj:other",
+        ]
+        assert selected(app, "org") == "pj:beta"
+
+        # A finished descendant leaves the count; the last one takes the marker with it.
+        projects.finish_org_node("leaf:a3")
+        projects.finish_org_node("leaf:g1")
+        # A root that is moved below another becomes a top-level project there.
+        projects.update_org_node("pf:other", parent_node_id="baton:portfolio")
+        await refresh(pilot)
+        assert column(app, "org", "NODE") == [
+            "▼ baton:portfolio", "├─ ▶3 pj:alpha", "├─ ▼ pj:beta", "│  ├─ leaf:b1", "│  └─ leaf:b2",
+            "├─ pj:gamma", "├─ ▶2 pj:delta", "└─ ▶2 pf:other",
+        ]
+
+        # The highlighted row is moved under a collapsed project: the highlight goes there.
+        await press(pilot, "down")
+        assert selected(app, "org") == "leaf:b1"
+        projects.update_org_node("leaf:b1", parent_node_id="epic:a")
+        await refresh(pilot)
+        assert "leaf:b1" not in keys(app, "org") and selected(app, "org") == "pj:alpha"
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_left_the_store_starts_over_when_it_returns(projects: BatonStore) -> None:
+    app = build(projects)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await press(pilot, "down", "down", "space")
+        assert "leaf:b1" in keys(app, "org")
+        with sqlite3.connect(projects.db_path) as conn:
+            saved = conn.execute("SELECT * FROM org_nodes WHERE node_id = 'pj:beta'").fetchone()
+            conn.execute("DELETE FROM org_nodes WHERE node_id = 'pj:beta'")
+        await refresh(pilot)
+        assert "pj:beta" not in keys(app, "org")
+        with sqlite3.connect(projects.db_path) as conn:
+            conn.execute(f"INSERT INTO org_nodes VALUES ({', '.join('?' * len(saved))})", saved)
+        await refresh(pilot)
+        assert keys(app, "org") == OVERVIEW, "nothing is remembered about a node that was gone"
+
+
+@pytest.mark.asyncio
+async def test_a_node_first_seen_under_a_baton_filter_keeps_that_state_without_it(
+    projects: BatonStore, repo: Path
+) -> None:
+    projects.start_baton(name="api", host="codex", start_dir=repo, now="2026-12-20T12:30:00Z")
+    projects.update_org_node("baton:api", parent_node_id="pj:alpha")
+    for node_id, parent in (("epic:api", "baton:api"), ("leaf:api", "epic:api")):
+        projects.upsert_org_node(
+            node_id=node_id, role="leaf-worker", parent_node_id=parent, now="2026-12-20T12:31:00Z",
+        )
+    app = build(projects, baton="api")
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        assert keys(app, "org") == ["baton:api", "epic:api"]
+        await pick(pilot, "b", "all")
+        assert keys(app, "org") == OVERVIEW
+        await press(pilot, "home", "C", "right", "right")
+        assert "leaf:api" in keys(app, "org"), "C starts over from the depths in this view"
+
+    app = build(projects, baton="api")
+    async with app.run_test(size=(100, 32)) as pilot:
+        await loaded(pilot)
+        await pick(pilot, "b", "all")
+        while selected(app, "org") != "pj:alpha":
+            await press(pilot, "up")
+        await press(pilot, "right")
+        assert "epic:api" in keys(app, "org") and "leaf:api" not in keys(app, "org")
+
+
+@pytest.mark.asyncio
+async def test_tree_keys_scroll_the_highlight_into_view(projects: BatonStore) -> None:
+    for number in range(40):
+        projects.upsert_org_node(
+            node_id=f"leaf:a-{number:02d}", role="leaf-worker", parent_node_id="pj:alpha",
+            now=f"2026-12-20T13:{number:02d}:00Z",
+        )
+    app = build(projects)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await loaded(pilot)
+        table = app.query_one("#org", DataTable)
+
+        def in_view() -> bool:
+            height = table.size.height - table.header_height
+            return table.scroll_y <= table.cursor_row < table.scroll_y + height
+
+        await press(pilot, "down", "space", *["down"] * 35)
+        await pilot.pause()
+        assert table.scroll_y > 0 and in_view()
+        await press(pilot, "left")
+        await pilot.pause()
+        assert selected(app, "org") == "pj:alpha" and in_view()
+        await press(pilot, "right", *["down"] * 34, "C")
+        await pilot.pause()
+        assert selected(app, "org") == "pj:alpha" and in_view() and keys(app, "org") == OVERVIEW
+
+
+@pytest.mark.asyncio
+async def test_left_and_right_keep_scrolling_the_batons_and_shift_scrolls_the_org_chart(
+    projects: BatonStore,
+) -> None:
+    app = build(projects)
+    async with app.run_test(size=(55, 24)) as pilot:
+        await loaded(pilot)
+        for name, right, left in (("org", "shift+right", "shift+left"), ("batons", "right", "left")):
+            table = app.query_one(f"#{name}", DataTable)
+            assert table.has_focus and table.max_scroll_x > 0
+            before = keys(app, name)
+            await pilot.press(right)
+            await until(pilot, lambda: table.scroll_x > 0, what=f"{name} to scroll right")
+            await pilot.press(left)
+            await until(pilot, lambda: table.scroll_x == 0, what=f"{name} to scroll left")
+            assert keys(app, name) == before
+            await press(pilot, "v")
+
+
 def _snapshot_store_dir(folder: Path) -> dict[str, tuple[object, ...]]:
     found: dict[str, tuple[object, ...]] = {}
     for path in (folder, *sorted(folder.rglob("*"))):
@@ -1725,7 +2086,7 @@ async def test_tui_never_creates_or_modifies_wal_and_shm_sidecars(
 
     app2 = build(store)
     async with app2.run_test(size=(100, 32)) as pilot:
-        await loaded(pilot)
+        await opened(pilot)
         assert "leaf:wal-tui" in keys(app2, "org")
         await pilot.press("r")
         await pilot.pause()
