@@ -36,6 +36,9 @@ the baton across handoffs.
      external jobs keep running and the successor continues from the ticket
      comments alone (if the optional agrein handoff skill is installed, follow
      its **detach** mode);
+   - name each detached coordinator (route ID, run folder, org row), which keeps
+     running, and record the state of each native subagent, which stops when this
+     TUI exits;
    - write only a short successor prompt (pointing to those ticket comments,
      the immediate next checks, and the governing rules) and run
      `portula handoff --auto --prompt-file <path> --reason "<summary>"` (adding
@@ -52,6 +55,7 @@ the baton across handoffs.
    `portula attach --name <name>` resumes it later.
 5. **Release when the work is done:** run `portula handoff --release
    --reason "<summary>"` and exit; the pane closes instead of relaunching.
+   Releasing stops no detached coordinator: stop or report any that still runs.
 6. **Answer org-chart requests:** an owner at the coordinator's own terminal can
    press `Ctrl+] o` to toggle the live org chart in a right-hand split pane
    (`Ctrl+] Left` / `Ctrl+] Right` / `Ctrl+] ;` or mouse clicks move focus; `q`
@@ -63,6 +67,20 @@ the baton across handoffs.
    `portula org --format mermaid` (fenced as `mermaid` when the client renders
    diagrams), adding `--all` when finished/released nodes are requested, and
    render the output directly in your reply.
+
+## Portable handoff surfaces
+
+The successor may be another vendor's program, so it must be able to read and use
+everything that the predecessor leaves:
+
+- Never post handoff summaries or state to a provider-internal board or channel
+  that another provider cannot read. Keep state on shared, provider-neutral
+  surfaces: the owning tracker tickets and the `portula` store.
+- In handoff prompts and messages, write literal, copy-pasteable URLs
+  (`https://...`), `owner/repo#N` refs and raw filesystem paths, never
+  `[label](target)` Markdown links or `file://` / IDE-only URI schemes.
+
+## Direct transfer and details
 
 `portula handoff --to <host>` transfers the baton to a named host without
 consulting quota. See [automatic low-credit handoff](references/automatic-handoff.md)

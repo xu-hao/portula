@@ -109,10 +109,36 @@ When the native TUI exits, the coordinator loop in the tmux pane re-reads
 - if `status == 'released'` (after `portula handoff --release`), it exits `0` and
   the session closes.
 
+## What survives a switch
+
+The outgoing TUI exits, so only work that does not depend on it continues.
+`portula` itself stops no worker or job.
+
+| Started by the outgoing coordinator | After the switch |
+| --- | --- |
+| A detached CLI `project-coordinator`, with its own session and process group | Keeps running; the successor checks its PID and arms a new watcher |
+| A native subagent (`spawn_agent`, `Agent`, `swarm`) | Stops with the TUI; the successor continues from the ticket |
+| A background command or CLI worker left in the TUI's process group | Can be stopped with the TUI; launch it detached if it must continue |
+| A CI job on the forge | Keeps running; follow it from the ticket |
+
+The detached launch is part of the
+[portfolio-coordinator references](../../portfolio-coordinator/references/project-charter-and-relay.md).
+
+## Portable handoff surfaces
+
+The successor reads shared surfaces and literal text only.
+
+| Not this | This |
+| --- | --- |
+| A note on the outgoing provider's own board, task list or memory | A comment on the owning tracker ticket |
+| `[the pull request](https://tracker.example.com/example-org/widgets/pull/57)` | `https://tracker.example.com/example-org/widgets/pull/57` |
+| `#41` | `example-org/widgets#41` |
+| `file:///srv/widgets/notes.txt`, or an editor's own URI scheme | `/srv/widgets/notes.txt` |
+
 ## Worked cross-host baton handoff (`agy` to `claude`)
 
 A `portula coord` session (`name=billing`, `role=project-coordinator`, `generation=1`) is running on
-`agy` coordinating ticket `#41` (check skill links in the plugin payload), with
+`agy` coordinating ticket `example-org/widgets#41` (check skill links in the plugin payload), with
 CI job `ci-7f3a` for its pull request still running.
 
 ### 1. Turn-boundary quota check
@@ -138,7 +164,8 @@ this session.
 
 ### 2. Post full state on the owning ticket
 
-The outgoing coordinator posts a complete handoff comment on `#41` recording the
+The outgoing coordinator posts a complete handoff comment on
+https://tracker.example.com/example-org/widgets/issues/41 recording the
 branch, head SHA, pull request, the running CI job and how to follow it, the
 worktree and scratch paths, verified versus inferred findings, and ordered next
 steps.
@@ -148,9 +175,10 @@ steps.
 Write only a short pointer prompt to a scratch file such as `handoff-prompt.txt`:
 
 ```text
-Take over #41 as project-coordinator. Read the latest handoff comment on #41
-first. CI job ci-7f3a is still running; merge if it passes, or fix and push.
-Follow AGENTS.md; ask the owner before any release.
+Take over example-org/widgets#41 as project-coordinator. Read the latest handoff
+comment first: https://tracker.example.com/example-org/widgets/issues/41
+CI job https://ci.example.com/jobs/ci-7f3a is still running; merge if it passes,
+or fix and push. Follow AGENTS.md; ask the owner before any release.
 ```
 
 Invoke `portula handoff --auto`:
@@ -167,7 +195,7 @@ portula handoff --auto \
 `status = "pending_launch"`, with the successor prompt as `pending_prompt`),
 appends a `low-credit` row to `coordinator_handoffs`, and releases the outgoing
 `agy` coordinator row in `sessions` (if the session-start hook recorded it)
-while leaving delegated workers and external jobs untouched.
+while leaving delegated workers' rows and external jobs untouched.
 
 ### 4. Close the outgoing turn and switch
 
