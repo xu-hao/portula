@@ -151,3 +151,36 @@ def test_endings(tmp_path: Path, row: list[str]) -> None:
         grace_seconds=20.0 if "inside" in host else 0.1, terminate_seconds=0.3, poll_seconds=0.1,
     )
     assert [run.ended, str(run.returncode)] == [ended, status]
+
+
+def test_a_host_that_cannot_be_killed_fails_the_loop_after_one_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The limits table gives 10 more seconds: one wait after the kill, never a second round."""
+    waits: list[float] = []
+    signal_group = supervise._signal_group
+    monkeypatch.setattr(supervise, "_signal_group", lambda group, signum: None)  # no signal gets through
+    monkeypatch.setattr(supervise, "_KILL_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(supervise, "_group_exists", lambda group: False)
+    real_popen = supervise.subprocess.Popen
+    hosts: list[supervise.subprocess.Popen] = []
+
+    class Host(real_popen):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            hosts.append(self)
+
+        def wait(self, timeout: float | None = None) -> int:
+            waits.append(timeout)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(supervise.subprocess, "Popen", Host)
+    try:
+        with pytest.raises(PortulaError, match="could not be killed"):
+            supervise.run_host(
+                [sys.executable, "-c", "import time; time.sleep(60)"], cwd=tmp_path, env=dict(os.environ),
+                should_stop=lambda: True, grace_seconds=0, terminate_seconds=0.1, poll_seconds=0,
+            )
+    finally:
+        for host in hosts:
+            signal_group(host.pid, signal.SIGKILL)
+            real_popen.wait(host)
+    assert waits == [0.1, 0.2]  # the termination bound, then the wait after the kill

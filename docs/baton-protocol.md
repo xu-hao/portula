@@ -261,7 +261,9 @@ host, and leaves full-screen mode, before the successor starts. `SIGINT` sent to
 supervisor is passed on to the host. `SIGTERM` and `SIGHUP` are passed on as well; the
 host is then ended within the termination bound and the supervisor stops, without moving
 the baton. A host that suspends itself (`Ctrl+Z`) is resumed at once, because the pane has
-no shell that could resume it.
+no shell that could resume it. A host that is stopped for reading a keyboard that the
+supervisor does not own either (a loop started in the background of a shell) stays
+stopped, as any background job does, until the supervisor ends it.
 
 ## Scenarios
 

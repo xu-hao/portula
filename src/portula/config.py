@@ -112,6 +112,8 @@ def _parse_seconds(value: object, *, key: str, path: Path, low: float) -> float:
             f"{MAX_HANDOFF_SECONDS:g} (got {value!r})"
         )
     return float(value)
+
+
 def _parse_quota_seconds(value: object, *, key: str, path: Path) -> int | float:
     """A positive, finite wait: zero would probe on every call, and an unbounded one would hang."""
     if (

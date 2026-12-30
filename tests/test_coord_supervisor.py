@@ -16,7 +16,7 @@ import time
 import pytest
 
 from coordinator_pane import SRC
-from portula import coord
+from portula import coord, supervise
 from portula.config import load_config
 from portula.store import BatonStore
 from portula.validation import PortulaError
@@ -411,3 +411,54 @@ def test_the_bounds_are_validated_coord_settings(tmp_path: Path) -> None:
         bad.write_text(f"[coord]\n{content}\n", encoding="utf-8")
         with pytest.raises(PortulaError, match=r"must be a number of seconds"):
             load_config(start_dir=repo, config_path=bad)
+
+
+def test_a_host_stopped_for_reading_a_keyboard_it_does_not_own_is_not_resumed_in_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[int] = []
+    signal_group = supervise._signal_group
+
+    def record(group: int, signum: int) -> None:
+        sent.append(signum)
+        signal_group(group, signum)
+
+    monkeypatch.setattr(supervise, "_foreground_terminal", lambda: None)
+    monkeypatch.setattr(supervise, "_signal_group", record)
+    started = time.monotonic()
+
+    run = supervise.run_host(
+        [sys.executable, "-c", "import os, signal, time; os.kill(os.getpid(), signal.SIGTTIN); time.sleep(60)"],
+        cwd=tmp_path, env=dict(os.environ), should_stop=lambda: time.monotonic() - started > 1.5,
+        grace_seconds=0, terminate_seconds=5, poll_seconds=0.1,
+    )
+
+    # Stopped the whole time: resumed once, by the supervisor that ended it, so that SIGTERM acts.
+    assert sent == [signal.SIGTERM, signal.SIGCONT]
+    assert (run.ended, run.returncode) == ("supervisor-terminated", -signal.SIGTERM)
+
+
+def test_on_windows_an_interrupt_from_the_console_never_ends_the_loop_after_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The console sends Ctrl+C to the loop as well as to the host. There, a signal that a process
+    # sends to itself ends it at once, so one that is left over when the host exits is dropped.
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(supervise, "_WINDOWS", True)
+    monkeypatch.setattr(os, "kill", lambda pid, signum: killed.append((pid, signum)))
+    interrupted: list[bool] = []
+
+    def interrupt_while_the_host_exits() -> bool:
+        if not interrupted:
+            interrupted.append(True)
+            signal.raise_signal(signal.SIGINT)
+            time.sleep(1.5)  # the host is gone before the loop looks at its signals again
+        return False
+
+    run = supervise.run_host(
+        [sys.executable, "-c", "import time; time.sleep(0.3)"], cwd=tmp_path, env=dict(os.environ),
+        should_stop=interrupt_while_the_host_exits, grace_seconds=0, terminate_seconds=1, poll_seconds=0,
+    )
+
+    assert interrupted and killed == []
+    assert (run.ended, run.returncode) == ("self-exit", 0)

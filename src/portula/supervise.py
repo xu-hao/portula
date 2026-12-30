@@ -121,8 +121,10 @@ def _exited(proc: subprocess.Popen[bytes], terminal: int | None) -> bool:
     """Wait one tick for the host; say whether it has exited.
 
     A host that suspends itself (Ctrl+Z) would stay stopped for ever, since the pane has no shell
-    to resume it: it is resumed at once, as owner of the keyboard. One that was stopped with
-    SIGSTOP stays stopped, because somebody chose that.
+    to resume it: it is resumed at once. One that was stopped for using a terminal whose keyboard
+    it does not own is given the keyboard and resumed, if this process had the keyboard to give;
+    otherwise it would only stop again, so it stays stopped, as any background job does. One that
+    was stopped with SIGSTOP stays stopped, because somebody chose that.
     """
     if _WINDOWS:
         try:
@@ -139,10 +141,12 @@ def _exited(proc: subprocess.Popen[bytes], terminal: int | None) -> bool:
         time.sleep(_TICK_SECONDS)
         return False
     if os.WIFSTOPPED(status):
-        if os.WSTOPSIG(status) != signal.SIGSTOP:
-            if terminal is not None:
-                with _may_change_terminal(), contextlib.suppress(OSError):
-                    os.tcsetpgrp(terminal, proc.pid)
+        stopped_by = os.WSTOPSIG(status)
+        if terminal is not None and stopped_by in (signal.SIGTTIN, signal.SIGTTOU):
+            with _may_change_terminal(), contextlib.suppress(OSError):
+                os.tcsetpgrp(terminal, proc.pid)
+            _signal_group(proc.pid, signal.SIGCONT)
+        elif stopped_by == signal.SIGTSTP:
             _signal_group(proc.pid, signal.SIGCONT)
         return False
     proc.returncode = os.waitstatus_to_exitcode(status)
@@ -158,6 +162,16 @@ def _take_back_terminal(terminal: int, attributes: list[object] | None) -> None:
             termios.tcsetattr(terminal, termios.TCSAFLUSH, attributes)
             if os.isatty(1):
                 os.write(1, TERMINAL_RESET.encode("ascii"))
+
+
+def _deliver(signum: int) -> None:
+    """Let a signal that was held back while the host ran take its usual effect on this process."""
+    if not _WINDOWS:
+        os.kill(os.getpid(), signum)
+    elif signum != signal.SIGINT:
+        # There `os.kill` ends the process at once, whatever the signal. The console sends Ctrl+C
+        # to this process as well as to the host it was meant for: that one is dropped.
+        signal.raise_signal(signum)
 
 
 def run_host(
@@ -206,6 +220,7 @@ def run_host(
             previous[signum] = signal.signal(signum, remember)
     stopped_by: int | None = None
     ended = ENDED_SELF
+    ending = False
     try:
         if _WINDOWS:
             # On the supervisor's console as before, so that the host keeps reading the keyboard.
@@ -229,6 +244,7 @@ def run_host(
                     if not _WINDOWS:
                         _signal_group(proc.pid, signum)
                 if stopped_by is not None:
+                    ending = True
                     _end(proc, stopped_by, terminate_seconds)
                     ended = ENDED_SUPERVISOR
                     break
@@ -238,12 +254,14 @@ def run_host(
                     if should_stop():
                         leave_at = now + grace_seconds
                 if leave_at is not None and time.monotonic() >= leave_at:
+                    ending = True
                     _end(proc, signal.SIGTERM, terminate_seconds)
                     ended = ENDED_SUPERVISOR
                     break
         except BaseException:
-            # Never leave a host behind that nothing supervises any more.
-            if proc.poll() is None:
+            # Never leave a host behind that nothing supervises any more. One that could not be
+            # ended a moment ago is not tried again: the failure is reported within the bound.
+            if not ending and proc.poll() is None:
                 with contextlib.suppress(Exception):
                     _end(proc, signal.SIGTERM, terminate_seconds)
             raise
@@ -255,7 +273,7 @@ def run_host(
             signal.signal(signum, handler)
     if stopped_by is not None:
         # The host is gone; now the signal does to this process what it would have done at once.
-        os.kill(os.getpid(), stopped_by)
+        _deliver(stopped_by)
     for signum in received:  # one that came after the host had left
-        os.kill(os.getpid(), signum)
+        _deliver(signum)
     return HostRun(returncode=proc.returncode, ended=ended)
