@@ -1334,6 +1334,7 @@ def _refuse_conversation_of_other_baton_in_tx(
 
 
 def _check_db_symlinks(db_path: Path) -> None:
+    """Refuse links, including Windows reparse points, in the DB and every sidecar."""
     for suffix in ("", "-wal", "-shm", "-journal"):
         refuse_symlink(db_path.parent / f"{db_path.name}{suffix}", label="store")
 

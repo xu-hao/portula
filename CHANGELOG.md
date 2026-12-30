@@ -16,6 +16,13 @@
 
 ### Added
 
+- Add the stdlib-only Windows filesystem boundary: AppData defaults with
+  known-folder fallback, lexical reparse-point and junction refusal (including
+  SQLite sidecars), SID/DACL privacy checks and private creation, shared/exclusive
+  `LockFileEx` helpers, and bounded atomic-replace retries. Preserve POSIX behavior
+  and the first-writer read protocol; add injected Linux tests and a technical
+  report. Full Windows command support remains part of #48 (#63).
+
 - Add an immutable multiplexer backend boundary with a POSIX tmux implementation,
   preserving coordinator attachment, status, stop, legacy sessions, CLI output, and
   batched TUI polling. Document its ownership and query rules in

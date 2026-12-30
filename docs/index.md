@@ -25,6 +25,7 @@ cli
 baton-protocol
 causal-ledger
 mux-backend
+windows-files
 tmux-attachment
 contributing
 changelog

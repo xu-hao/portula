@@ -6,6 +6,13 @@ only by [`portula tui`](#interactive-view-portula-tui). It needs Linux and `tmux
 
 ## Durable state
 
+The Windows filesystem foundation uses `%LOCALAPPDATA%\portula` for state and
+`%APPDATA%\portula\portula.toml` for configuration, with known-folder fallback,
+SID/DACL privacy checks, junction refusal, and bounded byte-range locking. See
+[Windows private files and locking](windows-files.md) for the protocol, error
+behavior, and limits. This foundation does not yet make every command Windows-ready.
+The POSIX behavior below is unchanged.
+
 portula keeps one SQLite store for the user, at
 `${XDG_STATE_HOME:-~/.local/state}/portula/portula.sqlite3`. It holds every
 baton, whatever repository it was started in, so a baton name means the same baton in
