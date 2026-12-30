@@ -124,13 +124,19 @@ def render_recovery_prompt(
         ]
         node_lines.append(f"- {_one_line(' | '.join(str(field) for field in fields))}")
 
+    def part(title: str, total: int, shown: Sequence[str], which: str) -> list[str]:
+        if total == 0:
+            return ["", f"{title} (0):", "- none recorded"]
+        if not shown:
+            return ["", f"{title} ({total}, none shown for lack of room):"]
+        some = "" if len(shown) == total else f", the {which} {len(shown)} shown"
+        return ["", f"{title} ({total}{some}):", *shown]
+
     def text(count: int) -> str:
-        some = "" if count == len(node_lines) else f", the first {count} shown"
-        last = "" if len(event_lines) == len(events) else f", the last {len(event_lines)} shown"
         return "\n".join([
             *head, *details,
-            "", f"Active nodes under this baton ({len(node_lines)}{some}):", *(node_lines[:count] or ["- none recorded"]),
-            "", f"Latest ledger events of this baton ({len(events)}{last}):", *(event_lines or ["- none recorded"]),
+            *part("Nodes under this baton that are active or waiting", len(node_lines), node_lines[:count], "first"),
+            *part("Latest ledger events of this baton", len(events), event_lines, "last"),
             *tail,
         ])
 
@@ -282,7 +288,8 @@ def decide(
 class _Refresh:
     """One refresh of the usage snapshot on a thread of its own: it can take two minutes."""
 
-    def __init__(self, call: Callable[[], dict[str, object]]) -> None:
+    def __init__(self, holder: tuple[str, str, int], call: Callable[[], dict[str, object]]) -> None:
+        self.holder = holder  # the baton, host and generation that it was started for
         self.done = threading.Event()
         self.result: dict[str, object] | None = None
         self.error: str | None = None
@@ -338,6 +345,7 @@ class FailoverWatch:
         self._held: str | None = None
         self._note: str | None = None
         self._moved_from: set[int] = set()
+        self._holder: tuple[str, str, int] | None = None
 
     def failed_over(self, generation: int) -> bool:
         """Whether this watch moved the baton away from the host attached under *generation*."""
@@ -357,7 +365,18 @@ class FailoverWatch:
                 stream.flush()
 
     def poll(self, baton: Mapping[str, object], *, cwd: Path) -> None:
-        """Look once, for the host that holds *baton* and runs in *cwd*."""
+        """Look once, for the host that holds *baton* and runs in *cwd*.
+
+        A refresh belongs to the holder that it was started for: the baton, the host and the
+        generation. One that ends under another holder is dropped unread, and the next poll
+        starts one for the holder of now. What was shown or held back for the holder before
+        is forgotten with it. Only the last snapshot and the time of the last probe go on to
+        the next holder: they are readings of every host's usage, and each holder is evaluated
+        afresh from a snapshot that was read for it.
+        """
+        holder = (self._name, str(baton["host"]), int(baton["generation"]))
+        if holder != self._holder:
+            self._holder, self._held, self._note = holder, None, None
         refresh = self._refresh
         if refresh is None:
             if time.monotonic() >= self._next_check:
@@ -365,15 +384,18 @@ class FailoverWatch:
                 config_dir = self._config.config_path.parent if self._config.config_path is not None else None
                 previous, last_probe_at = self._previous, self._last_probe_at
                 self._refresh = _Refresh(
+                    holder,
                     lambda: refresh_usage_snapshot(
                         coord, config_dir=config_dir, cwd=cwd, env=self._env, now=self._now,
                         last_probe_at=last_probe_at, previous=previous,
-                    )
+                    ),
                 )
             return
         if not refresh.done.is_set():
             return
         self._refresh = None
+        if refresh.holder != holder:
+            return
         self._next_check = time.monotonic() + float(self._config.coord.quota_check_seconds)
         try:
             self._act(baton, refresh, cwd)

@@ -53,8 +53,9 @@
   not fail over a host that is only low, while a node under the baton is `waiting` (the
   status bar names it), without an eligible target, when a handoff or release got there
   first, within `failover_min_interval_seconds` (default 1800) of the last failover of
-  the baton, or for a `--no-loop` attachment. Without a quota command, or when it
-  fails, the check is skipped and the session runs as before. Each attachment of the
+  the baton, or for a `--no-loop` attachment. A check that was started for one holder
+  is dropped when it ends under the next. Without a quota command, or when it fails,
+  the check is skipped and the session runs as before. Each attachment of the
   `--json` result says why its host was ended (`stopped_for`), and `supervisor.log`
   holds what the loop said. Existing stores gain the trigger, with every row kept, the
   first time a command of this version writes to them. The quota command no longer

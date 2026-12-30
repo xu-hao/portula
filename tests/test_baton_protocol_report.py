@@ -276,18 +276,28 @@ def refresh_seconds() -> float:
 def test_longest_time_on_an_exhausted_host(row: list[str]) -> None:
     name, check, refresh, polls, terminate, longest = row
     coord = portula_config.CoordConfig()
+    # A refresh without a probe is one read of the snapshot, which is ended at its timeout.
+    read = inspect.signature(quota.refresh_usage_snapshot).parameters["snapshot_timeout"].default
     expected = {
-        "defaults": (coord.quota_check_seconds, coord.handoff_terminate_seconds),
-        "lowest": (portula_config.MIN_QUOTA_CHECK_SECONDS, portula_config.MIN_HANDOFF_TERMINATE_SECONDS),
+        "defaults": (coord.quota_check_seconds, refresh_seconds(), coord.handoff_terminate_seconds),
+        "defaults, no probe needed": (coord.quota_check_seconds, read, coord.handoff_terminate_seconds),
+        "lowest": (
+            portula_config.MIN_QUOTA_CHECK_SECONDS, refresh_seconds(), portula_config.MIN_HANDOFF_TERMINATE_SECONDS
+        ),
     }[name]
     two_polls = 2 * supervise.SUPERVISOR_POLL_SECONDS  # one starts the refresh, a later one takes its result
-    assert [check, terminate] == [f"{value:g}" for value in expected]
-    assert [refresh, polls] == [f"{refresh_seconds():g}", f"{two_polls:g}"]
-    assert f"{sum(expected) + refresh_seconds() + two_polls:g}" == longest
-    text = REPORT.read_text(encoding="utf-8")
+    assert [check, refresh, terminate] == [f"{value:g}" for value in expected]
+    assert polls == f"{two_polls:g}"
+    assert f"{sum(expected) + two_polls:g}" == longest
+    text = " ".join(REPORT.read_text(encoding="utf-8").split())
     assert f"take 30 + 60 + 4 + 30 = {refresh_seconds():g} seconds" in text
-    healthy = coord.quota_check_seconds + two_polls + coord.handoff_terminate_seconds
-    assert f"about {healthy:g} seconds with the defaults" in " ".join(text.split())
+    assert f"which is ended after {read:g} seconds" in text
+    at_once = coord.quota_check_seconds + two_polls + coord.handoff_terminate_seconds  # a read that takes no time
+    assert f"about {at_once:g} seconds after the snapshot first shows the exhaustion" in text
+
+
+def test_every_failover_timing_of_the_report_is_checked() -> None:
+    assert [row[0] for row in table("Failover settings")] == ["defaults", "defaults, no probe needed", "lowest"]
 
 
 def test_recovery_prompt_limits() -> None:
@@ -321,7 +331,7 @@ def test_the_recovery_prompt_of_the_report(repo: Path) -> None:  # noqa: F811
         )
         assert len(store.get_org_node(f"worker-{index:02d}")["label"]) == 217
     long = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
-    heading = next(line for line in long.splitlines() if line.startswith("Active nodes"))
+    heading = next(line for line in long.splitlines() if line.startswith("Nodes under this baton"))
     assert f"`{heading}`" in text and len(long) <= failover.RECOVERY_PROMPT_MAX_CHARS
 
 

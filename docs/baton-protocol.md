@@ -354,6 +354,18 @@ conditions is there because that rule goes wrong without it.
    poll of the baton it would delay the next poll by as much, and a handoff made meanwhile
    would be followed 124 seconds late. The refresh therefore runs on a thread of its own.
    The poll only starts it and, at a later poll, takes its result.
+7. **For the holder it was started for.** A refresh that runs for two minutes can end
+   under another holder. Say that it starts for Antigravity at generation 1, a handoff
+   moves the baton to Codex at generation 2, and the refresh then ends. Deciding about
+   Codex from it would act on a question that was asked about Antigravity, in the pane
+   of a host that has run for seconds. Each refresh is therefore marked with the baton,
+   the host and the generation that it started for, and a result under another holder is
+   dropped unread: nothing is logged, shown, or moved, and the next poll starts a refresh
+   for Codex. A note in the status bar and a reason that was held back belong to one
+   holder in the same way, and are said again when a host gets the baton back. Only the
+   last snapshot and the time of the last probe go on to the next holder. They are
+   readings of every host's usage, which the next refresh needs in order to date a
+   reset, and no decision is taken from them without a snapshot read for the new holder.
 
 The supervisor's decision, for a baton held by Antigravity (`agy`). A percentage is the
 used share of the host's fullest window, and "—" in the last column but one means that
@@ -378,7 +390,7 @@ no node waits and no failover has happened yet:
 The order of the checks is the order of the list: not exhausted, a waiting node, no
 target, the minimum interval. Only `failover` changes the store. The other three results
 are shown in the status bar until the holder is no longer exhausted, and each is said
-once in the pane's log.
+once in the pane's log for each time that a host holds the baton.
 
 ### How long the baton stays on an exhausted host
 
@@ -396,14 +408,17 @@ result), and the termination bound. There is no grace window in the sum.
 | Failover settings | Check | Refresh | Polls | Termination | Longest time to end the holder |
 | --- | --- | --- | --- | --- | --- |
 | defaults | 60 | 124 | 1 | 5 | 190 |
+| defaults, no probe needed | 60 | 30 | 1 | 5 | 96 |
 | lowest | 1 | 124 | 1 | 0.1 | 126.1 |
 
-The refresh column is its worst case with the default `quota_probe_timeout_seconds`, a
-probe that hangs. A refresh that needs no probe is one read of the snapshot, which makes
-about 66 seconds with the defaults. The snapshot
-itself may be up to `quota_stale_after_seconds` (600) old before a probe renews it, which
-the [quota report](quota-exhaustion.md) accounts for. Waiting for a person to notice has
-no bound at all.
+The refresh column is its worst case. With a probe that is 30 + 60 + 4 + 30 = 124
+seconds, for a probe that hangs with the default `quota_probe_timeout_seconds`. A refresh
+that needs no probe is one read of the snapshot, which is ended after 30 seconds. A read
+usually returns within a second, and the holder is then ended about 66 seconds after the
+snapshot first shows the exhaustion. The snapshot itself may be up to
+`quota_stale_after_seconds` (600) old before a probe renews it, which the
+[quota report](quota-exhaustion.md) accounts for. Waiting for a person to notice has no
+bound at all.
 
 ### The recovery prompt
 
@@ -431,7 +446,7 @@ Baton
 - start folder: /work/shop
 - previous session: agy:conv-7
 
-Active nodes under this baton (1):
+Nodes under this baton that are active or waiting (1):
 - billing | project-coordinator | active | codex | project=billing | parent=baton:portfolio | billing: example/shop#12 retry headers
 
 Latest ledger events of this baton (2):
@@ -463,7 +478,8 @@ or half a ticket reference is worse than none. The room is given out in this ord
 3. The nodes, oldest first, until the next one would not fit. The heading then says how
    many there are and how many are shown. Put 60 workers with labels of 217 characters
    below the project above, and the heading reads
-   `Active nodes under this baton (61, the first 20 shown):`.
+   `Nodes under this baton that are active or waiting (61, the first 20 shown):`. When
+   not even the first one fits, the heading says `none shown for lack of room`.
 
 The two commands at the end print everything. The store itself takes no label of more
 than 512 characters and no node ID of more than 576, so one node line is at most about
@@ -492,7 +508,9 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | **Must not act:** a node under the baton is `waiting` | The failover pauses, the status bar names the node, and the next check after it stops waiting goes on. |
 | **Must not act:** no other host is eligible | The baton stays. It is said once, and every check asks again. |
 | **Must not act:** a handoff or release is in flight | The supervisor's write is refused with a generation conflict, or finds the baton released. It follows the baton and never moves it a second time. |
-| **Must not act:** the last failover is less than the minimum interval ago | The baton stays with the exhausted successor until the interval is over. |
+| **Must not act:** the last failover is less than the minimum interval ago | The baton stays with the exhausted successor until the interval is over. A new pane of the same baton reads the time of the last failover from the handoff log and waits as well. |
+| **Must not act:** a refresh that was started for the holder before ends under the next one | Its result is dropped unread. Nothing is logged, shown, or moved, and the next poll starts a refresh for the new holder. |
+| A host gets the baton back, still exhausted and still without a target | The reason is shown in the status bar and said in the log again: both belong to one holding of the baton. |
 | **Must not act:** no `agr` and no `quota_cmd`, `quota_cmd = []`, or a quota command that fails | The check is skipped, which is said once. The session runs as if the check did not exist, and the next check tries again. |
 | **Must not act:** the holder is not in the snapshot, or its usage is unknown | Unknown is never exhaustion. |
 | **Must not act:** `portula attach --no-loop` | A single attachment has no successor, so its quota is not even asked. |

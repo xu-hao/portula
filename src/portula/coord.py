@@ -1032,11 +1032,14 @@ def _run_host(
 def _stopped_for(
     run: supervise.HostRun, watch: failover.FailoverWatch | None, store: BatonStore, name: str, generation: int
 ) -> str | None:
-    """Why the supervisor ended the host attached under *generation*, or ``None`` if it left by itself."""
-    if run.ended != supervise.ENDED_SUPERVISOR:
-        return None
+    """Why the host attached under *generation* had to go, or ``None`` if it left with the baton its own.
+
+    A host that was failed over is reported as that even if it left by itself before it was ended.
+    """
     if watch is not None and watch.failed_over(generation):
         return failover.TRIGGER
+    if run.ended != supervise.ENDED_SUPERVISOR:
+        return None
     try:
         current = store.get_baton(name)
     except (PortulaError, sqlite3.Error, OSError):

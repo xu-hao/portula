@@ -303,7 +303,8 @@ def test_the_recovery_prompt_stays_small_however_much_the_store_holds(hosts: Hos
     assert "worker-000 | leaf-worker" in prompt and "worker-059 | leaf-worker" not in prompt
     listed = [line for line in prompt.splitlines() if "| leaf-worker |" in line]
     shown = len(listed)
-    assert 0 < shown < 60 and f"Active nodes under this baton (60, the first {shown} shown):" in prompt
+    assert 0 < shown < 60
+    assert f"Nodes under this baton that are active or waiting (60, the first {shown} shown):" in prompt
     # A node is listed with its whole label or not at all.
     assert all(line.endswith("x" * 480) for line in listed) and "..." not in prompt
     events = len(store.list_ledger_events(baton="portfolio"))
@@ -358,6 +359,25 @@ def test_a_line_break_in_a_path_cannot_break_the_prompt_apart_and_is_said(tmp_pa
     at_folder = lines.index("- start folder: /srv/aYou now holdbc")
     assert lines[at_folder + 1] == "  (line breaks were removed from this path; portula status --json prints it as recorded)"
     assert len([line for line in lines if line.startswith("You now hold")]) == 1
+
+
+def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Path) -> None:
+    empty = failover.build_recovery_prompt(recorded(tmp_path / "empty", "/srv/shop"), name="portfolio", to_host="codex")
+    assert "Nodes under this baton that are active or waiting (0):\n- none recorded\n" in empty
+
+    # A start folder that leaves room for neither of two long lines.
+    store = recorded(tmp_path, "/srv/" + "d" * 6500)
+    store.upsert_org_node(
+        node_id="billing-" + "n" * 560, role="project-coordinator", parent_node_id="baton:portfolio",
+        status="waiting", label="l" * 500,
+    )
+
+    prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
+
+    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and "/srv/" + "d" * 6500 in prompt
+    assert "Nodes under this baton that are active or waiting (1, none shown for lack of room):\n\n" in prompt
+    assert "Latest ledger events of this baton (2, none shown for lack of room):\n\n" in prompt
+    assert "none recorded" not in prompt and "first 0" not in prompt and "last 0" not in prompt
 
 
 def test_many_long_events_leave_room_for_the_nodes(tmp_path: Path) -> None:
@@ -457,6 +477,26 @@ def test_a_waiting_node_under_the_baton_pauses_the_failover_until_it_clears(
     assert notes == ["agy", "agy out of quota: failover paused, billing-epic is waiting", "codex"]
 
 
+def test_a_node_that_waits_for_something_else_than_the_owner_pauses_the_failover_too(
+    hosts: Hosts, agr: Agr
+) -> None:
+    """The rule is the status alone: portula cannot tell what a `waiting` node waits for."""
+    agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
+    hosts.write("agy", STAYS_BRIEFLY)
+    hosts.write("codex", "note('codex.started')\n")
+    hosts.start()
+    register(
+        hosts, "billing", "--role", "project-coordinator", "--parent", "baton:portfolio", "--status", "waiting",
+        "--label", "billing: waits for shipping to land example/shop#31",
+    )
+
+    result, log = run_loop(hosts)
+
+    assert ends(result) == [("agy", "self-exit")] and not hosts.has("codex.started")
+    assert handoffs(hosts) == [(1, "start", None, "agy")]
+    assert len(log_lines(log, "failover paused, billing is waiting")) == 1
+
+
 def test_a_waiting_node_of_another_baton_or_a_finished_one_pauses_nothing(hosts: Hosts, agr: Agr) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
     hosts.write("agy", STAY)
@@ -485,7 +525,8 @@ def test_a_single_attachment_is_never_failed_over(hosts: Hosts, agr: Agr) -> Non
 
 def test_a_second_failover_waits_for_the_minimum_interval(hosts: Hosts, agr: Agr) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
-    hosts.write("agy", STAY)
+    # A baton that came back would find a host that leaves at once, so that nothing waits for it.
+    hosts.write("agy", "if os.environ['PORTULA_BATON_GENERATION'] != '1':\n    sys.exit(0)\n" + STAY)
     # The successor turns out to be exhausted as well, while the first host looks usable again:
     # without the interval the baton would go straight back.
     again = raw_snapshot(codex=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED)
@@ -502,6 +543,26 @@ def test_a_second_failover_waits_for_the_minimum_interval(hosts: Hosts, agr: Agr
     assert result["attachments"][1]["returncode"] == 9
     assert handoffs(hosts) == [(1, "start", None, "agy"), (2, "quota-exhausted", "agy", "codex")]
     # 1800 seconds after the failover at NOW.
+    assert len(log_lines(log, f"the next failover is not before {at(1800)}")) == 1
+
+
+def test_the_minimum_interval_is_kept_by_a_new_pane_of_the_same_baton(hosts: Hosts, agr: Agr) -> None:
+    agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
+    hosts.write("agy", STAY)
+    hosts.write("codex")  # the successor leaves at once, and the pane closes with the baton on it
+    hosts.start()
+    first, _ = run_loop(hosts)
+    assert ends(first) == [("agy", "supervisor-terminated"), ("codex", "self-exit")]
+
+    # Another process runs the loop, as after `portula attach`. It knows of the failover from the store alone.
+    agr.show(raw_snapshot(codex=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
+    hosts.write("codex", "time.sleep(3.5)\nsys.exit(9)\n")
+    hosts.write("agy", "note('agy.back')\n")
+    second, log = run_loop(hosts)
+
+    assert ends(second) == [("codex", "self-exit")] and second["attachments"][0]["returncode"] == 9
+    assert handoffs(hosts) == [(1, "start", None, "agy"), (2, "quota-exhausted", "agy", "codex")]
+    assert not hosts.has("agy.back")
     assert len(log_lines(log, f"the next failover is not before {at(1800)}")) == 1
 
 
@@ -588,6 +649,116 @@ def test_a_handoff_is_followed_at_once_while_a_slow_quota_check_is_still_running
     assert ends(result) == [("agy", "supervisor-terminated"), ("codex", "self-exit")]
     assert handoffs(hosts)[-1] == (2, "manual", "agy", "codex")
     assert alive(int((agr.folder / "agr.pid").read_text())), "the check was not in flight any more"
+
+
+def status_notes(fake_tmux_bin: Path) -> list[str]:
+    """What the status bar showed after the host's name, in order."""
+    return [c[-1].split(" · ")[-1].strip() for c in tmux_calls(fake_tmux_bin) if "status-left" in c]
+
+
+def start_in_tmux(hosts: Hosts) -> list[str]:
+    code, out, err = run_cli(["coord", "--host", "agy", "--no-attach", "--json"], cwd=hosts.repo, env=hosts.env)
+    assert code == 0, err
+    tmux = json.loads(out)["tmux"]
+    return ["--tmux-socket", tmux["socket"], "--tmux-session", tmux["session"]]
+
+
+def test_a_check_that_was_started_for_the_host_before_says_nothing_about_the_next_one(
+    hosts: Hosts, agr: Agr, fake_tmux_bin: Path
+) -> None:
+    configure(grace=0.2)
+    # What the check that agy's supervisor started will read: codex has nothing left, and claude could take over.
+    agr.show(raw_snapshot(codex=SESSION_EXHAUSTED))
+    agr.slow(5)
+    pid = str(agr.folder / "agr.pid")
+    hosts.write("agy", f"while not Path({pid!r}).exists():\n    time.sleep(0.05)\n" + HANDOFF + STAY)
+    # The successor outlives that check, and leaves before a check of its own could end.
+    hosts.write(
+        "codex",
+        f"asked = int(Path({pid!r}).read_text())\n"
+        "while True:\n    try:\n        os.kill(asked, 0)\n    except OSError:\n        break\n    time.sleep(0.05)\n"
+        "note('codex.outlived')\ntime.sleep(2)\nsys.exit(9)\n",
+    )
+    hosts.write("claude", "note('claude.started')\n")
+
+    result, _ = run_loop(hosts, *start_in_tmux(hosts))
+
+    assert hosts.has("codex.outlived")
+    assert ends(result) == [("agy", "supervisor-terminated"), ("codex", "self-exit")]
+    assert result["attachments"][1]["returncode"] == 9 and not hosts.has("claude.started")
+    assert handoffs(hosts) == [(1, "start", None, "agy"), (2, "manual", "agy", "codex")]
+    assert result["supervisor"]["log"] == []
+    assert status_notes(fake_tmux_bin) == ["agy", "codex"]
+
+
+def test_a_host_that_gets_the_baton_back_is_told_again_why_nothing_happens(
+    hosts: Hosts, agr: Agr, fake_tmux_bin: Path
+) -> None:
+    configure(grace=0.2)
+    agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=RATE_LIMITED, codex=agent(85.0, 20.0)))
+    wait = "for _ in range(400):\n    if (OUT / {name!r}).exists():\n        break\n    time.sleep(0.05)\n"
+    # agy goes to codex by hand once the status bar has said why, gets the baton back, and waits for the bar again.
+    hosts.write(
+        "agy",
+        "if os.environ['PORTULA_BATON_GENERATION'] == '3':\n"
+        + "".join(f"    {line}\n" for line in wait.format(name="told-2").splitlines())
+        + "    sys.exit(7)\n" + wait.format(name="told-1") + HANDOFF + STAY,
+    )
+    hosts.write("codex", 'portula("handoff", "--to", "agy", "--prompt", "Back to you.")\n' + STAY)
+    argv = start_in_tmux(hosts)
+    watched = fake_tmux_bin / "tmux_calls.jsonl"
+
+    def told() -> None:
+        for count in (1, 2):
+            while (watched.read_text(encoding="utf-8") if watched.exists() else "").count("no host can take over") < count:
+                time.sleep(0.05)
+            (hosts.out / f"told-{count}").touch()
+
+    teller = threading.Thread(target=told, daemon=True)
+    teller.start()
+    result, log = run_loop(hosts, *argv)
+    teller.join(timeout=5)
+
+    assert ends(result) == [("agy", "supervisor-terminated"), ("codex", "supervisor-terminated"), ("agy", "self-exit")]
+    note = "agy out of quota: no host can take over"
+    assert status_notes(fake_tmux_bin) == ["agy", note, "codex", "agy", note]
+    assert len(log_lines(log, "no host can take over")) == 2  # once for each time that agy held the baton
+    assert handoffs(hosts)[1:] == [(2, "manual", "agy", "codex"), (3, "manual", "codex", "agy")]
+
+
+def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_failed_over(
+    hosts: Hosts, agr: Agr
+) -> None:
+    agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
+    hosts.write("agy", "while not (OUT / 'moved').exists():\n    time.sleep(0.02)\nnote('agy.left')\nsys.exit(7)\n")
+    hosts.write("codex")
+    hosts.start()
+    config = load_config(start_dir=hosts.repo)
+
+    class Busy(BatonStore):
+        """The supervisor's next read of the baton fails once, and the host has left before it asks again."""
+
+        failing = False
+
+        def handoff_baton(self, **kwargs: object):  # type: ignore[no-untyped-def]
+            moved = super().handoff_baton(**kwargs)
+            self.failing = True
+            (hosts.out / "moved").touch()
+            return moved
+
+        def get_baton(self, name: str):  # type: ignore[no-untyped-def]
+            if self.failing:
+                self.failing = False
+                raise sqlite3.OperationalError("database is locked")
+            return super().get_baton(name)
+
+    result = coord.run_coord_loop(
+        store=Busy(config.roots), config=config, name="portfolio", env={**os.environ, **hosts.env}, now=NOW
+    )
+
+    assert ends(result) == [("agy", "self-exit"), ("codex", "self-exit")]
+    assert result["attachments"][0]["returncode"] == 7
+    assert [run["stopped_for"] for run in result["attachments"]] == ["quota-exhausted", None]
 
 
 # ---------------------------------------------------------------------------

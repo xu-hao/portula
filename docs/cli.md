@@ -763,20 +763,27 @@ The loop does **not** fail over:
   generation conflict, and it follows the baton as after any handoff;
 - within `failover_min_interval_seconds` (default 1800) of the last `quota-exhausted`
   handoff of the same baton, read from the handoff log. `0` turns the wait off;
+- from a quota check that was started for the holder before: a result that arrives
+  after the baton moved is dropped, and a new check is started for the new holder;
 - for a `--no-loop` attachment, which has no successor.
 
 Quota stays optional. Without `agr` on `PATH` and without `quota_cmd`, with
 `quota_cmd = []`, or when the quota command fails, the check is skipped and the session
 runs as before; the next check tries again.
 
+A quota check that is still running when the pane closes is not ended with it: the
+snapshot command and the probe, which runs in a session of its own, end by their own
+timeouts, at most 124 seconds later with the defaults.
+
 The host owns the screen while it runs, so the loop keeps what it has to say (one line
-per skipped check, pause, or failover, each reason once) and writes it to the pane as
-`[portula coord] ...` lines when that host has left. The `--json` result carries the
-same lines as `supervisor.log`, and each attachment says why a host was ended in
-`stopped_for`: `"quota-exhausted"`, `"handoff"`, `"released"`, or `null` when the host
-left by itself. The failover and its reason are also in the handoff log
-(`portula status`, `portula org events`, `portula org audit`, and the history of
-`portula tui`). [The baton protocol](baton-protocol.md#failing-over-when-the-holder-has-no-quota-left)
+per skipped check, pause, or failover; a reason is said once for each time that a host
+holds the baton) and writes it to the pane as `[portula coord] ...` lines when that host
+has left. The `--json` result carries the same lines as `supervisor.log`, and each
+attachment says in `stopped_for` why its host had to go: `"quota-exhausted"` (also when
+the host left by itself after the failover), `"handoff"`, `"released"`, or `null` when
+the host left with the baton still its own. The failover and its reason are also in the
+handoff log (`portula status`, `portula org events`, `portula org audit`, and the history
+of `portula tui`). [The baton protocol](baton-protocol.md#failing-over-when-the-holder-has-no-quota-left)
 derives the rules, the timing, and the limits.
 
 ### Native Windows
