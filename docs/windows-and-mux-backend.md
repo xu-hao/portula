@@ -476,8 +476,10 @@ of an honest coordinator.
 
 The loop also uses the chain in the other direction. A successor starts only when the old host is
 gone. After a handoff or release, the host first has the grace window to leave by itself. If it
-does, the loop ends nothing: what the host started can go on beside the successor. This holds on
-every system. Only a host that stays is ended, together with what is still below it.
+does, the loop ends nothing below it, on every system: after a handoff, what the host started can
+go on beside the successor. After a release there is no successor, and the loop then stops the
+session, which may also end processes that still use its pane. Only a host that stays is ended,
+together with what is still below it.
 
 | Host after the baton has left | Recorded as | The loop's effect on processes below it |
 | --- | --- | --- |

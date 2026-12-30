@@ -5,15 +5,19 @@ Windows runs a ``.cmd`` or ``.bat`` through ``cmd.exe``, which acts on ``&``, ``
 the Windows one over a table of files, and the process boundary records what would have run.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import functools
+import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
 from portula import coord, process, quota
+from portula.cli import main
 from portula.config import CoordConfig, load_config
 from portula.store import BatonStore
 from portula.validation import PortulaError
@@ -31,6 +35,9 @@ class Windows:
     files: set[str]
     launched: list[list[str]] = field(default_factory=list)
     usage: dict[str, object] = field(default_factory=dict)
+    host_code: str = ""  # what a started host does, as Python code in a real process
+    on_host: Callable[[], None] = lambda: None  # called just after a host has started
+    started: list[subprocess.Popen] = field(default_factory=list)
 
     def find(self, command: str, *, path: str | None) -> str | None:
         return process.find_executable(
@@ -45,7 +52,7 @@ class Windows:
 @pytest.fixture
 def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
     fake = Windows({f"{NATIVE}\\agr.exe", f"{NATIVE}\\howhard.exe", f"{SHIMS}\\claude.cmd", f"{NATIVE}\\codex.exe"})
-    real_run = subprocess.run
+    real_run, real_popen = subprocess.run, subprocess.Popen
 
     def run(argv, **options):
         if not str(argv[0]).startswith("C:\\"):
@@ -53,7 +60,17 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
         fake.launched.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, json.dumps(fake.usage) if "usage" in argv else "", "")
 
+    def popen(argv, *args, **options):  # how the supervisor starts a host
+        if not str(argv[0]).startswith("C:\\"):
+            return real_popen(argv, *args, **options)
+        fake.launched.append(list(argv))
+        proc = real_popen([sys.executable, "-c", fake.host_code], *args, **options)
+        fake.started.append(proc)
+        fake.on_host()
+        return proc
+
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", popen)
     batch = functools.partial(process.is_batch_file, platform="win32")
     for module in (coord, quota):
         monkeypatch.setattr(module, "find_executable", fake.find)
@@ -141,6 +158,93 @@ def test_the_host_loop_keeps_the_prompt_when_the_host_is_a_batch_file(
     coord.run_coord_loop(store=store, config=config, name="ops", env=zellij.env)
     ((exe, *args),) = windows.hosts
     assert exe == f"{NATIVE}\\{host}.exe" and args[-1].removeprefix("-i=") == PROMPT
+
+
+class Terminal(io.StringIO):
+    """A pane's input: a terminal on which somebody presses Enter."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def run_pane(zellij: Zellij, tmp_path: Path, repo: Path) -> tuple[int, str, str, Terminal]:  # noqa: F811
+    """Run the pane's own command, with no grace window for an outgoing host."""
+    settings = tmp_path / "quick.toml"
+    settings.write_text("[coord]\nhandoff_grace_seconds = 0\n", encoding="utf-8")
+    out, err, terminal = io.StringIO(), io.StringIO(), Terminal("\n")
+    code = main(
+        ["_coord-run", "--name", "ops", "--config", str(settings), "--state-dir", str(zellij.state_root),
+         "--mux-backend", "zellij", "--mux-session", zellij.target().session, "--json"],
+        stdin=terminal, stdout=out, stderr=err, env=zellij.env, cwd=repo,
+    )
+    return code, out.getvalue(), err.getvalue(), terminal
+
+
+def test_the_supervised_loop_refuses_a_successor_that_is_a_batch_file(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    """The baton moves while the host runs, as from a terminal whose PATH does have the .exe."""
+    store, _config, repo = baton_on(zellij, tmp_path, "codex")
+    target = zellij.start()
+    windows.host_code = "import time; time.sleep(60)"
+    windows.on_host = lambda: store.handoff_baton(
+        name="ops", to_host="claude", launch_mode="zellij", trigger="manual", pending_prompt=PROMPT,
+    )
+    code, _out, err, terminal = run_pane(zellij, tmp_path, repo)
+    assert code == 1
+    assert_refused(err)
+    # The outgoing host was ended, the successor never started, and its prompt still waits.
+    assert [argv[0] for argv in windows.hosts] == [f"{NATIVE}\\codex.exe"]
+    assert windows.started[0].returncode not in (None, 0)
+    baton = store.get_baton("ops")
+    assert (baton["host"], baton["generation"], baton["status"]) == ("claude", 2, "pending_launch")
+    assert (baton["pending_prompt"], baton["session_id"]) == (PROMPT, None)
+    # The pane shows the error until Enter, and the loop does not end the session itself.
+    assert "Press Enter to close this portula coord pane." in err and terminal.read() == ""
+    assert target.session in zellij.fake.sessions
+
+    windows.files.add(f"{NATIVE}\\claude.exe")
+    windows.launched.clear()
+    windows.host_code, windows.on_host = "", lambda: None
+    code, _out, err, _terminal = run_pane(zellij, tmp_path, repo)
+    assert code == 0, err
+    ((exe, *args),) = windows.hosts
+    assert exe == f"{NATIVE}\\claude.exe" and args[-1] == PROMPT
+
+
+def test_a_refused_handoff_does_not_end_the_running_host(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    store, _config, repo = baton_on(zellij, tmp_path, "codex")
+    zellij.start()
+    windows.host_code = "import time; time.sleep(1.5)"  # three polls of the baton
+    refusals: list[tuple[int, str, str]] = []
+    windows.on_host = lambda: refusals.append(
+        cli(zellij, "handoff", "--name", "ops", "--to", "claude", "--prompt", PROMPT, cwd=repo)
+    )
+    code, out, err, _terminal = run_pane(zellij, tmp_path, repo)
+    assert code == 0, err
+    ((refused, _out, reason),) = refusals
+    assert refused == 1
+    assert_refused(reason)
+    (attachment,) = json.loads(out)["attachments"]
+    assert (attachment["ended"], attachment["returncode"]) == ("self-exit", 0)
+    assert store.get_baton("ops")["generation"] == 1
+
+
+def test_the_replacement_for_a_lost_conversation_is_the_native_program(
+    zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
+) -> None:
+    windows.files.add(f"{NATIVE}\\claude.exe")
+    baton_on(zellij, tmp_path, "claude", session_id="saved-1", status="pending_launch", pending_prompt=PROMPT)
+    zellij.start()
+    windows.host_code = "raise SystemExit(1)"  # as when there is no such conversation
+    code, _out, err, _terminal = run_pane(zellij, tmp_path, tmp_path / "repo")
+    assert code == 0, err
+    resumed, replacement = windows.hosts
+    assert "--resume" in resumed and "--session-id" in replacement
+    for argv in (resumed, replacement):
+        assert argv[0] == f"{NATIVE}\\claude.exe" and argv[-1] == PROMPT
 
 
 def test_attach_refuses_a_batch_host_and_starts_no_session(

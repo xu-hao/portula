@@ -119,7 +119,10 @@ In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordin
 launches each `project-coordinator` as a detached background CLI process by default: the
 planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
 process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. The launch sets `PORTULA_ROLE=project-coordinator`,
+another host. On Windows, a host that is still there after the grace window is ended together
+with every live process below it; the detached process then survives only if the process that
+started it has already ended. When the host leaves by itself, the loop ends nothing below it
+(see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
@@ -761,7 +764,8 @@ is never a floating pane, and a second one never stays open.
 
 An open chart survives a handoff, which restarts only the host in the coordinator's pane. It
 closes with the session when the host exits without a handoff. After
-`portula handoff --release`, both stay open until the host exits.
+`portula handoff --release`, the loop ends the host within seconds and closes both; only
+with `portula attach --no-loop` do they stay open until the host exits by itself.
 Without Textual the pane prints `portula org` and closes when you press Enter.
 
 **Known limits:**
@@ -907,8 +911,8 @@ current folder:
 - The active host is low-credit when `eligible_as_host_native` is `false` or
   `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
   is `min(100 - used_pct)` across non-null `session_5h` and `weekly_7d` windows.
-- Another host (`!= active_host`) is an eligible target when this machine can start it
-  (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
+- Another host (`!= active_host`) is an eligible target when it is not refused as a
+  batch file (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
   `rate_limited` is `false`, `cooldown_until` is `null`,
   `eligible_as_host_native` is `true`, and
   `effective_headroom_pct >= min_target_headroom_pct`, ranked by highest
@@ -945,7 +949,8 @@ rules, with worked cases and limits.
 - `evaluate_hard_exhaustion` reports the active host as exhausted when its `session_5h` or
   `weekly_7d` window is at 100% used and has not reset, or when it is `rate_limited`. Unknown
   usage and low but nonzero headroom are not exhaustion. An eligible target passes the
-  availability rules above, has known headroom above 0% and at least
+  availability rules above (the batch-file rule only when the caller gives the refused hosts
+  as `unstartable`), has known headroom above 0% and at least
   `min_target_headroom_pct`, and is ordered by `host_priority` (not by headroom). It does not
   apply `cooldown_seconds`.
 

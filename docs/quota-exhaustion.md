@@ -250,9 +250,11 @@ nothing to evaluate.
 - **A changed tool (assumption 6).** If `agr` printed dropped or reset windows differently,
   figures might not be put back, and a reset might be noticed only when other figures grow
   old. No check detects such a change.
-- **Hosts that cannot start.** A caller has to pass `unstartable`, the hosts this machine
-  cannot start with the reason for each (on Windows, those that are only a batch file).
-  Without it such a host can be named as a target; the coordinator still refuses to start it.
+- **Hosts that cannot start.** Whether a host is installed is not checked, so a missing one
+  can be named as a target. `unstartable` excludes the hosts a caller lists in it, with a
+  reason for each; portula's own list for handoffs holds only the hosts that Windows would
+  run as a batch file. Without it such a host can be named too. The coordinator refuses to
+  start either kind.
 - **Back and forth.** The function does not apply `cooldown_seconds`. If two hosts' figures
   are wrong or old, a caller that acts on every answer could move between them repeatedly.
   Only the caller can bound that.

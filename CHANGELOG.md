@@ -103,7 +103,8 @@
   punctuation, capitals, and other `Ctrl` combinations after `Ctrl+]` leave the key
   mode on until `Esc` or a bound key. The org pane
   survives handoffs and closes with the session when the host exits without a handoff;
-  `portula handoff --release` alone leaves both open until then. Batons
+  after `portula handoff --release` the loop ends the host and closes both within seconds,
+  except with `portula attach --no-loop`, where they stay until the host exits. Batons
   record the new `zellij` launch mode (older stores are upgraded on their first write
   without losing rows), the session-start lock uses `LockFileEx` on Windows, and
   `portula tui` shows Zellij session states, `—` when Zellij is unavailable. On
