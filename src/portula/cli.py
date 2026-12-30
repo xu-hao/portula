@@ -561,6 +561,8 @@ def _format_config_text(config: Config) -> str:
             f"  cooldown_seconds = {config.coord.cooldown_seconds}",
             f"  handoff_grace_seconds = {config.coord.handoff_grace_seconds}",
             f"  handoff_terminate_seconds = {config.coord.handoff_terminate_seconds}",
+            f"  quota_stale_after_seconds = {config.coord.quota_stale_after_seconds}",
+            f"  quota_probe_timeout_seconds = {config.coord.quota_probe_timeout_seconds}",
         ]
     )
     return "\n".join(lines) + "\n"

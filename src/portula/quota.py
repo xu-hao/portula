@@ -1,11 +1,15 @@
-"""Evaluate quota snapshots from required coord companion agroute or a configured command."""
+"""Refresh and evaluate quota snapshots from agroute or a configured command."""
 
 from collections.abc import Mapping
+from contextlib import suppress
+from datetime import datetime
 import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
+import tempfile
 
 from .config import CoordConfig
 from .process import find_executable
@@ -20,6 +24,9 @@ from .validation import (
 
 USAGE_SNAPSHOT_FORMAT = "agroute-usage-snapshot-v1"
 DEFAULT_QUOTA_CMD: tuple[str, ...] = ("agr", "usage", "show", "--json")
+DEFAULT_PROBE_CMD: tuple[str, ...] = ("agr", "usage", "probe", "--json")
+_WINDOWS: tuple[str, ...] = ("session_5h", "weekly_7d")
+_PROBE_END_GRACE_SECONDS = 2.0
 
 
 def resolve_quota_cmd(
@@ -80,6 +87,14 @@ def _parse_window_used_pct(raw_window: object, *, field: str) -> float | None:
     if num < 0.0 or num > 100.0:
         raise PortulaError(f"quota: {field}.used_pct out of range [0, 100]: {used!r}")
     return num
+
+
+def _optional_utc(value: object) -> str | None:
+    """Normalize a time that only dates evidence; an unreadable one is an unknown one."""
+    try:
+        return parse_iso_utc(value)
+    except (PortulaError, OverflowError):
+        return None
 
 
 def parse_usage_snapshot(raw: object) -> dict[str, object]:
@@ -157,6 +172,24 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
             "effective_headroom_pct": effective_headroom,
         }
 
+        updated_at = _optional_utc(entry.get("updated_at"))
+        for window_name, used in zip(_WINDOWS, (s5_used, w7_used)):
+            window = entry[window_name]
+            observed_at = _optional_utc(window.get("measured_at")) or _optional_utc(
+                window.get("observed_at")
+            )
+            if used is not None:
+                observed_at = observed_at or updated_at
+            agents[lower_name][f"{window_name}_reset_at"] = _optional_utc(window.get("reset_at"))
+            agents[lower_name][f"{window_name}_observed_at"] = observed_at
+            status = window.get("status")
+            agents[lower_name][f"{window_name}_status"] = status if isinstance(status, str) else None
+        probe = entry.get("probe")
+        agents[lower_name]["updated_at"] = updated_at
+        agents[lower_name]["probe_attempted_at"] = (
+            _optional_utc(probe.get("attempted_at")) if isinstance(probe, dict) else None
+        )
+
     return {
         "format": USAGE_SNAPSHOT_FORMAT,
         "evaluated_at": evaluated_at,
@@ -200,6 +233,283 @@ def fetch_usage_snapshot(
         raise PortulaError(f"quota: invalid JSON from {argv[0]!r}: {exc}") from exc
 
     return parse_usage_snapshot(raw)
+
+
+def _window_reset_passed(info: Mapping[str, object], window: str, now_dt: datetime) -> bool:
+    reset_at = info[f"{window}_reset_at"]
+    return reset_at is not None and now_dt >= parse_iso_datetime(reset_at)
+
+
+def _keep_known_usage(
+    snapshot: Mapping[str, object], earlier: Mapping[str, object] | None, now_dt: datetime
+) -> None:
+    """Give a window that lost its percentage, but not its reset time, the one seen before.
+
+    agroute stops printing an old percentage after a failed probe. Within one window usage
+    only grows, so the earlier figure remains a lower bound until that window resets. A
+    window marked ``allowed`` is left unknown: a refusal that the provider lifts early looks
+    like that, and its old 100% would report a host with access as exhausted.
+    """
+    if earlier is None:
+        return
+    for host, info in snapshot["agents"].items():
+        before = earlier["agents"].get(host)
+        if before is None:
+            continue
+        for window in _WINDOWS:
+            used, reset_at = f"{window}_used_pct", f"{window}_reset_at"
+            if (
+                info[used] is None
+                and info[f"{window}_status"] != "allowed"
+                and info[reset_at] is not None
+                and info[reset_at] == before[reset_at]  # the same window, not its successor
+                and before[used] is not None
+                and not _window_reset_passed(info, window, now_dt)
+            ):
+                info[used] = before[used]
+                info[f"{window}_observed_at"] = before[f"{window}_observed_at"]
+        known = [info[f"{w}_used_pct"] for w in _WINDOWS if info[f"{w}_used_pct"] is not None]
+        info["effective_headroom_pct"] = round(100.0 - max(known), 6) if known else None
+
+
+def _outdated_evidence(
+    info: Mapping[str, object],
+    before: Mapping[str, object] | None,
+    *,
+    now_dt: datetime,
+    stale_after: float,
+) -> list[tuple[str, str | None, str | None]]:
+    """Why one host's evidence needs a probe, as ``(reason, window, reset_at)``.
+
+    *before* is the host in the caller's previous snapshot: ``agr usage show`` prints a
+    window that has reset as empty, so only an earlier read says when that happened.
+    """
+    if info["enabled"] is not True:  # agroute probes enabled hosts only
+        return []
+    outdated: list[tuple[str, str | None, str | None]] = []
+    dated: list[tuple[str | None, object]] = [
+        (window, info[f"{window}_observed_at"])
+        for window in _WINDOWS
+        if info[f"{window}_used_pct"] is not None
+    ]
+    has_figures = bool(dated)
+    if not has_figures:
+        if info["rate_limited"]:  # a refusal is evidence, without any percentage
+            dated = [(None, info["updated_at"])]
+        else:
+            outdated.append(("missing", None, None))
+    for window, observed_at in dated:
+        if observed_at is None:
+            outdated.append(("missing", window, None))
+        elif (now_dt - parse_iso_datetime(observed_at)).total_seconds() > stale_after:
+            outdated.append(("stale", window, None))
+    for window in _WINDOWS:
+        used = info[f"{window}_used_pct"]
+        reset_at = info[f"{window}_reset_at"]
+        observed_at = info[f"{window}_observed_at"]
+        blank = used is None and reset_at is None and observed_at is None
+        if blank and before is not None:
+            reset_at = before[f"{window}_reset_at"]
+        if reset_at is not None and now_dt >= parse_iso_datetime(reset_at):
+            outdated.append(("window_reset", window, reset_at))
+        # A dated window with no figure and no reset time is one the provider reports empty.
+        elif has_figures and used is None and (blank or info[f"{window}_reset_at"] is not None):
+            outdated.append(("missing", window, None))
+    return outdated
+
+
+def _already_attempted(
+    info: Mapping[str, object],
+    reset_at: str | None,
+    *,
+    last_probe_at: str | None,
+    now_dt: datetime,
+    stale_after: float,
+) -> bool:
+    """Whether a probe within one staleness bound already tried to replace this evidence."""
+    attempts = [
+        attempt
+        for attempt in (
+            parse_iso_datetime(value)
+            for value in (info["probe_attempted_at"], last_probe_at)
+            if value is not None
+        )
+        if attempt <= now_dt
+    ]
+    if not attempts or (now_dt - max(attempts)).total_seconds() >= stale_after:
+        return False
+    # A window that reset after the attempt has news that the attempt could not report.
+    return reset_at is None or max(attempts) >= parse_iso_datetime(reset_at)
+
+
+def _end_probe(proc: subprocess.Popen) -> None:
+    """Ask agr to end what it started, then kill what is left of its process group."""
+    proc.terminate()
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=_PROBE_END_GRACE_SECONDS)
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        proc.kill()
+    else:
+        with suppress(ProcessLookupError, PermissionError):
+            killpg(proc.pid, signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=_PROBE_END_GRACE_SECONDS)
+
+
+def _run_probe(
+    argv: list[str], *, cwd: Path | None, env: Mapping[str, str], timeout: float
+) -> tuple[str, str] | None:
+    """Run the probe away from the terminal; return ``None``, or why it did not succeed."""
+    # A file, not a pipe: what the probe leaves behind cannot keep this call waiting.
+    with tempfile.TemporaryFile() as errors:
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return "probe_failed", f"quota: failed to execute {argv[0]!r}: {exc}"
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "probe_timeout", f"quota: command {argv[0]!r} timed out after {timeout:g}s"
+        finally:
+            if proc.returncode is None:  # timed out, or the caller was interrupted
+                _end_probe(proc)
+        if code == 0:
+            return None
+        errors.seek(0)
+        detail = errors.read()[-2000:].decode("utf-8", "replace").strip() or "no error output"
+        return "probe_failed", f"quota: command {argv[0]!r} failed (exit {code}): {detail}"
+
+
+def refresh_usage_snapshot(
+    coord: CoordConfig,
+    *,
+    config_dir: Path | None = None,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    now: str | None = None,
+    last_probe_at: str | None = None,
+    previous: Mapping[str, object] | None = None,
+    snapshot_timeout: float = 30.0,
+) -> dict[str, object]:
+    """Return ``{"snapshot": ..., "refresh": ...}``, probing first when evidence is outdated.
+
+    ``snapshot`` is ``None`` only when there is no snapshot source: ``[coord].quota_cmd`` is
+    ``[]``, or it is unset and ``agr`` is absent. An optional probe that is unavailable is
+    reported in ``refresh``, never raised. A snapshot command that fails raises
+    ``PortulaError``, as in :func:`fetch_usage_snapshot`.
+
+    ``refresh`` holds ``outcome`` (``fresh``, ``refreshed`` or ``skipped``), ``reason`` and
+    ``detail`` for a skip, the ``triggers`` found, and ``attempted_at`` when this call ran the
+    probe. Pass that time back as ``last_probe_at``, so that a probe that could not record
+    its own attempt is not repeated at once.
+
+    Pass the ``snapshot`` of the last result back as ``previous``. ``agr`` erases the reset
+    time of a window that has reset, and the percentage of an old window after a failed
+    probe; *previous* dates the first and, for the same unexpired window not marked
+    ``allowed``, restores the second.
+
+    At most one probe runs, for ``coord.quota_probe_timeout_seconds`` plus a short time to
+    end it, between at most two snapshot reads of ``snapshot_timeout`` each.
+    """
+    now_iso = utc_now(now)
+    now_dt = parse_iso_datetime(now_iso)
+    env_map = os.environ if env is None else env
+    remembered = (
+        None if last_probe_at is None else parse_iso_utc(last_probe_at, field="last_probe_at")
+    )
+    if previous is not None and not isinstance(previous.get("agents"), dict):
+        raise PortulaError("quota: invalid previous usage snapshot")
+    triggers: list[dict[str, object]] = []
+
+    def result(
+        snapshot: dict[str, object] | None,
+        outcome: str,
+        reason: str | None = None,
+        detail: str | None = None,
+        attempted_at: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "snapshot": snapshot,
+            "refresh": {
+                "outcome": outcome,
+                "reason": reason,
+                "detail": detail,
+                "triggers": triggers,
+                "attempted_at": attempted_at,
+            },
+        }
+
+    if not coord.quota_cmd:
+        try:
+            agr = resolve_quota_cmd(coord, env=env_map)[0]  # the probe runs the same program
+        except PortulaError as exc:
+            missing = "agr_not_found" if coord.quota_cmd is None else "quota_disabled"
+            return result(None, "skipped", missing, str(exc))
+
+    def read(earlier: Mapping[str, object] | None) -> dict[str, object]:
+        fetched = fetch_usage_snapshot(
+            coord, config_dir=config_dir, cwd=cwd, env=env_map, timeout=snapshot_timeout
+        )
+        _keep_known_usage(fetched, earlier, now_dt)
+        return fetched
+
+    snapshot = read(previous)
+    stale_after = float(coord.quota_stale_after_seconds)
+    due = False
+    for host, info in snapshot["agents"].items():
+        before = None if previous is None else previous["agents"].get(host)
+        for reason, window, reset_at in _outdated_evidence(
+            info, before, now_dt=now_dt, stale_after=stale_after
+        ):
+            triggers.append({"host": host, "reason": reason, "window": window})
+            due = due or not _already_attempted(
+                info,
+                reset_at,
+                last_probe_at=remembered,
+                now_dt=now_dt,
+                stale_after=stale_after,
+            )
+
+    if coord.quota_cmd is not None:
+        return result(
+            snapshot,
+            "skipped",
+            "custom_quota_cmd",
+            "quota: [coord].quota_cmd is configured, so portula does not probe",
+        )
+    if not triggers:
+        return result(snapshot, "fresh")
+    if not due:
+        return result(
+            snapshot,
+            "skipped",
+            "recently_attempted",
+            f"quota: already probed within the last {stale_after:g}s",
+        )
+
+    failure = _run_probe(
+        [agr, *DEFAULT_PROBE_CMD[1:]],
+        cwd=cwd,
+        env=env_map,
+        timeout=float(coord.quota_probe_timeout_seconds),
+    )
+    # Read again even after a failure: agroute keeps what the probe reached before it.
+    try:
+        snapshot = read(snapshot)
+    except PortulaError as exc:
+        failure = failure or ("snapshot_reread_failed", str(exc))
+    if failure is not None:
+        return result(snapshot, "skipped", *failure, attempted_at=now_iso)
+    return result(snapshot, "refreshed", attempted_at=now_iso)
 
 
 def _priority_rank(host: str, host_priority: tuple[str, ...]) -> int:
@@ -381,6 +691,96 @@ def evaluate_handoff(
     }
 
 
+def evaluate_hard_exhaustion(
+    snapshot: Mapping[str, object],
+    *,
+    active_host: str,
+    coord: CoordConfig,
+    now: str | None = None,
+) -> dict[str, object]:
+    """Report whether the active host has nothing left, and which hosts could take over.
+
+    The active host is exhausted when a ``session_5h`` or ``weekly_7d`` window that has not
+    reset is at 100%, or when it is rate-limited. Unknown usage is never exhaustion.
+    ``eligible_targets`` follow ``host_priority``; ``recommended_target`` is the first of
+    them when the active host is exhausted, else ``None``. Cooldown is not applied.
+    """
+    norm_active = normalize_host(active_host, field="active_host")
+    now_iso = utc_now(now)
+    now_dt = parse_iso_datetime(now_iso)
+    agents = snapshot.get("agents")
+    if not isinstance(agents, dict):
+        raise PortulaError("quota: invalid parsed usage snapshot")
+
+    reasons: list[dict[str, object]] = []
+    hosts_report: dict[str, dict[str, object]] = {}
+    targets: list[str] = []
+    for host in HOSTS:
+        info = agents.get(host)
+        headroom: float | None = None
+        refusals: list[str] = []
+        if info is None:
+            refusals.append("missing from usage snapshot")
+        else:
+            current = {
+                window: info[f"{window}_used_pct"]
+                for window in _WINDOWS
+                if info[f"{window}_used_pct"] is not None
+                and not _window_reset_passed(info, window, now_dt)
+            }
+            if current:
+                headroom = round(100.0 - max(current.values()), 6)
+            if host == norm_active:
+                reasons = [
+                    {
+                        "code": f"{window}_exhausted",
+                        "window": window,
+                        "used_pct": used,
+                        "reset_at": info[f"{window}_reset_at"],
+                    }
+                    for window, used in current.items()
+                    if used >= 100.0
+                ]
+                if info["rate_limited"]:
+                    reasons.append(
+                        {"code": "rate_limited", "cooldown_until": info["cooldown_until"]}
+                    )
+                refusals = [str(reason["code"]) for reason in reasons]
+            else:
+                refusals = _hard_availability_reasons(info)
+                if headroom is None:
+                    refusals.append("unknown headroom (no current session_5h or weekly_7d usage)")
+                elif headroom <= 0.0:  # also with min_target_headroom_pct = 0
+                    refusals.append("effective headroom 0%")
+                elif headroom < coord.min_target_headroom_pct:
+                    refusals.append(
+                        f"effective headroom {headroom:g}% < min_target_headroom_pct "
+                        f"{coord.min_target_headroom_pct:g}%"
+                    )
+                if not refusals:
+                    targets.append(host)
+        hosts_report[host] = {
+            "present": info is not None,
+            "active": host == norm_active,
+            "eligible_as_failover_target": host in targets,
+            "effective_headroom_pct": headroom,
+            "reasons": refusals,
+        }
+
+    targets.sort(key=lambda host: _priority_rank(host, coord.host_priority))
+    return {
+        "evaluated_at": now_iso,
+        "snapshot_evaluated_at": snapshot.get("evaluated_at"),
+        "active_host": norm_active,
+        "exhausted": bool(reasons),
+        "reasons": reasons,
+        "min_target_headroom_pct": coord.min_target_headroom_pct,
+        "eligible_targets": targets,
+        "recommended_target": targets[0] if reasons and targets else None,
+        "hosts": hosts_report,
+    }
+
+
 def select_initial_host(
     snapshot: Mapping[str, object],
     *,
@@ -439,11 +839,14 @@ def select_initial_host(
 
 
 __all__ = [
+    "DEFAULT_PROBE_CMD",
     "DEFAULT_QUOTA_CMD",
     "USAGE_SNAPSHOT_FORMAT",
     "evaluate_handoff",
+    "evaluate_hard_exhaustion",
     "fetch_usage_snapshot",
     "parse_usage_snapshot",
+    "refresh_usage_snapshot",
     "resolve_quota_cmd",
     "select_initial_host",
 ]

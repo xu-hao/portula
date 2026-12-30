@@ -24,8 +24,13 @@ _COORD_KEYS = frozenset(
         "cooldown_seconds",
         "handoff_grace_seconds",
         "handoff_terminate_seconds",
+        "quota_stale_after_seconds",
+        "quota_probe_timeout_seconds",
     }
 )
+_MAX_QUOTA_SECONDS = 86400
+DEFAULT_QUOTA_STALE_AFTER_SECONDS = 600
+DEFAULT_QUOTA_PROBE_TIMEOUT_SECONDS = 60
 DEFAULT_HOST_PRIORITY: tuple[str, ...] = ("agy", "claude", "codex")
 # How long a host whose baton has moved may go on before `portula coord` asks it to leave, and how
 # long it then has to leave before it is killed. Both are bounded, so that a switch always ends.
@@ -37,7 +42,7 @@ MIN_HANDOFF_TERMINATE_SECONDS = 0.1
 
 @dataclass(frozen=True)
 class CoordConfig:
-    """Coordinator launcher and automatic low-credit handoff settings."""
+    """Coordinator launcher, automatic low-credit handoff and quota refresh settings."""
 
     quota_cmd: tuple[str, ...] | None = None
     host_priority: tuple[str, ...] = DEFAULT_HOST_PRIORITY
@@ -46,6 +51,8 @@ class CoordConfig:
     cooldown_seconds: int | float = 1800
     handoff_grace_seconds: float = DEFAULT_HANDOFF_GRACE_SECONDS
     handoff_terminate_seconds: float = DEFAULT_HANDOFF_TERMINATE_SECONDS
+    quota_stale_after_seconds: int | float = DEFAULT_QUOTA_STALE_AFTER_SECONDS
+    quota_probe_timeout_seconds: int | float = DEFAULT_QUOTA_PROBE_TIMEOUT_SECONDS
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -56,6 +63,8 @@ class CoordConfig:
             "cooldown_seconds": self.cooldown_seconds,
             "handoff_grace_seconds": self.handoff_grace_seconds,
             "handoff_terminate_seconds": self.handoff_terminate_seconds,
+            "quota_stale_after_seconds": self.quota_stale_after_seconds,
+            "quota_probe_timeout_seconds": self.quota_probe_timeout_seconds,
         }
 
 
@@ -103,6 +112,18 @@ def _parse_seconds(value: object, *, key: str, path: Path, low: float) -> float:
             f"{MAX_HANDOFF_SECONDS:g} (got {value!r})"
         )
     return float(value)
+def _parse_quota_seconds(value: object, *, key: str, path: Path) -> int | float:
+    """A positive, finite wait: zero would probe on every call, and an unbounded one would hang."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0 < value <= _MAX_QUOTA_SECONDS
+    ):
+        raise PortulaError(
+            f"config: coord.{key} in {path} must be a number of seconds above 0 "
+            f"and at most {_MAX_QUOTA_SECONDS} (got {value!r})"
+        )
+    return value
 
 
 def _parse_coord(raw: object, path: Path) -> CoordConfig:
@@ -178,6 +199,11 @@ def _parse_coord(raw: object, path: Path) -> CoordConfig:
         if "handoff_terminate_seconds" in raw
         else DEFAULT_HANDOFF_TERMINATE_SECONDS
     )
+    refresh_seconds = {
+        key: _parse_quota_seconds(raw[key], key=key, path=path)
+        for key in ("quota_stale_after_seconds", "quota_probe_timeout_seconds")
+        if key in raw
+    }
 
     return CoordConfig(
         quota_cmd=quota_cmd,
@@ -187,6 +213,7 @@ def _parse_coord(raw: object, path: Path) -> CoordConfig:
         cooldown_seconds=cooldown_seconds,
         handoff_grace_seconds=handoff_grace_seconds,
         handoff_terminate_seconds=handoff_terminate_seconds,
+        **refresh_seconds,
     )
 
 
