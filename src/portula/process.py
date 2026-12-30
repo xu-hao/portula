@@ -5,6 +5,7 @@ import ctypes
 import ntpath
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any, Literal
@@ -403,6 +404,21 @@ def resolve_win_executable(
             except OSError:
                 continue
     return None
+
+
+def find_executable(
+    command: str, *, path: str | None, platform: str | None = None,
+    is_file: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Find *command* on *path* as this platform runs it.
+
+    ``shutil.which`` searches the current directory before PATH on Windows, so a program
+    committed to the repository a coordinator works in would run in place of the real one.
+    There the search is ``resolve_win_executable``'s, which never looks in the current directory.
+    """
+    if (sys.platform if platform is None else platform) == "win32":
+        return resolve_win_executable(command, path=path, is_file=is_file)
+    return shutil.which(command, path=path)
 
 
 def quote_win_cmdline(argv: Sequence[str]) -> str:

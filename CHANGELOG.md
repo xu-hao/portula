@@ -39,6 +39,25 @@
 
 ### Added
 
+- Add `ZellijBackend`, the native Windows multiplexer, behind `MuxBackend`. On
+  `win32`, `portula coord` and `portula attach` require native `zellij.exe >= 0.44.0`
+  on `PATH` and fail with an actionable error before creating any state when it is
+  missing or outdated, or is exactly 0.46.0, whose floating setup screen cannot be
+  turned off; there is no tmux, WSL, or foreground fallback. Each baton gets
+  an isolated session with its own `config.kdl`, `layout.kdl`, and launch record under
+  `<state-root>/zellij/`, a private `ZELLIJ_SOCKET_DIR`, no session serialization, a
+  live tab title, and the same keys as tmux: `Ctrl+] d` detaches, `Ctrl+] o` toggles
+  the org chart in a right-hand split pane (never floating, never duplicated),
+  and `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus. The org pane
+  survives handoffs and closes with the session on permanent exit or release. Batons
+  record the new `zellij` launch mode (older stores are upgraded on their first write
+  without losing rows), the session-start lock uses `LockFileEx` on Windows, and
+  `portula tui` shows Zellij session states, `—` when Zellij is unavailable. On
+  Windows, host programs, `agr`, and `howhard` are found on `PATH` only, never in the
+  current folder, so a program committed to a repository cannot run in their place.
+  Linux and macOS tmux behavior and JSON output are unchanged. See
+  `docs/mux-backend.md` (#65).
+
 - Add injectable, stdlib-only Win32 process inspection with nonblocking liveness,
   Toolhelp ancestry verified by process creation times, executable image lookup,
   bounded PEB command-line reads and Windows argument parsing, process-based launch

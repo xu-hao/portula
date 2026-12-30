@@ -5,10 +5,10 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 import subprocess
 
 from .config import CoordConfig
+from .process import find_executable
 from .validation import (
     HOSTS,
     PortulaError,
@@ -49,14 +49,14 @@ def resolve_quota_cmd(
             if not candidate.exists():
                 raise PortulaError(f"quota: configured quota_cmd executable not found: {exe}")
             return [str(candidate), *coord.quota_cmd[1:]]
-        resolved = shutil.which(exe, path=path_str)
+        resolved = find_executable(exe, path=path_str)
         if resolved is None:
             raise PortulaError(
                 f"quota: configured quota_cmd executable {exe!r} was not found on PATH"
             )
         return [resolved, *coord.quota_cmd[1:]]
 
-    agr_path = shutil.which(DEFAULT_QUOTA_CMD[0], path=path_str)
+    agr_path = find_executable(DEFAULT_QUOTA_CMD[0], path=path_str)
     if agr_path is None:
         raise PortulaError(
             "quota: 'agr' was not found on PATH and [coord].quota_cmd is not configured; "

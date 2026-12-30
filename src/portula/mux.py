@@ -1,16 +1,17 @@
-"""Terminal multiplexer boundary and the isolated POSIX tmux implementation.
+"""Terminal multiplexer boundary: isolated tmux on POSIX, isolated Zellij on native Windows.
 
-The backend owns tmux discovery, session identity and lifecycle, and terminal attachment.
+A backend owns multiplexer discovery, session identity and lifecycle, and terminal attachment.
 The coordinator owns baton state and the environment snapshot passed to its pane.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -18,10 +19,13 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Literal, Protocol, TypeVar
+import tempfile
+import time
+from typing import Any, Literal, Protocol, TextIO, TypeVar
 
-from .files import atomic_write
-from .process import process_argv, runs_baton
+from . import win32
+from .files import atomic_write, refuse_symlink
+from .process import process_argv, resolve_win_executable, runs_baton
 from .validation import PortulaError, normalize_baton_name
 
 MuxState = Literal["absent", "alive", "dead", "unknown"]
@@ -62,11 +66,16 @@ class MuxBackend(Protocol[TargetT]):
         self, *, state_root: Path, name: str, env: Mapping[str, str], action: str
     ) -> TargetT: ...
 
+    name: str
+    """The multiplexer's name, which is also the launch mode recorded on its batons."""
+
     def probe(self, target: TargetT, *, env: Mapping[str, str]) -> MuxProbe: ...
 
-    def list(
+    def list_states(
         self, state_root: Path, names: Sequence[str], *, env: Mapping[str, str]
-    ) -> dict[str, MuxProbe]: ...
+    ) -> dict[str, MuxProbe]:
+        """Batch-observe *names* for a read-only view; never raises when the multiplexer is missing."""
+        ...
 
     def start(
         self, target: TargetT, *, command: Sequence[str], cwd: Path,
@@ -77,6 +86,10 @@ class MuxBackend(Protocol[TargetT]):
 
     def attach_plan(self, target: TargetT) -> list[str]: ...
 
+    def attach_command(self, target: TargetT) -> str:
+        """Return the attach plan as one line the user's shell can run."""
+        ...
+
     def attach(self, target: TargetT, *, env: Mapping[str, str], action: str) -> int: ...
 
     def update_status(
@@ -84,6 +97,14 @@ class MuxBackend(Protocol[TargetT]):
     ) -> None: ...
 
     def stop(self, target: TargetT, *, env: Mapping[str, str]) -> bool: ...
+
+    def socket_label(self, state_root: Path) -> str:
+        """Return where *state_root*'s private sessions live, for display."""
+        ...
+
+    def session_label(self, state_root: Path, name: str) -> str:
+        """Return the session name baton *name* gets under *state_root*, for display."""
+        ...
 
 
 TMUX_CONF_NAME = "tmux.conf"
@@ -495,6 +516,8 @@ class TmuxBackend(MuxBackend[TmuxTarget]):
                        env: Mapping[str, str], action: str) -> TmuxTarget:
         return resolve_tmux_target(state_root=state_root, name=name, env=env, action=action)
 
+    name = "tmux"
+
     def probe(self, target: TmuxTarget, *, env: Mapping[str, str]) -> MuxProbe:
         found = _find_session(target, env=env)
         if found is None:
@@ -508,8 +531,8 @@ class TmuxBackend(MuxBackend[TmuxTarget]):
             )
         return MuxProbe("dead" if found.dead else "alive", found)
 
-    def list(self, state_root: Path, names: Sequence[str], *,
-             env: Mapping[str, str]) -> dict[str, MuxProbe]:
+    def list_states(self, state_root: Path, names: Sequence[str], *,
+                    env: Mapping[str, str]) -> dict[str, MuxProbe]:
         return {
             name: MuxProbe("unknown" if state == "—" else state)
             for name, state in tmux_session_states(state_root, names, env=env).items()
@@ -534,6 +557,9 @@ class TmuxBackend(MuxBackend[TmuxTarget]):
     def attach_plan(self, target: TmuxTarget) -> list[str]:
         return target.attach_argv()
 
+    def attach_command(self, target: TmuxTarget) -> str:
+        return shlex.join(target.attach_argv())
+
     def attach(self, target: TmuxTarget, *, env: Mapping[str, str], action: str) -> int:
         return tmux_attach(target, env=env, action=action)
 
@@ -551,5 +577,847 @@ class TmuxBackend(MuxBackend[TmuxTarget]):
     def session_name(self, name: str) -> str:
         return tmux_session_name(name)
 
+    def socket_label(self, state_root: Path) -> str:
+        return tmux_socket_name(state_root)
+
+    def session_label(self, state_root: Path, name: str) -> str:
+        return tmux_session_name(name)
+
+    # The name this method had before it stopped shadowing the builtin; kept for callers.
+    list = list_states
+
 
 TMUX_BACKEND = TmuxBackend()
+
+
+# ---------------------------------------------------------------------------
+# Zellij: the native Windows multiplexer
+# ---------------------------------------------------------------------------
+
+ZELLIJ_MIN_VERSION = (0, 44, 0)
+ZELLIJ_DIR_NAME = "zellij"
+ZELLIJ_SOCKET_DIR_NAME = "sock"
+ZELLIJ_CONFIG_NAME = "config.kdl"
+ZELLIJ_LAYOUT_NAME = "layout.kdl"
+ZELLIJ_LAUNCH_NAME = "launch.json"
+ZELLIJ_LAUNCH_FORMAT = "portula-zellij-launch-v1"
+ZELLIJ_ORG_COMMAND = "_org-pane"
+ZELLIJ_KEY_HINTS = STATUS_RIGHT.strip()
+ZELLIJ_READY_TIMEOUT = 15.0
+ZELLIJ_STOP_TIMEOUT = 10.0
+_ZELLIJ_POLL = 0.1
+_ZELLIJ_COMMAND_TIMEOUT = 30.0
+_ZELLIJ_SESSION_STEM = 24
+_ZELLIJ_LOG_PREFIX = ".start."
+_ZELLIJ_LOG_SUFFIX = ".log"
+_ZELLIJ_LOG_TAIL_BYTES = 4096
+# 0.46.0 shows a floating setup screen that no option turns off; 0.46.1 added the option.
+ZELLIJ_REFUSED_VERSIONS = ((0, 46, 0),)
+# After the prefix these leave the key mode without doing anything, as an unbound key does in tmux.
+_ZELLIJ_UNBOUND_KEYS = (
+    *(char for char in "abcdefghijklmnopqrstuvwxyz0123456789" if char not in "do"),
+    "Enter", "Space", "Tab", "Backspace", "Up", "Down",
+)
+_ZELLIJ_LAUNCH_MAX_BYTES = 4096
+# What Zellij sets in a pane or reads to choose a session, a socket folder, or a configuration.
+ZELLIJ_SELECTOR_ENV: tuple[str, ...] = (
+    "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "ZELLIJ_SOCKET_DIR",
+    "ZELLIJ_CONFIG_DIR", "ZELLIJ_CONFIG_FILE",
+)
+_ZELLIJ_VERSION_RE = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ZELLIJ_COMMANDS = ("attach", "list-sessions", "kill-session", "delete-session")
+_ZELLIJ_REQUIREMENT = "zellij.exe >= " + ".".join(map(str, ZELLIJ_MIN_VERSION))
+
+
+class MuxRunner(Protocol):
+    """Run one multiplexer command; without *capture* it inherits the terminal.
+
+    With *output_dir* the command may leave a server running: it gets no pipe and nothing of
+    the caller's, only the null device and a temporary file in that folder for its output.
+    """
+
+    def __call__(
+        self, argv: Sequence[str], *, env: Mapping[str, str], capture: bool = True,
+        timeout: float | None = _ZELLIJ_COMMAND_TIMEOUT, output_dir: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]: ...
+
+
+def _log_tail(log: Any) -> str:
+    """Return the end of what a command wrote to its output file."""
+    size = log.seek(0, os.SEEK_END)
+    log.seek(max(0, size - _ZELLIJ_LOG_TAIL_BYTES))
+    return log.read().decode("utf-8", errors="replace")
+
+
+def _run_without_pipes(
+    argv: Sequence[str], *, env: Mapping[str, str], timeout: float | None, output_dir: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run a command whose server may outlive it and keep its standard handles open.
+
+    Zellij 0.44.0 to 0.45.1 on Windows start the session's server with the client's own
+    handles. A pipe would then stay open as long as the session lives, and reading it to its
+    end would wait that long. A file has no end to wait for: this returns when the client exits.
+    """
+    try:
+        fd, name = tempfile.mkstemp(prefix=_ZELLIJ_LOG_PREFIX, suffix=_ZELLIJ_LOG_SUFFIX, dir=output_dir)
+    except OSError as exc:
+        raise PortulaError(f"zellij: cannot create an output file in {output_dir}: {exc}") from exc
+    try:
+        with os.fdopen(fd, "w+b") as log:
+            try:
+                proc = subprocess.run(
+                    list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                    timeout=timeout, check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise subprocess.TimeoutExpired(exc.cmd, exc.timeout, stderr=_log_tail(log)) from None
+            return subprocess.CompletedProcess(list(argv), proc.returncode, "", _log_tail(log))
+    finally:
+        # A server that still holds the file keeps Windows from removing it; stop removes it then.
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+
+
+def _subprocess_runner(
+    argv: Sequence[str], *, env: Mapping[str, str], capture: bool = True,
+    timeout: float | None = _ZELLIJ_COMMAND_TIMEOUT, output_dir: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if output_dir is not None:
+        return _run_without_pipes(argv, env=env, timeout=timeout, output_dir=output_dir)
+    if not capture:
+        return subprocess.run(list(argv), env=dict(env), timeout=timeout, check=False)
+    return subprocess.run(
+        list(argv), env=dict(env), capture_output=True, text=True, encoding="utf-8",
+        errors="replace", stdin=subprocess.DEVNULL, timeout=timeout, check=False,
+    )
+
+
+def _state_root_text(state_root: Path) -> str:
+    return str(Path(state_root).resolve())
+
+
+def zellij_session_name(state_root: Path, name: str) -> str:
+    """Return the session name for baton *name* under *state_root*.
+
+    The name ends in a hash of both, so it is the same on every call, differs between state
+    roots even where Zellij's sessions are visible to the whole user account, and cannot be
+    another baton's name or a prefix of one.
+    """
+    norm = normalize_baton_name(name)
+    stem = _SESSION_UNSAFE_RE.sub("_", norm)[:_ZELLIJ_SESSION_STEM]
+    digest = hashlib.sha256(f"{_state_root_text(state_root)}\0{norm}".encode("utf-8")).hexdigest()[:12]
+    return f"portula-{stem}-{digest}"
+
+
+@dataclass(frozen=True)
+class ZellijTarget(MuxTarget):
+    """Resolved Zellij executable, private folders, and session for one baton."""
+
+    executable: str
+    state_root: Path
+    session: str
+
+    @property
+    def socket_dir(self) -> Path:
+        return self.state_root / ZELLIJ_DIR_NAME / ZELLIJ_SOCKET_DIR_NAME
+
+    @property
+    def config_dir(self) -> Path:
+        return self.state_root / ZELLIJ_DIR_NAME / self.session
+
+    @property
+    def config_path(self) -> Path:
+        return self.config_dir / ZELLIJ_CONFIG_NAME
+
+    @property
+    def layout_path(self) -> Path:
+        return self.config_dir / ZELLIJ_LAYOUT_NAME
+
+    @property
+    def launch_path(self) -> Path:
+        return self.config_dir / ZELLIJ_LAUNCH_NAME
+
+    @property
+    def coordinator_title(self) -> str:
+        return f"portula-coord:{self.session}"
+
+    @property
+    def org_title(self) -> str:
+        return f"portula-org:{self.session}"
+
+    def base_argv(self) -> list[str]:
+        return [self.executable, "--config-dir", str(self.config_dir), "--config", str(self.config_path)]
+
+    def attach_argv(self) -> list[str]:
+        return [*self.base_argv(), "attach", self.session]
+
+    def launch_record(self) -> dict[str, str]:
+        """Return what binds this state root's files to the session they started."""
+        root = _state_root_text(self.state_root)
+        binding = hashlib.sha256(f"{root}\0{self.name}\0{self.session}".encode("utf-8")).hexdigest()
+        return {
+            "format": ZELLIJ_LAUNCH_FORMAT,
+            "baton": _session_tag(self.name),
+            "session": self.session,
+            "state_root": root,
+            "binding": binding,
+        }
+
+    def to_dict(self, *, started: bool | None = None) -> dict[str, object]:
+        """Describe the target as the ``mux`` object of the CLI's JSON."""
+        info: dict[str, object] = {
+            "backend": "zellij",
+            "session": self.session,
+            "socket_dir": str(self.socket_dir),
+            "config_dir": str(self.config_dir),
+            "config_path": str(self.config_path),
+            "layout_path": str(self.layout_path),
+            "attach_argv": self.attach_argv(),
+            "attach_command": powershell_attach_command(self),
+        }
+        if started is not None:
+            info["started"] = started
+        return info
+
+
+def zellij_env(env: Mapping[str, str], socket_dir: Path) -> dict[str, str]:
+    """Return *env* with inherited Zellij selectors replaced by the private socket folder."""
+    kept = {k: v for k, v in env.items() if k.upper() not in ZELLIJ_SELECTOR_ENV}
+    kept["ZELLIJ_SOCKET_DIR"] = str(socket_dir)
+    return kept
+
+
+def _powershell_quote(value: str) -> str:
+    """Quote *value* as a PowerShell literal string, in which only ``'`` is special."""
+    for quote in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):  # PowerShell ends a string at each
+        value = value.replace(quote, quote * 2)
+    return f"'{value}'"
+
+
+def powershell_attach_command(target: ZellijTarget) -> str:
+    """Return one PowerShell line that attaches to *target* whatever Zellij variables are set."""
+    clear = [f"$env:{name} = $null" for name in ZELLIJ_SELECTOR_ENV if name != "ZELLIJ_SOCKET_DIR"]
+    socket = f"$env:ZELLIJ_SOCKET_DIR = {_powershell_quote(str(target.socket_dir))}"
+    call = "& " + " ".join(_powershell_quote(arg) for arg in target.attach_argv())
+    return "; ".join([*clear, socket, call])
+
+
+def _kdl(value: str) -> str:
+    """Quote *value* as a KDL string (Windows paths are full of backslashes)."""
+    escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    out: list[str] = []
+    for char in value:
+        if char in escapes:
+            out.append(escapes[char])
+        elif 0xD800 <= ord(char) <= 0xDFFF:
+            raise PortulaError(f"zellij: cannot write {value!r} to a configuration file")
+        elif not char.isprintable():
+            out.append(f"\\u{{{ord(char):x}}}")
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+def zellij_org_argv(target: ZellijTarget, *, python: str | None = None) -> list[str]:
+    """Return the command of the org-chart pane, which toggles itself (see ``org_pane``)."""
+    return [
+        python or sys.executable, "-P", "-m", "portula", ZELLIJ_ORG_COMMAND,
+        "--state-dir", _state_root_text(target.state_root), "--mux-session", target.session,
+    ]
+
+
+def zellij_config_text(target: ZellijTarget, *, python: str | None = None) -> str:
+    """Return the session's whole configuration: no saved sessions and only portula's keys.
+
+    Zellij has no prefix key, so the session stays in its ``locked`` mode, where every key but
+    ``Ctrl+]`` reaches the pane, and ``Ctrl+]`` enters a mode holding portula's keys for one key.
+    ``Ctrl+]`` is bound twice: as the key a terminal with the kitty keyboard protocol reports,
+    and as the byte 0x1d every other terminal sends. Zellij has no binding for "any other key",
+    so letters, digits, and the common named keys are bound to leave the mode.
+    The org chart opens as a tiled pane to the right, never as a floating one.
+    """
+    org = " ".join(_kdl(arg) for arg in zellij_org_argv(target, python=python))
+    unbound = " ".join(_kdl(key) for key in _ZELLIJ_UNBOUND_KEYS)
+    return f"""\
+// Generated by `portula coord`; rewritten on every launch. Edits are overwritten.
+// Applies only to the isolated session {target.session}, never your own Zellij.
+session_serialization false
+default_mode "locked"
+pane_frames false
+simplified_ui true
+show_startup_tips false
+show_release_notes false
+show_setup_screen false
+mouse_mode true
+on_force_close "detach"
+keybinds clear-defaults=true {{
+    locked {{
+        bind "Ctrl ]" {{ SwitchToMode "tmux"; }}
+        bind "\\u{{1d}}" {{ SwitchToMode "tmux"; }}
+    }}
+    tmux {{
+        bind "Ctrl ]" {{ Write 29; SwitchToMode "locked"; }}
+        bind "\\u{{1d}}" {{ Write 29; SwitchToMode "locked"; }}
+        bind {unbound} {{ SwitchToMode "locked"; }}
+        bind "Esc" {{ SwitchToMode "locked"; }}
+        bind "d" {{ SwitchToMode "locked"; Detach; }}
+        bind "Left" {{ MoveFocus "Left"; SwitchToMode "locked"; }}
+        bind "Right" {{ MoveFocus "Right"; SwitchToMode "locked"; }}
+        bind ";" {{ FocusPreviousPane; SwitchToMode "locked"; }}
+        bind "o" {{
+            SwitchToMode "locked"
+            Run {org} {{
+                direction "Right"
+                close_on_exit true
+                name {_kdl(target.org_title)}
+            }}
+        }}
+    }}
+}}
+"""
+
+
+def zellij_layout_text(target: ZellijTarget, *, command: Sequence[str], cwd: Path) -> str:
+    """Return the layout: a one-line tab bar for the status and the coordinator's pane."""
+    if not command:
+        raise PortulaError("zellij: the coordinator pane needs a command")
+    args = f"\n            args {' '.join(_kdl(arg) for arg in command[1:])}" if len(command) > 1 else ""
+    return f"""\
+// Generated by `portula coord`; rewritten on every launch. Edits are overwritten.
+layout {{
+    tab name="portula coord" focus=true {{
+        pane size=1 borderless=true {{
+            plugin location="zellij:tab-bar"
+        }}
+        pane command={_kdl(command[0])} name={_kdl(target.coordinator_title)} cwd={_kdl(str(cwd))} focus=true close_on_exit=true {{{args}
+        }}
+    }}
+}}
+"""
+
+
+def zellij_status_text(body: str, *, note: str | None = None) -> str:
+    """Return the tab title: the baton's status, an optional note, and the key hints."""
+    text = f"{body} · {note}" if note is not None else body
+    printable = "".join(char if char.isprintable() else "?" for char in text)
+    return f"[portula coord] {printable} · {ZELLIJ_KEY_HINTS}"
+
+
+def _is_terminal(pane: Mapping[str, object]) -> bool:
+    return pane.get("is_plugin") is not True
+
+
+# A pane is told by the exact name portula gave it. Its command is never read: that holds the
+# host's prompt and the repository's path, which may contain any text, these names included.
+def _is_org_pane(pane: Mapping[str, object], target: ZellijTarget) -> bool:
+    return _is_terminal(pane) and pane.get("title") == target.org_title
+
+
+def _is_coordinator_pane(pane: Mapping[str, object], target: ZellijTarget) -> bool:
+    return _is_terminal(pane) and pane.get("title") == target.coordinator_title
+
+
+def _terminal_id(pane: Mapping[str, object]) -> str | None:
+    pane_id = pane.get("id")
+    return f"terminal_{pane_id}" if type(pane_id) is int else None
+
+
+def _default_resolver(
+    platform: str, *, is_file: Callable[[str], bool] | None = None
+) -> Callable[[Mapping[str, str]], str | None]:
+    def resolve(env: Mapping[str, str]) -> str | None:
+        path = env.get("PATH", "")
+        if platform == "win32":
+            # Only a native image: never a .cmd shim, an MSYS2 or Cygwin script, or the current folder.
+            return resolve_win_executable("zellij.exe", path=path, pathext=".EXE", is_file=is_file)
+        return shutil.which("zellij", path=path)
+
+    return resolve
+
+
+class ZellijBackend(MuxBackend[ZellijTarget]):
+    """The native Windows multiplexer: one private Zellij session per baton, with no fallback.
+
+    *platform*, *resolver*, *runner*, and the clock are injectable, so every branch runs on any
+    host without Zellij or Windows.
+    """
+
+    name = "zellij"
+
+    def __init__(
+        self,
+        *,
+        platform: str = "win32",
+        runner: MuxRunner | None = None,
+        resolver: Callable[[Mapping[str, str]], str | None] | None = None,
+        python: str | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        ready_timeout: float = ZELLIJ_READY_TIMEOUT,
+        stop_timeout: float = ZELLIJ_STOP_TIMEOUT,
+    ) -> None:
+        self.platform = platform
+        self._runner = runner or _subprocess_runner
+        self._resolver = resolver or _default_resolver(platform)
+        self._python = python
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._ready_timeout = ready_timeout
+        self._stop_timeout = stop_timeout
+
+    # -- discovery ---------------------------------------------------------
+
+    def _run(
+        self, target: ZellijTarget, args: Sequence[str], *, env: Mapping[str, str],
+        check: bool = False, session: bool = False, output_dir: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run one captured Zellij command against the private socket folder."""
+        selector = ["--session", target.session] if session else []
+        words = [arg for arg in args if arg in _ZELLIJ_COMMANDS or arg == "action"]
+        label = " ".join(args[:2]) if args[:1] == ["action"] else (words or list(args))[0]
+        try:
+            argv = [target.executable, *selector, *args]
+            if output_dir is None:
+                proc = self._runner(argv, env=zellij_env(env, target.socket_dir))
+            else:
+                proc = self._runner(argv, env=zellij_env(env, target.socket_dir), output_dir=output_dir)
+        except subprocess.TimeoutExpired as exc:
+            said = exc.stderr.strip() if isinstance(exc.stderr, str) else ""
+            raise PortulaError(f"zellij {label} failed: {exc}{f': {said}' if said else ''}") from exc
+        except OSError as exc:
+            raise PortulaError(f"zellij {label} failed: {exc}") from exc
+        if check and proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+            raise PortulaError(f"zellij {label} failed (exit {proc.returncode}): {detail}")
+        return proc
+
+    def check_version(self, executable: str, *, env: Mapping[str, str], action: str) -> tuple[int, int, int]:
+        """Return the version *executable* reports, refusing one older than 0.44.0."""
+        advice = (
+            "install Zellij 0.44.0 or newer and put its folder on PATH; on Windows portula has "
+            "no tmux, WSL, or foreground fallback"
+        )
+        try:
+            proc = self._runner([executable, "--version"], env=dict(env), timeout=10.0)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise PortulaError(
+                f"{action}: {_ZELLIJ_REQUIREMENT} is required, but {executable} on PATH could not "
+                f"report its version ({exc}); {advice}"
+            ) from exc
+        match = _ZELLIJ_VERSION_RE.search(proc.stdout or "") if proc.returncode == 0 else None
+        if match is None:
+            raise PortulaError(
+                f"{action}: {_ZELLIJ_REQUIREMENT} is required, but {executable} on PATH did not "
+                f"report a version; {advice}"
+            )
+        version = (int(match[1]), int(match[2]), int(match[3]))
+        if version in ZELLIJ_REFUSED_VERSIONS:
+            raise PortulaError(
+                f"{action}: {executable} on PATH is Zellij {'.'.join(map(str, version))}, which "
+                "cannot turn off its floating setup screen, so the coordinator's keys and org "
+                "chart would not work; install Zellij 0.44.x, 0.45.x, or 0.46.1 or newer and put "
+                "its folder on PATH"
+            )
+        if version < ZELLIJ_MIN_VERSION:
+            raise PortulaError(
+                f"{action}: {_ZELLIJ_REQUIREMENT} is required, but {executable} on PATH is "
+                f"{'.'.join(map(str, version))}; {advice}"
+            )
+        return version
+
+    def resolve_target(self, *, state_root: Path, name: str,
+                       env: Mapping[str, str], action: str) -> ZellijTarget:
+        """Resolve a new enough ``zellij.exe`` on PATH (required) and the baton's private names."""
+        executable = self._resolver(env)
+        if executable is None:
+            raise PortulaError(
+                f"{action}: {_ZELLIJ_REQUIREMENT} is required but was not found on PATH; install "
+                "Zellij 0.44.0 or newer and put its folder on PATH to run `portula coord` / "
+                "`portula attach` (on Windows portula has no tmux, WSL, or foreground fallback)"
+            )
+        self.check_version(executable, env=env, action=action)
+        norm = normalize_baton_name(name)
+        return ZellijTarget(
+            name=norm, executable=executable, state_root=Path(state_root),
+            session=zellij_session_name(state_root, norm),
+        )
+
+    def target_for_session(self, *, state_root: Path, session: str,
+                           env: Mapping[str, str]) -> ZellijTarget | None:
+        """Return the target whose launch record in *state_root* names exactly *session*."""
+        executable = self._resolver(env)
+        if executable is None or not re.fullmatch(r"portula-[A-Za-z0-9_-]+", session):
+            return None
+        probe = ZellijTarget(name="", executable=executable, state_root=Path(state_root), session=session)
+        record = self._read_launch_record(probe)
+        try:
+            name = bytes.fromhex(str(record.get("baton", ""))).decode("utf-8")
+            target = dataclasses.replace(probe, name=normalize_baton_name(name))
+        except (ValueError, PortulaError):
+            return None
+        if zellij_session_name(state_root, target.name) != session or record != target.launch_record():
+            return None
+        return target
+
+    # -- private files -----------------------------------------------------
+
+    def _read_launch_record(self, target: ZellijTarget) -> dict[str, object]:
+        path = target.launch_path
+        try:
+            refuse_symlink(path, label="zellij")
+            if path.stat().st_size > _ZELLIJ_LAUNCH_MAX_BYTES:
+                return {}
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, PortulaError):
+            return {}
+        return record if isinstance(record, dict) else {}
+
+    def _owns_files(self, target: ZellijTarget) -> bool:
+        return self._read_launch_record(target) == target.launch_record()
+
+    def write_config(self, target: ZellijTarget) -> Path:
+        """Atomically write the session's ``config.kdl`` (refusing links)."""
+        refuse_symlink(target.config_dir, label="zellij")
+        atomic_write(target.config_path, zellij_config_text(target, python=self._python), label="zellij")
+        return target.config_path
+
+    def prepare(self, target: ZellijTarget, *, command: Sequence[str], cwd: Path) -> None:
+        """Write the configuration, the layout, and the launch record of one start."""
+        self.write_config(target)
+        atomic_write(
+            target.layout_path, zellij_layout_text(target, command=command, cwd=cwd), label="zellij"
+        )
+        self._write_launch_record(target)
+        try:
+            refuse_symlink(target.socket_dir, label="zellij")
+            if win32.is_windows():
+                win32.make_private_directory(target.socket_dir)
+            else:
+                target.socket_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise PortulaError(f"zellij: cannot create {target.socket_dir}: {exc}") from exc
+
+    def _write_launch_record(self, target: ZellijTarget) -> None:
+        atomic_write(
+            target.launch_path, json.dumps(target.launch_record(), sort_keys=True) + "\n", label="zellij"
+        )
+
+    def _remove_files(self, target: ZellijTarget) -> None:
+        """Remove this session's own files and nothing else in the state root."""
+        logs: list[Path] = []
+        with contextlib.suppress(OSError):
+            logs = list(target.config_dir.glob(f"{_ZELLIJ_LOG_PREFIX}*{_ZELLIJ_LOG_SUFFIX}"))
+        for path in (target.launch_path, target.layout_path, target.config_path, *logs):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        with contextlib.suppress(OSError):
+            target.config_dir.rmdir()
+
+    # -- observation -------------------------------------------------------
+
+    def _sessions(self, target: ZellijTarget, *, env: Mapping[str, str]) -> dict[str, bool]:
+        """Return each session in the private socket folder and whether it has exited."""
+        proc = self._run(target, ["list-sessions", "--no-formatting"], env=env)
+        if proc.returncode != 0:
+            return {}  # with no session to list, Zellij says so with a failure
+        sessions: dict[str, bool] = {}
+        for line in _ANSI_RE.sub("", proc.stdout or "").splitlines():
+            fields = line.split()
+            if fields:
+                sessions[fields[0]] = "EXITED" in line
+        return sessions
+
+    def _panes(self, target: ZellijTarget, *, env: Mapping[str, str]) -> list[dict[str, object]] | None:
+        """Return the session's panes, or ``None`` when it cannot be asked."""
+        try:
+            proc = self._run(
+                target, ["action", "list-panes", "--json", "--state", "--command"], env=env, session=True
+            )
+            panes = json.loads(proc.stdout) if proc.returncode == 0 else None
+        except (PortulaError, ValueError):
+            return None
+        if isinstance(panes, dict):
+            panes = panes.get("panes")
+        if not isinstance(panes, list):
+            return None
+        return [pane for pane in panes if isinstance(pane, dict)]
+
+    def _observe(
+        self, target: ZellijTarget, sessions: Mapping[str, bool], *, env: Mapping[str, str]
+    ) -> MuxProbe:
+        if target.session not in sessions:  # an exact name: never a prefix of another session
+            return MuxProbe("absent")
+        foreign = (
+            f"zellij: session {target.session!r} was not started for baton {target.name!r} from "
+            "this state directory, so it was left alone; end it yourself if nothing needs it, "
+            "then retry"
+        )
+        exited = sessions[target.session]
+        if not self._owns_files(target):
+            return MuxProbe("unknown", MuxInstance(target.session, dead=exited, owned=False), foreign)
+        if exited:
+            return MuxProbe("dead", MuxInstance(target.session, dead=True, owned=True))
+        panes = self._panes(target, env=env)
+        if panes is None:
+            return MuxProbe(
+                "unknown", MuxInstance(target.session, dead=False, owned=True),
+                f"zellij: cannot inspect the panes of session {target.session!r}; retry",
+            )
+        terminals = [pane for pane in panes if _is_terminal(pane)]
+        if terminals and not any(
+            _is_coordinator_pane(pane, target) or _is_org_pane(pane, target) for pane in terminals
+        ):
+            return MuxProbe("unknown", MuxInstance(target.session, dead=False, owned=False), foreign)
+        alive = any(
+            _is_coordinator_pane(pane, target) and pane.get("exited") is not True for pane in panes
+        )
+        return MuxProbe("alive" if alive else "dead", MuxInstance(target.session, dead=not alive, owned=True))
+
+    def probe(self, target: ZellijTarget, *, env: Mapping[str, str]) -> MuxProbe:
+        try:
+            sessions = self._sessions(target, env=env)
+        except PortulaError as exc:
+            return MuxProbe("unknown", None, str(exc))
+        return self._observe(target, sessions, env=env)
+
+    def list_states(self, state_root: Path, names: Sequence[str], *,
+                    env: Mapping[str, str]) -> dict[str, MuxProbe]:
+        """Observe *names* with one listing plus one pane query per live session.
+
+        Every failure, a missing ``zellij.exe`` included, is an ``unknown`` state, never an error.
+        """
+        unique = list(dict.fromkeys(names))
+        unknown = dict.fromkeys(unique, MuxProbe("unknown"))
+        if not unique:
+            return {}
+        try:
+            executable = self._resolver(env)
+            if executable is None:
+                return unknown
+            targets = {
+                name: ZellijTarget(
+                    name=normalize_baton_name(name), executable=executable,
+                    state_root=Path(state_root), session=zellij_session_name(state_root, name),
+                )
+                for name in unique
+            }
+            sessions = self._sessions(next(iter(targets.values())), env=env)
+            return {
+                name: MuxProbe(self._observe(target, sessions, env=env).state)
+                for name, target in targets.items()
+            }
+        except (PortulaError, OSError):
+            return unknown
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self, target: ZellijTarget, *, command: Sequence[str], cwd: Path,
+              env: Mapping[str, str], prepared: bool = False) -> None:
+        """Start the session detached and wait, for a bounded time, for its coordinator pane.
+
+        The layout holds *command*, so the files are written here whatever *prepared* says.
+        """
+        self.prepare(target, command=command, cwd=cwd)
+        self._run(
+            target,
+            [*target.base_argv()[1:], "--layout", str(target.layout_path),
+             "attach", "--create-background", target.session],
+            # The server this leaves behind must not hold a pipe of ours: see _run_without_pipes.
+            env=env, check=True, output_dir=target.config_dir,
+        )
+        deadline = self._monotonic() + self._ready_timeout
+        while True:
+            panes = self._panes(target, env=env)
+            if panes is not None and any(_is_coordinator_pane(pane, target) for pane in panes):
+                return
+            if self._monotonic() >= deadline:
+                break
+            self._sleep(_ZELLIJ_POLL)
+        problem = (
+            f"zellij: session {target.session!r} had no coordinator pane within "
+            f"{self._ready_timeout:g}s of starting (its command may have exited at once)"
+        )
+        try:
+            self._run(target, ["kill-session", target.session], env=env)
+            gone = target.session not in self._sessions(target, env=env)
+        except PortulaError:
+            gone = False
+        if not gone:
+            # The files stay: they are what lets a retry recognize this session and stop it.
+            raise PortulaError(f"{problem} and could not be stopped; retry to stop and restart it")
+        self._remove_files(target)
+        raise PortulaError(f"{problem}, so it was stopped; retry")
+
+    def attach_plan(self, target: ZellijTarget) -> list[str]:
+        return target.attach_argv()
+
+    def attach_command(self, target: ZellijTarget) -> str:
+        if self.platform == "win32":
+            return powershell_attach_command(target)
+        return shlex.join(["env", f"ZELLIJ_SOCKET_DIR={target.socket_dir}", *target.attach_argv()])
+
+    def attach(self, target: ZellijTarget, *, env: Mapping[str, str], action: str) -> int:
+        """Attach this terminal to the baton's own running session, with inherited terminal I/O."""
+        description = f"{action}: cannot attach to baton {target.name!r} (zellij session {target.session!r})"
+        if env.get("ZELLIJ_SESSION_NAME") == target.session:
+            raise PortulaError(f"{description} from inside that session")
+        probe = self.probe(target, env=env)
+        if probe.instance is None or not probe.instance.owned:
+            raise PortulaError(probe.error or f"{description}: the session is not running")
+        # A session that an earlier release started gets this release's keys. A failure here
+        # must not keep anyone from a running coordinator.
+        with contextlib.suppress(PortulaError):
+            self.write_config(target)
+        try:
+            proc = self._runner(
+                target.attach_argv(), env=zellij_env(env, target.socket_dir), capture=False, timeout=None
+            )
+        except OSError as exc:
+            raise PortulaError(f"zellij attach failed to execute: {exc}") from exc
+        return proc.returncode
+
+    def update_status(self, target: ZellijTarget, *, text: str,
+                      env: Mapping[str, str]) -> None:
+        """Rename the coordinator's tab to *text*, which the tab bar shows."""
+        panes = self._panes(target, env=env)
+        tabs = [
+            pane.get("tab_id") for pane in panes or ()
+            if _is_coordinator_pane(pane, target) and type(pane.get("tab_id")) is int
+        ]
+        if not tabs:
+            raise PortulaError(f"zellij: session {target.session!r} has no coordinator tab to rename")
+        self._run(
+            target, ["action", "rename-tab", "--tab-id", str(tabs[0]), text],
+            env=env, check=True, session=True,
+        )
+
+    def stop(self, target: ZellijTarget, *, env: Mapping[str, str]) -> bool:
+        """Kill the baton's own session if present, wait for it to go, and remove its files."""
+        probe = self.probe(target, env=env)
+        if probe.state == "absent":
+            return False
+        if probe.instance is None or not probe.instance.owned:
+            raise PortulaError(probe.error or f"zellij: cannot stop session {target.session!r}")
+        # Stopping the session from its own pane ends this process with it, so its files go
+        # first. If the session survives, so does this process, which puts the record back.
+        inside = env.get("ZELLIJ_SESSION_NAME") == target.session
+        if inside:
+            self._remove_files(target)
+        try:
+            killed = self._confirm_stopped(target, env=env)
+        except PortulaError:
+            if inside:
+                with contextlib.suppress(PortulaError):
+                    self._write_launch_record(target)
+            raise
+        self._remove_files(target)
+        return killed
+
+    def _confirm_stopped(self, target: ZellijTarget, *, env: Mapping[str, str]) -> bool:
+        """Kill the session by its exact name and wait, for a bounded time, until it is gone."""
+        killed = self._run(target, ["kill-session", target.session], env=env).returncode == 0
+        deadline = self._monotonic() + self._stop_timeout
+        while True:
+            exited = self._sessions(target, env=env).get(target.session)
+            if exited is None:
+                break
+            if exited:  # only a saved, resurrectable entry is left
+                self._run(target, ["delete-session", "--force", target.session], env=env)
+                break
+            if self._monotonic() >= deadline:
+                raise PortulaError(
+                    f"zellij: session {target.session!r} was still running {self._stop_timeout:g}s "
+                    "after it was told to stop; retry"
+                )
+            self._sleep(_ZELLIJ_POLL)
+        return killed
+
+    def socket_label(self, state_root: Path) -> str:
+        return str(Path(state_root) / ZELLIJ_DIR_NAME / ZELLIJ_SOCKET_DIR_NAME)
+
+    def session_label(self, state_root: Path, name: str) -> str:
+        return zellij_session_name(state_root, name)
+
+    # -- the org-chart pane ------------------------------------------------
+
+    def org_pane(
+        self, *, state_root: Path, session: str, env: Mapping[str, str],
+        stdin: TextIO, stdout: TextIO,
+    ) -> int:
+        """Run inside the pane ``Ctrl+] o`` just opened to the right: close a chart or be it.
+
+        Zellij 0.44 can neither run a key's command without a pane nor open a tiled pane
+        unfocused, so the new pane decides. If the session already shows an org chart, it closes
+        that pane and exits, which closes its own: the key toggled the chart off. Otherwise it
+        narrows itself by one step (about 45% of the width), gives the focus back to the
+        coordinator on the left, and shows the chart until it exits. It never leaves two charts.
+        """
+        def refuse(problem: str) -> int:
+            # The pane closes when this returns, so the message waits to be read.
+            stdout.write(f"portula: {problem}\nPress Enter to close...")
+            stdout.flush()
+            stdin.readline()
+            return 1
+
+        target = self.target_for_session(state_root=state_root, session=session, env=env)
+        if target is None:
+            return refuse(f"{session!r} is not a portula coord session of this state directory")
+        panes = self._panes(target, env=env)
+        if panes is None:
+            return refuse("cannot list this session's panes, so no org chart was opened")
+        own = f"terminal_{env['ZELLIJ_PANE_ID']}" if env.get("ZELLIJ_PANE_ID", "").isdigit() else None
+        others = [
+            pane_id for pane in panes
+            if _is_org_pane(pane, target) and pane.get("exited") is not True
+            and (pane_id := _terminal_id(pane)) is not None and pane_id != own
+        ]
+        if others:
+            for pane_id in others:
+                with contextlib.suppress(PortulaError):
+                    self._run(target, ["action", "close-pane", "--pane-id", pane_id], env=env, session=True)
+            return 0
+        with contextlib.suppress(PortulaError):
+            if own is not None:
+                self._run(
+                    target, ["action", "resize", "--pane-id", own, "decrease", "left"],
+                    env=env, session=True,
+                )
+            self._run(target, ["action", "move-focus", "left"], env=env, session=True)
+        root = _state_root_text(state_root)
+
+        def portula(command: str) -> int:
+            argv = [self._python or sys.executable, "-P", "-m", "portula", command, "--state-dir", root]
+            try:
+                return self._runner(argv, env=dict(env), capture=False, timeout=None).returncode
+            except OSError as exc:
+                stdout.write(f"portula: cannot run `portula {command}`: {exc}\n")
+                return 1
+
+        status = portula("tui")
+        if status == 2:
+            # `portula tui` exits with 2 if Textual is not installed; the plain chart stays until Enter.
+            status = portula("org")
+            stdout.write("\nPress Enter to close...")
+            stdout.flush()
+            stdin.readline()
+        return status
+
+    # The name this method has on the tmux backend; kept so callers can use either.
+    list = list_states
+
+
+ZELLIJ_BACKEND = ZellijBackend()
+
+
+def select_mux_backend(platform: str | None = None) -> MuxBackend[Any]:
+    """Return the only multiplexer *platform* uses: Zellij on native Windows, tmux elsewhere.
+
+    There is no fallback either way: MSYS2 and Cygwin tmux are never used on ``win32``.
+    """
+    return ZELLIJ_BACKEND if (sys.platform if platform is None else platform) == "win32" else TMUX_BACKEND
+
+
+def backend_for(target: MuxTarget) -> MuxBackend[Any]:
+    """Return the backend that resolved *target*."""
+    return ZELLIJ_BACKEND if isinstance(target, ZellijTarget) else TMUX_BACKEND
