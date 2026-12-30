@@ -38,6 +38,19 @@
   `portula coord --help` name Zellij too, and documentation pages can link to each
   other's headings (#66).
 
+- Add a live quota refresh and a hard-exhaustion evaluation to `portula.quota`, for a
+  coordinator supervisor to call. `refresh_usage_snapshot` runs `agr usage probe` when an
+  enabled host's usage is missing (including a window that `agr` shows empty once it has
+  reset) or older than the new `[coord].quota_stale_after_seconds` (default 600), and reports
+  why it skipped a probe. It does not repeat a probe within that bound, except after a reset
+  that the caller's previous snapshot dates, and ends one that runs longer than
+  `[coord].quota_probe_timeout_seconds` (default 60). It keeps a percentage that `agr` drops
+  from an unexpired window after a failed probe, unless `agr` marks the window `allowed`.
+  `evaluate_hard_exhaustion` reports a host at 0% of its 5h or 7d window, or rate-limited,
+  and the hosts that could take over. No command calls them yet; `handoff --check` and
+  `--auto` are unchanged, and `config show` lists the two settings. Document the rules and
+  limits in `docs/quota-exhaustion.md` (#75).
+
 - Add `ZellijBackend`, the native Windows multiplexer, behind `MuxBackend`. On
   `win32`, `portula coord` and `portula attach` require native `zellij.exe >= 0.44.0`
   on `PATH` and fail with an actionable error before creating any state when it is

@@ -559,6 +559,8 @@ def _format_config_text(config: Config) -> str:
             f"  low_headroom_pct = {config.coord.low_headroom_pct}",
             f"  min_target_headroom_pct = {config.coord.min_target_headroom_pct}",
             f"  cooldown_seconds = {config.coord.cooldown_seconds}",
+            f"  quota_stale_after_seconds = {config.coord.quota_stale_after_seconds}",
+            f"  quota_probe_timeout_seconds = {config.coord.quota_probe_timeout_seconds}",
         ]
     )
     return "\n".join(lines) + "\n"

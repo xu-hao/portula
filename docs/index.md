@@ -24,6 +24,7 @@ Portula keeps its own SQLite store separate from all companions.
 quickstart
 cli
 baton-protocol
+quota-exhaustion
 causal-ledger
 mux-backend
 windows-files
