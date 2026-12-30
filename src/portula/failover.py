@@ -285,7 +285,9 @@ class FailoverWatch:
         launch_mode: str,
         now: str | None = None,
         notify: Callable[[Mapping[str, object], str | None], None] | None = None,
+        unstartable: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
+        """*unstartable* gives the hosts that this machine cannot start, each with the reason."""
         self._store = store
         self._config = config
         self._name = name
@@ -293,6 +295,7 @@ class FailoverWatch:
         self._launch_mode = launch_mode
         self._now = now
         self._notify = notify
+        self._unstartable = unstartable
         self.log: list[str] = []
         self._unwritten: list[str] = []
         self._refresh: _Refresh | None = None
@@ -377,7 +380,10 @@ class FailoverWatch:
 
         host, generation = str(baton["host"]), int(baton["generation"])
         now = utc_now(self._now)
-        evaluation = evaluate_hard_exhaustion(snapshot, active_host=host, coord=self._config.coord, now=now)
+        evaluation = evaluate_hard_exhaustion(
+            snapshot, active_host=host, coord=self._config.coord, now=now,
+            unstartable=self._unstartable() if self._unstartable is not None else None,
+        )
         waiting: list[dict[str, object]] = []
         last_failover_at: str | None = None
         if evaluation["exhausted"]:

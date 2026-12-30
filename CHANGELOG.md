@@ -61,6 +61,16 @@
   with a manual exit only as the fallback outside a supervised session.
   `docs/baton-protocol.md` derives the rules, the timing, and the limits (#77).
 
+- On Windows, never start a coordinator host through a `.cmd` or `.bat` file, because
+  `cmd.exe` could cut the prompt at a newline or run parts of it as commands. A native
+  `.exe` anywhere on `PATH` is used even when a batch file comes first; otherwise
+  `portula coord`, `attach`, and `handoff --to` fail with an error that names the file,
+  before the store, baton, or pending prompt changes, and automatic host selection skips
+  that host with the reason. A `[coord].quota_cmd` batch file is refused when its path or
+  arguments hold characters that `cmd.exe` acts on, and so is a batch-file `agr` with such a
+  path. `portula attach --help` names Zellij too. Tested through an injected Windows
+  lookup, not on a Windows host. Linux and macOS are unchanged (#78).
+
 - Switch hosts automatically on `portula handoff`: the coordinator pane now supervises
   the host as a child process, polls the baton every 0.5 seconds, and once the baton
   was handed off or released gives the outgoing TUI a grace window, ends its process
@@ -110,7 +120,9 @@
   and `Ctrl+] Left`, `Ctrl+] Right`, and `Ctrl+] ;` switch focus. Unlike in tmux,
   punctuation, capitals, and other `Ctrl` combinations after `Ctrl+]` leave the key
   mode on until `Esc` or a bound key. The org pane
-  survives handoffs and closes with the session on permanent exit or release. Batons
+  survives handoffs and closes with the session when the host exits without a handoff;
+  after `portula handoff --release` the loop ends the host and closes both within seconds,
+  except with `portula attach --no-loop`, where they stay until the host exits. Batons
   record the new `zellij` launch mode (older stores are upgraded on their first write
   without losing rows), the session-start lock uses `LockFileEx` on Windows, and
   `portula tui` shows Zellij session states, `—` when Zellij is unavailable. On

@@ -120,7 +120,10 @@ In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordin
 launches each `project-coordinator` as a detached background CLI process by default: the
 planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
 process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. The launch sets `PORTULA_ROLE=project-coordinator`,
+another host. On Windows, a host that is still there after the grace window is ended together
+with every live process below it; the detached process then survives only if the process that
+started it has already ended. When the host leaves by itself, the loop ends nothing below it
+(see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
@@ -277,7 +280,8 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   sets its role. Re-attaches when an active or pending baton exists
   (refusing a conflicting `--host`, `--prompt`, `--parent`, or `--role` unless `--force-new` is
   passed); otherwise selects the explicit `--host` or the healthiest host from
-  `[coord].quota_cmd`, checks the host executable exists, and records a
+  `[coord].quota_cmd`, checks the host executable exists (on Windows, that it is not
+  only a [batch file](#hosts-on-windows)), and records a
   `coordinator_baton` row, its synchronized `baton:<name>` `org_nodes` row, and a
   `coordinator_handoffs` entry. It then starts the detached tmux session
   (killing any session left by a replaced or released baton) and attaches this
@@ -731,7 +735,7 @@ refresh described under "Live refresh and hard exhaustion" below. The refresh ca
 minutes, so it runs beside the 0.5-second read of the baton and never delays a handoff
 or release. When the active host is hard-exhausted (a `session_5h` or `weekly_7d` window
 at 100% that has not reset, or `rate_limited`) and another host is an eligible target
-whose program is on the pane's `PATH`, the loop:
+whose program is on the pane's `PATH` (on Windows as a native `.exe`), the loop:
 
 1. writes a recovery prompt from the store alone: the baton (name, role, generation,
    hosts, start folder), the active and waiting org nodes under it, and its latest
@@ -816,7 +820,8 @@ is never a floating pane, and a second one never stays open.
 
 An open chart survives a handoff, which restarts only the host in the coordinator's pane. It
 closes with the session when the host exits without a handoff. After
-`portula handoff --release`, both stay open until the host exits.
+`portula handoff --release`, the loop ends the host within seconds and closes both; only
+with `portula attach --no-loop` do they stay open until the host exits by itself.
 Without Textual the pane prints `portula org` and closes when you press Enter.
 
 **Known limits:**
@@ -878,6 +883,27 @@ one-line `portula coord: managed coordinator baton=...` banner as a visible top-
   `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set in the
   environment, creates the conversation over local HTTP using stdlib
   `urllib.request` (`ConversationService.CreateConversation`).
+
+### Hosts on Windows
+
+Install `claude`, `codex`, and `agy` as native `.exe` programs. Windows runs a `.cmd` or
+`.bat` through `cmd.exe`, which could cut the coordinator's prompt at a newline or run
+parts of it as commands, so portula never starts a host that way:
+
+- A native `.exe` in any `PATH` folder is used, even when a `.cmd` of the same host
+  is in an earlier folder.
+- If only a batch file is found, `portula coord`, `portula attach`, and
+  `portula handoff --to` fail with an error that names it, before the store or baton
+  changes. The pending prompt stays on the baton. A running session is left alone, but
+  one whose coordinator has already exited may be cleaned up before the error.
+- Automatic host selection skips such a host, also with `--force`, and gives the
+  reason under `hosts` or in the error.
+
+`agr` may be a batch file, because its arguments are fixed; what such a file can run from
+the current folder is tracked in [#88](https://github.com/xu-hao/portula/issues/88). `[coord].quota_cmd` may be
+one unless its path or an argument holds a character that `cmd.exe` acts on. This has
+been tested with an injected Windows lookup, not on a Windows host. See
+[host programs and batch files](mux-backend.md#host-programs-and-batch-files).
 
 ### Conversations
 
@@ -941,7 +967,8 @@ current folder:
 - The active host is low-credit when `eligible_as_host_native` is `false` or
   `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
   is `min(100 - used_pct)` across non-null `session_5h` and `weekly_7d` windows.
-- Another host (`!= active_host`) is an eligible target when `enabled` is `true`,
+- Another host (`!= active_host`) is an eligible target when it is not refused as a
+  batch file (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
   `rate_limited` is `false`, `cooldown_until` is `null`,
   `eligible_as_host_native` is `true`, and
   `effective_headroom_pct >= min_target_headroom_pct`, ranked by highest
@@ -979,7 +1006,8 @@ rules, with worked cases and limits.
 - `evaluate_hard_exhaustion` reports the active host as exhausted when its `session_5h` or
   `weekly_7d` window is at 100% used and has not reset, or when it is `rate_limited`. Unknown
   usage and low but nonzero headroom are not exhaustion. An eligible target passes the
-  availability rules above, has known headroom above 0% and at least
+  availability rules above (the batch-file rule only when the caller gives the refused hosts
+  as `unstartable`), has known headroom above 0% and at least
   `min_target_headroom_pct`, and is ordered by `host_priority` (not by headroom). It does not
   apply `cooldown_seconds`.
 

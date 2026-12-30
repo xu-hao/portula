@@ -209,6 +209,26 @@ def test_the_first_startable_target_in_priority_order_takes_over(hosts: Hosts, a
     assert handoffs(hosts)[-1] == (2, "quota-exhausted", "agy", "codex")
 
 
+def test_a_host_that_this_machine_cannot_start_is_not_a_target(
+    hosts: Hosts, agr: Agr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As on Windows when PATH has only a batch file for `claude`: found, but never started.
+    monkeypatch.setattr(coord, "is_batch_file", lambda found: Path(found).name == "claude")
+    agr.show(raw_snapshot(agy=SESSION_EXHAUSTED))
+    hosts.write("agy", STAY)
+    hosts.write("claude", "note('claude.started')\n")
+    hosts.write("codex", "note('codex.started')\n")
+    hosts.start()
+    config = load_config(start_dir=hosts.repo)
+
+    result = coord.run_coord_loop(
+        store=BatonStore(config.roots), config=config, name="portfolio", env={**os.environ, **hosts.env}, now=NOW
+    )
+
+    assert ends(result) == [("agy", "supervisor-terminated"), ("codex", "self-exit")]
+    assert handoffs(hosts)[-1] == (2, "quota-exhausted", "agy", "codex") and not hosts.has("claude.started")
+
+
 # ---------------------------------------------------------------------------
 # The recovery prompt
 # ---------------------------------------------------------------------------

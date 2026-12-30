@@ -326,8 +326,8 @@ conditions is there because that rule goes wrong without it.
 2. **A target with room.** Codex must be an eligible target. Without
    `min_target_headroom_pct` a target at 99% used would qualify, and the baton would move
    to a host that stops within minutes. The targets are tried in `host_priority` order,
-   and one whose program is not on `PATH` is passed over, because a successor that cannot
-   start would close the pane.
+   and one whose program is not on `PATH`, or is only a batch file on Windows, is passed
+   over, because a successor that cannot start would close the pane.
 3. **No waiting node.** If a node under the baton waits for the owner's approval, the
    question and its context are in the old conversation. A successor would start without
    them, so the failover pauses until no node waits. The status bar names the node.
