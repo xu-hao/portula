@@ -171,13 +171,16 @@ epic subtree at once).
 
 ## Hand off
 
-Inside the coordinator, hand the baton to another host and exit the TUI:
+Inside the coordinator, hand the baton to another host:
 
 ```sh
 portula handoff --to codex --prompt "Continue from the latest ticket comment."
 ```
 
-The pane relaunches the successor in place, even while detached. With a quota
+Nobody has to type `/exit`: within a few seconds the pane closes the outgoing TUI
+(after a short grace window for its last output) and launches the successor in
+place, even while detached. Background workers that were started detached keep
+running. With a quota
 command available, `portula handoff --check` reports whether the active host is
 low on credit and `portula handoff --auto` transfers the baton only when it is.
 When the work is finished, run `portula handoff --release`.

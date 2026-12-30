@@ -1,6 +1,6 @@
 """Opt-in single-baton coordinator: isolated tmux session, in-pane host loop, and handoff."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import errno
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import urllib.request
 import uuid
 
 from .config import Config, repository_state_dir
+from . import supervise
 from .files import refuse_symlink
 from .mux import (
     STATUS_RIGHT,
@@ -861,8 +863,8 @@ def _transition_instructions(
     if managed:
         return (
             f"Baton transferred to {target} (baton={name}, generation={gen}). "
-            f"Exit this {from_host} TUI cleanly (/exit or Ctrl+D) so `portula coord` launches "
-            f"{target} in the same tmux pane (or re-attach later with `{hint}`)."
+            f"Finish this turn now: `portula coord` closes this {from_host} TUI within seconds and "
+            f"launches {target} in the same pane (or re-attach later with `{hint}`)."
         )
     return (
         f"Baton transferred to {target} (baton={name}, generation={gen}). "
@@ -885,14 +887,41 @@ def _still_open_at(store: BatonStore, name: str, generation: int) -> bool:
     return current is not None and current["status"] != "released" and int(current["generation"]) == generation
 
 
-def _run_host(run_argv: list[str], *, attach_name: str, cwd: Path, env: Mapping[str, str]) -> tuple[int, float]:
-    """Run the host in the foreground; return its status and how long it ran."""
+def _baton_left(store: BatonStore, name: str, generation: int) -> bool:
+    """Whether the baton has left the host attached under *generation*: handed off, or released.
+
+    A read that fails, or that finds no baton at all, is no answer. The next poll asks again, and
+    the host goes on meanwhile.
+    """
+    try:
+        current = store.get_baton(name)
+    except (PortulaError, sqlite3.Error, OSError):
+        return False
+    if current is None:
+        return False
+    return current["status"] == "released" or int(current["generation"]) > generation
+
+
+def _run_host(
+    run_argv: list[str],
+    *,
+    attach_name: str,
+    cwd: Path,
+    env: Mapping[str, str],
+    config: Config,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[supervise.HostRun, float]:
+    """Run the host in the foreground under supervision; return how it ended and how long it ran."""
     started = time.monotonic()
     try:
-        proc = subprocess.run(run_argv, cwd=cwd, env=dict(env), check=False)
+        run = supervise.run_host(
+            run_argv, cwd=cwd, env=env, should_stop=should_stop,
+            grace_seconds=config.coord.handoff_grace_seconds,
+            terminate_seconds=config.coord.handoff_terminate_seconds,
+        )
     except OSError as exc:
         raise PortulaError(f"attach: failed to execute {attach_name!r}: {exc}") from exc
-    return proc.returncode, time.monotonic() - started
+    return run, time.monotonic() - started
 
 
 def run_coord_loop(
@@ -994,7 +1023,17 @@ def run_coord_loop(
             )
             status_stream.flush()
 
-        returncode, seconds = _run_host([exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env)
+        # The periodic supervisor hook: asked about every `supervise.SUPERVISOR_POLL_SECONDS` while a
+        # host runs. Whatever moves the baton makes it answer yes, and the host is then ended.
+        # A single attachment (`--no-loop`) has no successor to make room for, and is left alone.
+        def should_stop(generation: int = attached_gen) -> bool:
+            return _baton_left(store, norm_name, generation)
+
+        supervised = {"config": config, "should_stop": should_stop if loop else None}
+        run, seconds = _run_host(
+            [exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env, **supervised
+        )
+        returncode = run.returncode
         attachments.append(
             {
                 "generation": attached_gen,
@@ -1003,10 +1042,16 @@ def run_coord_loop(
                 "launch_mode": baton["launch_mode"],
                 "argv": attach_argv,
                 "returncode": returncode,
+                "ended": run.ended,
             }
         )
         # A handoff or release may have landed while the resume failed: then the loop follows the baton.
-        if resumed and _conversation_gone(host, returncode, seconds) and _still_open_at(store, norm_name, attached_gen):
+        if (
+            resumed
+            and run.ended == supervise.ENDED_SELF
+            and _conversation_gone(host, returncode, seconds)
+            and _still_open_at(store, norm_name, attached_gen)
+        ):
             # One replacement with the same prompt. The saved ID stays on the baton until the replacement
             # has really started (Claude Code), or until the hook of a Codex replacement records a new one.
             gone_sid = str(baton["session_id"])
@@ -1026,9 +1071,10 @@ def run_coord_loop(
             launch_baton = {**baton, "pending_prompt": prompt_to_send, "session_id": None}
             child_env = build_child_env(launch_baton, state_root=config.roots.state_root, base_env=env)
             attach_argv = build_host_argv(launch_baton, claude_session_id=fresh_sid, codex_alone=codex_alone)
-            returncode, seconds = _run_host(
-                [exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env
+            run, seconds = _run_host(
+                [exe, *attach_argv[1:]], attach_name=attach_argv[0], cwd=cwd, env=child_env, **supervised
             )
+            returncode = run.returncode
             attachments.append(
                 {
                     "generation": attached_gen,
@@ -1037,6 +1083,7 @@ def run_coord_loop(
                     "launch_mode": baton["launch_mode"],
                     "argv": attach_argv,
                     "returncode": returncode,
+                    "ended": run.ended,
                 }
             )
             if host == "claude" and not _conversation_gone(host, returncode, seconds):

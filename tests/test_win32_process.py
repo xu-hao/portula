@@ -55,6 +55,8 @@ class NativeWin32:
         self.split_count = None
         self.closed = []
         self.freed = []
+        self.terminated = []
+        self.terminate_ok = 1
         self.kernel = SimpleNamespace(**{
             name: Function(implementation) for name, implementation in {
                 "OpenProcess": self.open, "CloseHandle": self.close,
@@ -63,6 +65,7 @@ class NativeWin32:
                 "Process32FirstW": self.first, "Process32NextW": self.next,
                 "QueryFullProcessImageNameW": self.query_image, "ReadProcessMemory": self.read,
                 "GetCurrentProcess": lambda: -1, "LocalFree": self.free,
+                "TerminateProcess": self.terminate,
                 "IsWow64Process2": self.architecture,
             }.items()
         })
@@ -83,6 +86,10 @@ class NativeWin32:
     def close(self, handle):
         self.closed.append(handle)
         return 1
+
+    def terminate(self, handle, code):
+        self.terminated.append((handle, code))
+        return self.terminate_ok
 
     def wait_for(self, handle, timeout):
         assert timeout == 0
@@ -199,6 +206,8 @@ class FakeProcessOps(process.Win32ProcessOps):
         self.images = {300: r"C:\bin\CODEX.EXE", 200: r"C:\Windows\powershell.exe",
                        100: r"C:\Python\python.exe"}
         self.denied = set()
+        self.refused = {}
+        self.ended = []
 
     def snapshot(self):
         return self.parents
@@ -221,6 +230,14 @@ class FakeProcessOps(process.Win32ProcessOps):
 
     def executable(self, pid):
         return self.images.get(pid)
+
+    def terminate(self, pid, created):
+        if isinstance(self.refused.get(pid), BaseException):
+            raise self.refused[pid]
+        if pid in self.refused or self.times.get(pid) != created:
+            return False
+        self.ended.append(pid)
+        return True
 
 
 @pytest.mark.parametrize("pid", [True, False, None, "300", 1.5, -1, 0, 2**32])
@@ -690,3 +707,48 @@ def test_default_ancestor_pids_verifies_first_edge_against_recycled_parent(monke
     # Recycled parent created after the current process (41 > 40) is rejected on the first edge.
     ops.times[300] = 41
     assert process.ancestor_pids(win32_ops=ops) == []
+
+
+def test_terminating_a_process_checks_its_creation_time_and_closes_the_handle():
+    native = NativeWin32()
+    ops = native.ops()
+
+    assert ops.terminate(300, native.created) is True
+    assert native.terminated == [(300, 1)]
+    assert native.kernel.OpenProcess.calls[-1][0] & 0x0001  # PROCESS_TERMINATE
+    assert native.closed == [300]
+
+    # Another process has the PID now, or the process has exited, or it cannot be opened.
+    assert ops.terminate(300, native.created + 1) is False
+    native.wait = 0
+    assert ops.terminate(300, native.created) is False
+    native.wait, native.denied = 258, True
+    assert ops.terminate(300, native.created) is False
+    native.denied, native.terminate_ok = False, 0
+    assert ops.terminate(300, native.created) is False
+    assert native.terminated == [(300, 1), (300, 1)]
+    assert ops.terminate(0, native.created) is False
+
+
+def test_a_process_tree_is_terminated_root_first_without_recycled_or_unrelated_processes():
+    ops = FakeProcessOps()
+    # 300 runs the host; 310 and 311 are below it, 320 below 310. 305 is older than 300: it was
+    # started by an earlier process with that PID. 900 is below 300 as well; 200 and 100 are above.
+    ops.parents.update({310: 300, 311: 300, 320: 310, 305: 300, 306: 305})
+    ops.times.update({310: 31, 311: 30, 320: 35, 305: 5, 306: 50})
+
+    assert process.win32_process_tree(300, ops) == [(300, 30), (310, 31), (311, 30), (900, 40), (320, 35)]
+    assert process.terminate_win32_tree(300, win32_ops=ops) == [300, 310, 311, 900, 320]
+    assert ops.ended == [300, 310, 311, 900, 320]
+
+
+def test_terminating_a_tree_goes_on_past_processes_that_cannot_be_ended():
+    ops = FakeProcessOps()
+    ops.parents.update({310: 300, 311: 300})
+    ops.times.update({310: 31, 311: OSError("gone")})
+    ops.refused = {300: True, 900: PermissionError("denied")}
+
+    assert process.terminate_win32_tree(300, win32_ops=ops) == [310]
+    assert process.terminate_win32_tree(0, win32_ops=ops) == []
+    ops.times[300] = None  # the host has exited: nothing is known to be below it
+    assert process.terminate_win32_tree(300, win32_ops=ops) == [310][:0]

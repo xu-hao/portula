@@ -154,6 +154,7 @@ def check_wheel(wheel: Path, expected: str) -> None:
             "portula/quota.py",
             "portula/state.py",
             "portula/store.py",
+            "portula/supervise.py",
             "portula/tui.py",
             "portula/validation.py",
         ):

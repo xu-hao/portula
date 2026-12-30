@@ -28,6 +28,7 @@ _WAIT_TIMEOUT = 258
 _STILL_ACTIVE = 259
 _QUERY_LIMITED = 0x1000
 _SYNCHRONIZE = 0x100000
+_TERMINATE = 0x0001
 _MAX_WIN_CMDLINE_BYTES = 65534
 
 
@@ -114,6 +115,7 @@ class Win32ProcessOps:
         self._read = bind(kernel, "ReadProcessMemory", _BOOL, _HANDLE, pointer, pointer,
                           ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
         self._current = bind(kernel, "GetCurrentProcess", _HANDLE)
+        self._terminate = bind(kernel, "TerminateProcess", _BOOL, _HANDLE, ctypes.c_uint)
         self._free = bind(kernel, "LocalFree", _HANDLE, pointer)
         self._split = bind(shell, "CommandLineToArgvW", ctypes.POINTER(ctypes.c_wchar_p),
                            ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int))
@@ -159,6 +161,23 @@ class Win32ProcessOps:
                 return None
             value = (created.high << 32) | created.low
             return value if value > 0 and self._handle_is_alive(handle) else None
+        finally:
+            self._close(handle)
+
+    def terminate(self, pid: int, created: int) -> bool:
+        """End the process *pid* that was created at *created*; never another one that reused its PID."""
+        if not _valid_win_pid(pid):
+            return False
+        handle = self._open(_TERMINATE | _QUERY_LIMITED | _SYNCHRONIZE, False, pid)
+        if not handle:
+            return False
+        try:
+            start, exited, kernel, user = (_FileTime() for _ in range(4))
+            if not self._times(handle, *(ctypes.byref(t) for t in (start, exited, kernel, user))):
+                return False
+            if (start.high << 32) | start.low != created or not self._handle_is_alive(handle):
+                return False
+            return bool(self._terminate(handle, 1))
         finally:
             self._close(handle)
 
@@ -357,6 +376,52 @@ def _win32_lineage(
         if not stable:
             return chain[:index], False
     return chain, complete
+
+
+def win32_process_tree(pid: int, ops: Win32ProcessOps) -> list[tuple[int, int]]:
+    """Return (PID, creation FILETIME) of *pid* and of the processes started below it, *pid* first.
+
+    A child is never older than its parent: an older process under the same parent PID belongs to
+    an earlier process that had that PID, and is left out with everything below it.
+    """
+    if not _valid_win_pid(pid):
+        return []
+    try:
+        created = ops.creation_time(pid)
+        parents = ops.snapshot()
+    except OSError:
+        return []
+    if created is None:
+        return []
+    tree = [(pid, created)]
+    seen = {pid}
+    for parent, parent_created in tree:  # grows while it is walked
+        for child, above in sorted((parents or {}).items()):
+            if above != parent or child in seen or not _valid_win_pid(child):
+                continue
+            try:
+                child_created = ops.creation_time(child)
+            except OSError:
+                continue
+            if child_created is not None and child_created >= parent_created:
+                seen.add(child)
+                tree.append((child, child_created))
+    return tree
+
+
+def terminate_win32_tree(pid: int, *, win32_ops: Win32ProcessOps | None = None) -> list[int]:
+    """End *pid* and the processes started below it on Windows; return the PIDs that were ended."""
+    ops = _get_win32_ops(win32_ops)
+    if ops is None:
+        return []
+    ended: list[int] = []
+    for member, created in win32_process_tree(pid, ops):
+        try:
+            if ops.terminate(member, created):
+                ended.append(member)
+        except OSError:
+            continue
+    return ended
 
 
 def win32_process_executable(

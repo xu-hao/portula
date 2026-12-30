@@ -211,11 +211,16 @@ host_priority = ["agy", "claude", "codex"]
 low_headroom_pct = 10.0
 min_target_headroom_pct = 25.0
 cooldown_seconds = 1800
+# After a handoff or release: seconds the outgoing host may finish by itself (0 to 60),
+# then seconds it has to leave after SIGTERM before it is killed (0.1 to 60).
+handoff_grace_seconds = 5.0
+handoff_terminate_seconds = 5.0
 ```
 
 In a `pyproject.toml` given with `--config` the same keys live under `[tool.portula]` and
 `[tool.portula.coord]`. Unknown keys, invalid types, duplicate `host_priority`
-entries, out-of-range percentages (`[0, 100]`), and negative cooldowns fail closed.
+entries, out-of-range percentages (`[0, 100]`), negative cooldowns, and handoff bounds
+outside their ranges fail closed.
 
 ## Commands
 
@@ -601,7 +606,24 @@ ownership, batch probes, and how the coordinator uses the tmux backend.
   deletes as it starts; values are never passed as tmux arguments, where other
   local users could read them.
 
-The pane runs the internal `portula _coord-run` loop. When a host exits, the loop
+The pane runs the internal `portula _coord-run` loop, which supervises the host as a
+child process in the foreground of the pane. While the host runs, the loop reads
+`coordinator_baton` every 0.5 seconds. Once `baton.generation > attached_generation`
+or `status == 'released'`, nobody has to type `/exit`: the host gets
+`handoff_grace_seconds` (default 5) to finish its output and leave by itself, then
+`SIGTERM` is sent to its process group, and `SIGKILL` after
+`handoff_terminate_seconds` (default 5). The loop then restores the terminal and goes
+on as after any exit. Only the host's own process group is ended: a process that
+started its own session, such as a detached background `project-coordinator`,
+keeps running. An unchanged baton never ends a host, a failed read of the baton
+is retried at the next poll, and `--no-loop` attachments are not ended at all.
+Each attachment in the `--json` result of the loop says how it ended:
+`"ended": "self-exit"` or `"ended": "supervisor-terminated"`. `SIGINT` sent to the
+loop is passed on to the host; `SIGTERM` and `SIGHUP` end the host with the loop, so
+it is never left behind. [The baton protocol](baton-protocol.md#ending-the-host-whose-baton-has-left)
+derives the bounds and their limits.
+
+When a host has exited, the loop
 re-reads `coordinator_baton`: if `baton.generation > attached_generation` and
 `status != 'released'`, it updates the status bar, transitions
 `pending_launch -> active` (clearing `pending_prompt`), and launches the successor

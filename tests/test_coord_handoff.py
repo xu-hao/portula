@@ -280,6 +280,8 @@ def test_coord_config_defaults_overrides_and_fail_closed_validation(tmp_path: Pa
         "low_headroom_pct": 10.0,
         "min_target_headroom_pct": 25.0,
         "cooldown_seconds": 1800,
+        "handoff_grace_seconds": 5.0,
+        "handoff_terminate_seconds": 5.0,
     }
 
     code, text_out, err = run_cli(["config", "show"], cwd=repo)
@@ -306,6 +308,8 @@ def test_coord_config_defaults_overrides_and_fail_closed_validation(tmp_path: Pa
         "low_headroom_pct": 12.5,
         "min_target_headroom_pct": 30.0,
         "cooldown_seconds": 900,
+        "handoff_grace_seconds": 5.0,
+        "handoff_terminate_seconds": 5.0,
     }
 
     # Explicit empty list disables quota_cmd.
@@ -1707,11 +1711,11 @@ def test_status_bar_failure_does_not_abort_the_handoff_loop(
     store.start_baton(start_dir=repo, start_repository=repo / ".git", name="portfolio", host="codex")
     launched: list[str] = []
 
-    def fake_host(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+    def fake_host(argv: list[str], **kwargs: object) -> coord.supervise.HostRun:
         launched.append(Path(argv[0]).name)
         if launched == ["codex"]:
             store.start_baton(start_dir=repo, start_repository=repo / ".git", name="portfolio", host="agy", force_new=True)
-        return subprocess.CompletedProcess(argv, 0)
+        return coord.supervise.HostRun(returncode=0, ended=coord.supervise.ENDED_SELF)
 
     def failing_status(*args: object, **kwargs: object) -> None:
         raise PortulaError("tmux set-option failed: timed out")
@@ -1720,7 +1724,7 @@ def test_status_bar_failure_does_not_abort_the_handoff_loop(
     monkeypatch.setattr(coord, "tmux_set_status", failing_status)
     monkeypatch.setattr(coord, "tmux_kill_session", lambda *args, **kwargs: False)
     monkeypatch.setattr(coord, "codex_runs_alone", lambda env: False)
-    monkeypatch.setattr(coord.subprocess, "run", fake_host)
+    monkeypatch.setattr(coord.supervise, "run_host", fake_host)
     target = coord.TmuxTarget(
         executable="tmux", socket="unused", config_path=tmp_path / "tmux.conf", session="unused",
         name="portfolio",

@@ -552,6 +552,8 @@ def _format_config_text(config: Config) -> str:
             f"  low_headroom_pct = {config.coord.low_headroom_pct}",
             f"  min_target_headroom_pct = {config.coord.min_target_headroom_pct}",
             f"  cooldown_seconds = {config.coord.cooldown_seconds}",
+            f"  handoff_grace_seconds = {config.coord.handoff_grace_seconds}",
+            f"  handoff_terminate_seconds = {config.coord.handoff_terminate_seconds}",
         ]
     )
     return "\n".join(lines) + "\n"
