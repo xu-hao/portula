@@ -41,9 +41,10 @@ portula coord                                  # from any folder: opens your con
 
 Talk to that single `portfolio-coordinator` chat across all your projects—for example,
 *"let's work on `billing-api` — ship usage billing"* (it skims the repo/tracker, confirms
-a compact Project Charter, launches a background `project-coordinator`, and frees your
-prompt right away) or *"fix the 429 retry header drop in `sdk` and land it"* (it states
-the charter and launches immediately). Background project coordinators wake the chat only
+a compact Project Charter, launches a background `project-coordinator` that survives
+the chat's exit or a host switch, and frees your prompt right away) or
+*"fix the 429 retry header drop in `sdk` and land it"* (it states the charter and
+launches immediately). Background project coordinators wake the chat only
 for unsettled decisions, live approvals, cross-project dependencies, blockers, or
 completion, and you can say *"pause `usage-billing`"* or *"stop working on `usage-billing`"*
 at any time.
@@ -120,6 +121,7 @@ tested on Linux builds of Zellij with stand-in hosts. See
 - [Quickstart](docs/quickstart.md)
 - [CLI, state, and hooks](docs/cli.md)
 - [How the baton protocol keeps one coordinator](docs/baton-protocol.md)
+- [How project coordinators outlive the portfolio TUI](docs/detached-coordinators.md)
 - [How the causal ledger tracks lineage, conformance, and audit residuals](docs/causal-ledger.md)
 - [How the multiplexer backend resolves and controls sessions](docs/mux-backend.md)
 - [Contributing](docs/contributing.md)
