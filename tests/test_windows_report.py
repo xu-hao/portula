@@ -369,6 +369,17 @@ def test_only_linux_drops_a_trailing_empty_argument() -> None:
     assert process._MAX_WIN_CMDLINE_BYTES == 65534
 
 
+@rows("Processes from the host down, as PID:creation time")
+def test_ended_processes(row: list[str]) -> None:
+    ops = FakeProcessOps()
+    links = [link.split(":") for link in row[0].split(" → ")]
+    pids = [int(pid) for pid, _ in links]
+    ops.times = {int(pid): int(created) for pid, created in links if created != "gone"}
+    ops.parents = {pid: above for pid, above in zip(pids, [100, *pids]) if pid in ops.times}
+    ended = process.terminate_win32_tree(pids[0], win32_ops=ops)
+    assert ended == ops.ended and ", ".join(map(str, ended)) == row[1]
+
+
 @rows("Processes above the caller")
 def test_origins(monkeypatch: pytest.MonkeyPatch, row: list[str]) -> None:
     *names, top = row[0].split(" → ")
