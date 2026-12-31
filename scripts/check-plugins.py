@@ -1,6 +1,7 @@
 """Read-only native validation of the checkout and an exact disposable payload."""
 
 import argparse
+from contextlib import chdir
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ MANIFESTS = (
 
 
 def native_command(name, *, platform=sys.platform, path=None):
-    """Resolve a host validator from absolute PATH directories outside the checkout.
+    """Resolve a host validator, using only absolute external PATH entries on POSIX.
 
     Windows starts only a native ``.exe`` without ``cmd.exe``, which would interpret the
     characters of the checkout's path, so a ``.cmd`` shim does not count there.
@@ -39,7 +40,10 @@ def native_command(name, *, platform=sys.platform, path=None):
             directory = Path(entry)
             if not directory.is_absolute():
                 continue
-            resolved = directory.resolve()
+            try:
+                resolved = directory.resolve(strict=True)
+            except (OSError, RuntimeError):  # Python 3.11 and 3.12 raise RuntimeError for loops.
+                continue
             if resolved == current or resolved == checkout or checkout in resolved.parents:
                 continue
             found = shutil.which(executable, path=entry)
@@ -50,8 +54,10 @@ def native_command(name, *, platform=sys.platform, path=None):
                 continue
             return Path(found).absolute()
         return None
-    found = shutil.which(executable, path=path)
-    return Path(found).absolute() if found is not None else None
+    # Windows resolves relative PATH entries from the directory the validator runs in.
+    with chdir(ROOT):
+        found = shutil.which(executable, path=path)
+        return Path(found).absolute() if found is not None else None
 
 
 def run(command, *arguments, host):

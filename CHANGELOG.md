@@ -296,6 +296,12 @@
 
 ### Fixed
 
+- The plugin check no longer runs checkout executables when POSIX `PATH` is
+  empty. With `PATH` empty or unset, plain mode skips both host checks and
+  strict mode fails. POSIX lookup continues past relative entries, the
+  current directory, the checkout tree and symlink loops. Windows still
+  resolves relative entries from the checkout root (#124).
+
 - Verify the wheel and sdist from exported source trees without `.git`, including
   overflow check copies. The source inventory scans `src/portula/` for Python
   package files, records directory symlinks without following them, and reports
@@ -304,11 +310,10 @@
   verifier compares the artifacts with the index (#97).
 
 - `scripts/check` reports when a native plugin validator is absent from `PATH`
-  and still checks the plugin manifests and skill files. It resolves and runs
-  validators from the checkout directory, including when POSIX `PATH` is
-  explicitly empty. The landing gate passes `--require-host-validators` and fails
-  if either `claude` or `agy` is missing. If the docs directory is read-only, the
-  check builds the docs in temporary storage and cleans up afterward. Validator
+  and still checks the plugin manifests and skill files. It runs validators
+  from the checkout directory. The landing gate passes `--require-host-validators`
+  and fails if either `claude` or `agy` is missing. If the docs directory is read-only,
+  the check builds the docs in temporary storage and cleans up afterward. Validator
   command echoes keep the logical host name on every platform. The gate was
   tested on Linux only and has not been run on macOS or Windows (#97).
 

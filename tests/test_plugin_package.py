@@ -293,10 +293,10 @@ def native_check(tmp_path, request):
         if windows_lookup:
             # Exercise the Windows executable lookup with runnable POSIX stubs.
             command = [sys.executable, "-c",
-                       "import runpy; "
-                       "m = runpy.run_path('scripts/check-plugins.py'); "
+                       "import runpy, sys; "
+                       "m = runpy.run_path(sys.argv.pop()); "
                        "m['native_command'].__kwdefaults__['platform'] = 'win32'; "
-                       "m['main']()"]
+                       "m['main']()", str(package / "scripts" / "check-plugins.py")]
         result = subprocess.run(
             command, cwd=package if relative_path is None else tmp_path,
             env=env, capture_output=True, text=True, timeout=30,
@@ -351,6 +351,18 @@ def test_plugin_check_runs_strict_claude_without_agy(native_check):
     assert calls[0]["args"][-1] == "--strict"
 
 
+def test_plugin_check_resolves_relative_path_from_checkout_on_windows(native_check):
+    # Run the unmodified script on Windows and simulate its .exe lookup on POSIX.
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="bin",
+                                 windows_lookup=os.name != "nt")
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert [call["host"] for call in calls] == ["claude"], output
+    assert "returned non-zero exit status 9" in output
+    assert "Skipped Claude host plugin validation" not in output
+    assert skipped_validator("Antigravity", "agy") in output.splitlines()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
 @pytest.mark.parametrize("path_value", ["bin", "", ".", "{checkout}", "/missing:.:/also-missing"])
 def test_plugin_check_ignores_checkout_path_entries(native_check, path_value):
@@ -381,6 +393,22 @@ def test_plugin_check_uses_host_directory_after_current_directory_entry(native_c
     result, calls = native_check("success", path_value=".:{host}", checkout_executable=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert [call["host"] for call in calls] == ["claude", "agy", "agy"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+def test_plugin_check_skips_symlink_loop_in_path(native_check, tmp_path):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        host = Path(directory)
+        loop = host / "loop"
+        loop.symlink_to(loop, target_is_directory=True)
+        # The usual /usr/bin/env shebang would search the looping PATH again for Python.
+        claude = host / "claude"
+        claude.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\n')
+        claude.chmod(0o755)
+        result, _ = native_check("success", hosts=(), path_value=f"{loop}:{host}")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (host / "claude.args").read_text().splitlines()[:2] == ["plugin", "validate"]
+        assert skipped_validator("Antigravity", "agy") in result.stdout.splitlines()
 
 
 @pytest.mark.parametrize("hosts, missing", [
