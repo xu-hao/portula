@@ -84,14 +84,40 @@ def read_pid(path: Path) -> int:
 
 
 def wait_gone(pid: int) -> None:
-    """Wait until *pid* has exited and been collected. Where pytest is PID 1 it adopts detached
-    processes, so it collects this one, as init does elsewhere."""
+    """Wait until *pid* has exited, collecting it if pytest adopted it."""
     def gone() -> bool:
         with contextlib.suppress(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
-        return not Path(f"/proc/{pid}").exists()
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return True
+        return stat.rpartition(")")[2].split()[0] == "Z"
 
     wait_for(gone, f"process {pid} to be gone")
+
+
+def test_wait_gone_accepts_an_unreaped_zombie() -> None:
+    parent = subprocess.Popen(
+        [sys.executable, "-c", "import subprocess, sys; "
+         "child = subprocess.Popen([sys.executable, '-c', 'pass']); "
+         "print(child.pid, flush=True); sys.stdin.read(); child.wait()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert parent.stdout is not None
+        pid = int(parent.stdout.readline())
+        stat_path = Path(f"/proc/{pid}/stat")
+        wait_for(lambda: stat_path.read_text().rpartition(")")[2].split()[0] == "Z",
+                 "child to become a zombie")
+        print(f"child {pid} state Z (unreaped)")
+        wait_gone(pid)
+    finally:
+        assert parent.stdin is not None
+        parent.stdin.close()
+        parent.wait(timeout=10)
+        if parent.stdout is not None:
+            parent.stdout.close()
 
 
 def processes_mentioning(text: str) -> list[int]:
