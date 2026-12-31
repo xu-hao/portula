@@ -1,0 +1,41 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Windows / Python ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    env:
+      PYTHONUTF8: '1'
+      PORTULA_STATE_DIR: ${{ runner.temp }}\portula-win\state
+      PORTULA_WINDOWS_TEST_ROOT: ${{ runner.temp }}\portula-win
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the wheel and verified Zellij
+        id: install
+        run: ./scripts/setup-windows-tests.ps1 -TestRoot $env:PORTULA_WINDOWS_TEST_ROOT
+      - name: Run the test suite
+        run: |
+          $root = $env:PORTULA_WINDOWS_TEST_ROOT
+          & "$root\venv\Scripts\python.exe" -m pytest -ra -o pythonpath= --basetemp "$root\p" tests
+      - name: Verify the built packages
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          & "$env:PORTULA_WINDOWS_TEST_ROOT\venv\Scripts\python.exe" scripts/verify-wheel.py
