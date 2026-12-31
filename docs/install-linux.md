@@ -2,6 +2,8 @@
 
 For Windows, see the [Windows guide](install-windows.md).
 
+The Linux walkthrough did not run steps 7–10.
+
 ## 1. Python
 
 ### Purpose
@@ -61,12 +63,13 @@ Install at least one supported host: [Codex](https://developers.openai.com/codex
 
 ```sh
 command -v codex
-# Alternatively: command -v claude, or command -v agy
+# For Claude Code: command -v claude
+# For Antigravity: command -v agy
 ```
 
 ### Expected result
 
-The selected host prints its path. The examples below use Codex; replace it with your selected host where appropriate.
+The path to the selected host appears. The examples below use Codex. Step 7 has commands for each host.
 
 ## 5. agroute and howhard
 
@@ -110,9 +113,13 @@ The command prints the installed portula version. Add the environment’s bin di
 
 ### Purpose
 
-The plugins supply the routing and coordinator skills and session-start integration. Install it in the host you chose; this example uses Codex.
+The portula plugin supplies the coordinator skills and session-start integration. Portfolio routing also uses the agroute and howhard skills from step 5.
 
 ### Commands
+
+Run the commands for the host you chose in step 4. For Claude Code or Antigravity, use the step 5 links for the companion skills.
+
+**Codex**
 
 ```sh
 codex plugin marketplace add xu-hao/agroute
@@ -123,9 +130,22 @@ codex plugin marketplace add xu-hao/portula
 codex plugin add portula@portula
 ```
 
+**Claude Code**
+
+```sh
+claude plugin marketplace add xu-hao/portula
+claude plugin install portula@portula
+```
+
+**Antigravity**
+
+```sh
+agy plugin install https://github.com/xu-hao/portula
+```
+
 ### Expected result
 
-The host reports installation. In Codex, open /hooks and approve the plugin hook; without trust, role discovery and conversation resumption do not work. For other hosts, use their plugin commands from the [CLI reference](cli.md#session-hooks).
+The host reports that portula is installed. In Codex, open `/hooks` and approve the plugin hook so portula can discover the coordinator's role and resume its conversation.
 
 ## 8. Sign in to the host
 
@@ -135,13 +155,15 @@ The host needs an authenticated account before it can open a coordinator.
 
 ### Commands
 
+For Codex, run the command below. For Claude Code or Antigravity, follow the sign-in instructions from step 4.
+
 ```sh
 codex login
 ```
 
 ### Expected result
 
-Complete the host’s sign-in prompts. Substitute the login procedure documented by your chosen host.
+Complete the host’s sign-in prompts.
 
 ## 9. First coordinator
 
@@ -151,13 +173,15 @@ Start the global portfolio coordinator in any working directory.
 
 ### Commands
 
+If you chose Claude Code or Antigravity, use `--host claude` or `--host agy` in the command below.
+
 ```sh
 portula coord --host codex
 ```
 
 ### Expected result
 
-A tmux session opens with your host and a portula status bar. Ask it to coordinate a project. Use the host name you installed.
+A tmux session opens with your host and a portula status bar. Ask it to coordinate a project.
 
 ## 10. Detach and return
 
@@ -215,6 +239,8 @@ pip confirms removal. The default state is `${XDG_STATE_HOME:-~/.local/state}/po
 Resolve missing prerequisites or unsafe state ownership before trying again.
 
 ### Commands
+
+Use the host you selected in step 9.
 
 ```sh
 portula coord --host codex

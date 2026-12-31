@@ -4,7 +4,8 @@
 
 ### Changed
 
-- Add matching standalone Linux and Windows install guides, linked from the quickstart (#99).
+- Add matching standalone Linux and Windows install guides, linked from the quickstart,
+  with plugin installation commands for Codex, Claude Code, and Antigravity (#99).
 
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned

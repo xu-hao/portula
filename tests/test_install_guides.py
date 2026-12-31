@@ -4,6 +4,30 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+FENCED_BLOCK = re.compile(
+    r"^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
+    r"(?P<commands>.*?)^[ \t]*(?P=fence)(?P=marker)*[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+
+POWERSHELL_FORMS = re.compile(
+    r"^[ \t]*(?:PS[ \t]+.*>|&[ \t]+|(?:pwsh|powershell)\b)"
+    r"|\$\{?env:|\b[\w-]+\.(?:exe|ps1)\b"
+    r"|(?<!\w)(?:[a-z]:\\|\.\.?\\)"
+    r"|\b(?:add|clear|copy|enter|expand|export|foreach|get|import|invoke|join|move|new|"
+    r"out|pop|push|read|remove|rename|resolve|select|set|split|start|stop|test|where|write)"
+    r"-[a-z]\w*(?=\s|$|[|;)])",
+    re.IGNORECASE,
+)
+
+POSIX_FORMS = re.compile(
+    r"(?:^|[;&|()])[ \t]*(?:\$[ \t]+|(?:sudo|apt(?:-get)?|command|export|chmod|source|"
+    r"python3|cat|rm|touch|which|bash|sh|tmux)\b|mkdir[ \t]+-p\b|[a-z_]\w*=)"
+    # Match path prefixes at a token boundary without matching slashes in URLs.
+    r"|(?<![\w:/-])(?:/[\w.-]|\.\.?/|~/|\$(?:HOME|\{HOME\})/)",
+    re.IGNORECASE,
+)
+
 
 def structure(text):
     return [line for line in text.splitlines()
@@ -11,8 +35,8 @@ def structure(text):
 
 
 def test_install_guides_have_matching_structure():
-    linux = (ROOT / 'docs/install-linux.md').read_text()
-    windows = (ROOT / 'docs/install-windows.md').read_text()
+    linux = (ROOT / 'docs/install-linux.md').read_text(encoding='utf-8')
+    windows = (ROOT / 'docs/install-windows.md').read_text(encoding='utf-8')
     sections = structure(linux)
     assert sections == structure(windows)
     assert len(sections) == 13 * 4
@@ -23,11 +47,14 @@ def test_install_guides_have_matching_structure():
 
 
 def test_install_guide_commands_are_platform_specific():
-    linux = (ROOT / 'docs/install-linux.md').read_text()
-    windows = (ROOT / 'docs/install-windows.md').read_text()
-    assert not re.search(r'(?im)^\s*PS\s+[^\n]*>|\b[\w-]+\.exe\b', linux)
-    for block in re.findall(r'```[^\n]*\n(.*?)```', windows, re.S):
-        assert not re.search(
-            r'(?m)^\s*(?:\$\s+|(?:sudo|apt(?:-get)?|command|export|chmod|source|python3|cat|rm|touch|which|bash|sh)\b|mkdir\s+-p\b|\./)',
-            block,
-        )
+    linux = (ROOT / 'docs/install-linux.md').read_text(encoding='utf-8')
+    windows = (ROOT / 'docs/install-windows.md').read_text(encoding='utf-8')
+    for platform, guide, foreign_forms in (
+        ('Linux', linux, POWERSHELL_FORMS),
+        ('Windows', windows, POSIX_FORMS),
+    ):
+        blocks = list(FENCED_BLOCK.finditer(guide))
+        assert blocks, f'{platform} guide has no fenced command blocks'
+        for block in blocks:
+            for line in block['commands'].splitlines():
+                assert not foreign_forms.search(line), f'{platform} guide has foreign shell syntax: {line}'

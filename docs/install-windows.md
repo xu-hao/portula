@@ -2,7 +2,7 @@
 
 For Linux, see the [Linux guide](install-linux.md).
 
-Use a normal PowerShell window, not one opened with “Run as administrator”. The host would receive administrator rights too, and portula may refuse its state files with “belongs to another user”.
+Use a normal PowerShell window opened without “Run as administrator”. Claude Code and Codex inherit administrator rights from an elevated window, and portula may refuse its state files with “belongs to another user”.
 
 No step in this guide has been run on Windows; commands and behavior require a Windows test.
 
@@ -60,23 +60,25 @@ The executable path and a version of 0.44.0 or newer except 0.46.0 appear. Resta
 
 ### Purpose
 
-Install a supported native Windows host, for example [Codex](https://developers.openai.com/codex/cli/). Its native executable must be on PATH; a command shim alone is insufficient.
+Install at least one supported host using its native Windows installation instructions. Choose [Codex](https://developers.openai.com/codex/cli/), [Claude Code](https://code.claude.com/docs/en/setup), or [Antigravity](https://antigravity.google/docs/install/?tab=cli). Put its native `.exe` on PATH. A command shim alone is insufficient. The minimum Codex release for this workflow is unverified and still needs confirmation.
 
 ### Commands
 
 ```powershell
 Get-Command codex.exe
+# For Claude Code: Get-Command claude.exe
+# For Antigravity: Get-Command agy.exe
 ```
 
 ### Expected result
 
-The path to the native executable appears. The examples below use Codex.
+The path to the selected native executable appears. The examples below use Codex. Step 7 has commands for each host.
 
 ## 5. agroute and howhard
 
 ### Purpose
 
-Both CLIs are required for every coordinator launch. The first Windows-capable agroute release is `<AGROUTE_WINDOWS_VERSION>` and howhard is `<HOWHARD_WINDOWS_VERSION>`; agroute 0.20.0 and howhard 7.3.3 do not support Windows. Install those Windows-capable releases and their host skills using their [agroute](https://github.com/xu-hao/agroute) and [howhard](https://github.com/xu-hao/howhard) instructions.
+Both CLIs are required for every coordinator launch. The first Windows-capable releases of agroute (`<AGROUTE_WINDOWS_VERSION>`) and howhard (`<HOWHARD_WINDOWS_VERSION>`) still need confirmation. Agroute 0.20.0 and howhard 7.3.3 lack Windows support. Once the versions are confirmed, follow the [agroute](https://github.com/xu-hao/agroute) and [howhard](https://github.com/xu-hao/howhard) instructions to install the Windows-capable releases and their host skills.
 
 ### Commands
 
@@ -111,9 +113,13 @@ The command prints the installed portula version. Add the environment’s Script
 
 ### Purpose
 
-The plugins supply the routing and coordinator skills and session-start integration. Install it in your host; this example uses Codex.
+The portula plugin supplies the coordinator skills and session-start integration. Portfolio routing also uses the agroute and howhard skills from step 5.
 
 ### Commands
+
+Run the commands for the host you chose in step 4. For Claude Code or Antigravity, use the step 5 links for the companion skills.
+
+**Codex**
 
 ```powershell
 codex.exe plugin marketplace add xu-hao/agroute
@@ -124,9 +130,22 @@ codex.exe plugin marketplace add xu-hao/portula
 codex.exe plugin add portula@portula
 ```
 
+**Claude Code**
+
+```powershell
+claude.exe plugin marketplace add xu-hao/portula
+claude.exe plugin install portula@portula
+```
+
+**Antigravity**
+
+```powershell
+agy.exe plugin install https://github.com/xu-hao/portula
+```
+
 ### Expected result
 
-The host reports installation. In Codex, open /hooks and approve the plugin hook; without trust, role discovery and conversation resumption do not work. For other hosts, use their plugin commands from the [CLI reference](cli.md#session-hooks).
+The host reports that portula is installed. In Codex, open `/hooks` and approve the plugin hook so portula can discover the coordinator's role and resume its conversation.
 
 ## 8. Sign in to the host
 
@@ -135,6 +154,8 @@ The host reports installation. In Codex, open /hooks and approve the plugin hook
 The host needs an authenticated account before it can open a coordinator.
 
 ### Commands
+
+For Codex, run the command below. For Claude Code or Antigravity, follow the sign-in instructions from step 4.
 
 ```powershell
 codex.exe login
@@ -151,6 +172,8 @@ Complete the host’s sign-in prompts.
 Start the global portfolio coordinator in any working directory.
 
 ### Commands
+
+If you chose Claude Code or Antigravity, use `--host claude` or `--host agy` in the command below.
 
 ```powershell
 portula coord --host codex
@@ -216,6 +239,8 @@ pip confirms removal. The default state is `%LOCALAPPDATA%\portula`; optional co
 Resolve missing prerequisites or unsafe state ownership before trying again.
 
 ### Commands
+
+Use the host you selected in step 9.
 
 ```powershell
 portula coord --host codex
