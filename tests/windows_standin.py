@@ -7,6 +7,8 @@ import subprocess
 import sys
 import time
 
+from portula import process
+
 
 def record(folder: Path, name: str, payload: object) -> None:
     pending = folder / (name + ".tmp")
@@ -18,8 +20,8 @@ def main() -> None:
     name = Path(sys.argv[0]).stem.lower()
     args = sys.argv[1:]
     folder = Path(os.environ["WINDOWS_TEST_OUTPUT"])
-    if name == "git":
-        record(folder, "unexpected-git", True)
+    if name in ("git", "win-ci-tool"):
+        record(folder, f"unexpected-{name}", True)
         sys.exit(23)
     if name == "agr":
         assert args == ["usage", "show", "--json"], args
@@ -39,18 +41,32 @@ def main() -> None:
 
     source = "import time; time.sleep(90)"
     child = subprocess.Popen([sys.executable, "-c", source])
+    detached = None
+    if os.environ.get("WINDOWS_TEST_DETACHED") == "1":
+        detached = subprocess.Popen(
+            [sys.executable, "-c", source], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
     origin = subprocess.check_output(
         [sys.executable, "-I", "-c",
          "from portula.process import launch_origin; print(launch_origin('win-ci'))"],
         text=True, timeout=10,
     ).strip()
+    ancestor = next(
+        pid for pid in process.ancestor_pids()
+        if Path(process.win32_process_executable(pid) or "").stem.lower() == name
+    )
     record(folder, name, {
-        "exe_pid": os.getppid(), "child_pid": child.pid, "argv": args, "origin": origin,
+        "exe_pid": ancestor, "child_pid": child.pid, "argv": args, "origin": origin,
         "marker": os.environ.get("WINDOWS_TEST_MARKER"), "console": sys.stdin.isatty(),
+        "detached_pid": detached.pid if detached is not None else None,
     })
     print(f"Ready: {name}", flush=True)
     try:
-        time.sleep(90)
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline and not (folder / "exit-host").exists():
+            time.sleep(0.1)
     finally:
         child.kill()
         child.wait()

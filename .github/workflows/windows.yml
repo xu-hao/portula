@@ -34,10 +34,6 @@ jobs:
           ./scripts/setup-windows-tests.ps1 -TestRoot $root
           "PORTULA_WINDOWS_TEST_ROOT=$root" >> $env:GITHUB_ENV
           "PORTULA_STATE_DIR=$env:PORTULA_STATE_DIR" >> $env:GITHUB_ENV
-      - name: Run the test suite
-        run: |
-          $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" -m pytest -ra -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py tests
       - name: Verify the built packages
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
@@ -47,3 +43,8 @@ jobs:
         run: |
           $root = $env:PORTULA_WINDOWS_TEST_ROOT
           & "$root\venv\Scripts\python.exe" -m pytest -ra -o pythonpath= --basetemp "$root\n" tests/test_windows_native.py
+      - name: Run the test suite
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          $root = $env:PORTULA_WINDOWS_TEST_ROOT
+          & "$root\venv\Scripts\python.exe" -m pytest -ra --tb=short -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py tests

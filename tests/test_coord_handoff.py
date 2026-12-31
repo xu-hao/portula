@@ -16,7 +16,7 @@ import uuid
 import pytest
 
 import legacy_stores
-from coordinator_pane import SRC, Pane
+from coordinator_pane import SRC, Pane, write_windows_executable
 from portula import coord
 from portula.cli import main as cli_main
 from portula.config import load_config
@@ -45,6 +45,8 @@ def run_cli(
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Invoke ``portula.cli.main`` in-process with isolated streams and environment."""
+    if sys.platform == "win32" and argv[0] in ("coord", "attach", "_coord-run"):
+        pytest.skip("this lifecycle fixture exercises the POSIX tmux CLI and its script hosts")
     out = io.StringIO()
     err = io.StringIO()
     clean_env = {
@@ -164,7 +166,10 @@ def write_executable(path: Path, body: str) -> Path:
     if path.name == "codex":  # one from before --no-daemon, unless the test says otherwise
         body = f"import sys\nif sys.argv[1:] == ['--help']:\n    sys.exit()\n{body}"
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(0o755)
+    if sys.platform == "win32":
+        write_windows_executable(path)
+    else:
+        path.chmod(0o755)
     return path
 
 

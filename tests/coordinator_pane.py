@@ -11,10 +11,31 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from portula import process
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 HOSTS = ("claude", "codex", "agy")
+
+
+def write_windows_executable(path: Path) -> Path:
+    """Wrap a test Python script in the native console shim used for wheel entry points."""
+    from distlib.scripts import ScriptMaker
+
+    launcher = path.with_suffix(".py")
+    launcher.write_text(
+        f"#!python\nimport runpy\nrunpy.run_path({str(path)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    maker = ScriptMaker(str(path.parent), str(path.parent))
+    maker.executable = sys.executable
+    maker.clobber = True
+    try:
+        maker.make(launcher.name)
+    finally:
+        launcher.unlink()
+    return path.with_suffix(".exe")
 
 # A host runs the steps it reads from stdin, at once if told so, and prints their results.
 _HOST = f"""#!{sys.executable}
@@ -40,7 +61,12 @@ print(json.dumps(results))
 _LOOP = """
 import subprocess, sys
 host, *launcher = sys.argv[sys.argv.index("--") + 1:]
-proc = subprocess.run([*launcher, host] if launcher else [host, host], executable=None if launcher else sys.executable)
+if launcher:
+    proc = subprocess.run([*launcher, host])
+elif sys.platform == "win32":
+    proc = subprocess.run([host])
+else:
+    proc = subprocess.run([host, host], executable=sys.executable)
 sys.exit(proc.returncode)
 """
 
@@ -52,21 +78,31 @@ class Pane:
         self.bin = folder / "_pane_bin"
         self.bin.mkdir(exist_ok=True)
         for host in HOSTS:
-            (self.bin / host).write_text(_HOST, encoding="utf-8")
-            (self.bin / host).chmod(0o755)
+            file = self.bin / host
+            file.write_text(_HOST, encoding="utf-8")
+            if sys.platform == "win32":
+                write_windows_executable(file)
+            else:
+                file.chmod(0o755)
 
     @staticmethod
     def portula(*argv: str, stdin: object = "") -> dict[str, object]:
         """Return the step that runs one portula command, as a host runs a hook: through a shell."""
         text = stdin if isinstance(stdin, str) else json.dumps(stdin)
-        return {"argv": ["sh", "-c", '"$@"; exit $?', "sh", sys.executable, "-m", "portula", *argv], "stdin": text}
+        command = [sys.executable, "-m", "portula", *argv]
+        if sys.platform != "win32":
+            command = ["sh", "-c", '"$@"; exit $?', "sh", *command]
+        return {"argv": command, "stdin": text}
 
     def agent(
         self, host: str, *steps: Mapping[str, object], wrapper: Sequence[str] = ()
     ) -> dict[str, object]:
         """Return the step that starts another agent, which runs *steps*."""
+        if sys.platform == "win32" and wrapper and wrapper[0] == "sh":
+            pytest.skip("requires a POSIX shell wrapper or exec")
+        executable = self.bin / (host + ".exe" if sys.platform == "win32" else host)
         return {
-            "argv": [*wrapper, str(self.bin / host)],
+            "argv": [*wrapper, str(executable)],
             "stdin": json.dumps({"steps": steps, "at_once": False}),
         }
 
@@ -80,8 +116,10 @@ class Pane:
     ) -> list[tuple[int, str, str]]:
         """Run *steps* in the host that the loop launched with *env*; return what each one gave."""
         loop = [sys.executable, "-P", "-c", _LOOP, "_coord-run", "--name", env["PORTULA_BATON_NAME"]]
+        host = env["PORTULA_HOST"]
+        executable = self.bin / (host + ".exe" if sys.platform == "win32" else host)
         proc = subprocess.run(
-            [*loop, "--", str(self.bin / env["PORTULA_HOST"]), *launcher],
+            [*loop, "--", str(executable), *launcher],
             input=json.dumps({"steps": steps, "at_once": at_once}),
             cwd=cwd,
             env={**os.environ, "PYTHONPATH": str(SRC), "PWD": str(cwd), **env},
