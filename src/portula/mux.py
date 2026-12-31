@@ -946,8 +946,8 @@ def _default_resolver(
 class ZellijBackend(MuxBackend[ZellijTarget]):
     """The native Windows multiplexer: one private Zellij session per baton, with no fallback.
 
-    *platform*, *resolver*, *runner*, and the clock are injectable, so every branch runs on any
-    host without Zellij or Windows.
+    The platform, executable resolver, command runner, named-pipe probe, and clock
+    are injectable for testing without Zellij or Windows.
     """
 
     name = "zellij"
@@ -958,6 +958,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         platform: str = sys.platform,
         runner: MuxRunner | None = None,
         resolver: Callable[[Mapping[str, str]], str | None] | None = None,
+        named_pipe_exists: Callable[[str], bool] | None = None,
         python: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
@@ -967,6 +968,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         self.platform = platform
         self._runner = runner or _subprocess_runner
         self._resolver = resolver or _default_resolver(platform)
+        self._named_pipe_exists = named_pipe_exists
         self._python = python
         self._monotonic = monotonic
         self._sleep = sleep
@@ -1172,7 +1174,8 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
             # Zellij can remove an unreadable marker while its named pipe is still live.
             pipe = "\\\\.\\pipe\\" + str(path)
             try:
-                present = win32.get_ops().named_pipe_exists(pipe)
+                check_pipe = self._named_pipe_exists or win32.get_ops().named_pipe_exists
+                present = check_pipe(pipe)
             except OSError as exc:
                 raise PortulaError(f"zellij: cannot check session named pipe {pipe}: {exc}") from exc
             if present:

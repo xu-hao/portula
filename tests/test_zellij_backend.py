@@ -17,7 +17,6 @@ import stat
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -221,6 +220,7 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
     fake = FakeZellij()
     backend = ZellijBackend(
         platform="win32", runner=fake, resolver=lambda env: EXE,
+        named_pipe_exists=fake.named_pipes.__contains__,
         python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
     )
     bin_dir = tmp_path / "zellij-bin"
@@ -239,7 +239,6 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
     monkeypatch.setattr(mux, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(coord, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(tui, "select_mux_backend", lambda platform=None: backend)
-    monkeypatch.setattr(win32, "get_ops", lambda: SimpleNamespace(named_pipe_exists=fake.named_pipes.__contains__))
     return Zellij(fake, backend, tmp_path / "state", env)
 
 
