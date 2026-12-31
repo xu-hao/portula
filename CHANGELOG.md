@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Windows batch quota commands accept a protected scratch path whose ancestor is
+  owned by the Windows TrustedInstaller service. Other users' ACL grants remain
+  restricted as before (#88).
+
 - Zellij host-exit cleanup shares the start lock with replacements and closes
   the session after a handoff followed by release. Managed panes report stop
   failures. A failed listing or an unlisted session with a remaining socket,

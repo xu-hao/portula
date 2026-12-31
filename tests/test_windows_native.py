@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 import json
 import os
 import secrets
@@ -15,6 +16,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from typing import TYPE_CHECKING
 
@@ -354,9 +356,7 @@ def test_repository_local_git_is_never_executed(native: dict) -> None:
     assert Path(json.loads(result.stdout)["capture_root"]) == native["repo"]
 
 
-def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
-    # private_home redirects the in-process Windows known folder independently of the child env.
-    Path(os.environ["LOCALAPPDATA"]).mkdir(parents=True, exist_ok=True)
+def test_batch_agr_does_not_start_programs_from_the_repo(native: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     (native["bin"] / "agr.exe").unlink()
     (native["bin"] / "agr.cmd").write_text("@win-ci-tool.exe\n", encoding="ascii")
     standin(native["repo"], "win-ci-tool")
@@ -365,12 +365,20 @@ def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
         'print(\'{"format":"agroute-usage-snapshot-v1","agents":{}}\')\n', encoding="ascii",
     )
     write_windows_executable(benign)
-    try:
-        snapshot = quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
-    except PortulaError as exc:
-        if (native["out"] / "unexpected-win-ci-tool").exists():
-            raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel") from exc
-        raise
+    # The runner's test temp drive has an untrusted root owner. Use a disposable
+    # profile directory and keep private_home's isolated child environment.
+    local_appdata = win32._Native().known_folder("LOCALAPPDATA")
+    ops = win32.get_ops()
+    with tempfile.TemporaryDirectory(prefix="portula-test-", dir=local_appdata) as scratch:
+        monkeypatch.setattr(win32, "_ops", replace(
+            ops, known_folder=lambda name: scratch if name == "LOCALAPPDATA" else ops.known_folder(name),
+        ))
+        try:
+            snapshot = quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
+        except PortulaError as exc:
+            if (native["out"] / "unexpected-win-ci-tool").exists():
+                raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel") from exc
+            raise
     if (native["out"] / "unexpected-win-ci-tool").exists():
         raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel")
     assert snapshot["format"] == "agroute-usage-snapshot-v1"

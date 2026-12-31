@@ -435,8 +435,11 @@ keep the caller-selected working directory. [Windows command search](https://lea
    and rule out permissions that let other users replace an ancestor. The volume root
    may grant `0x4` (`FILE_ADD_SUBDIRECTORY`) for creating unrelated siblings. Portula
    also refuses reparse points (filesystem entries that can redirect a path) and scratch
-   under a Git checkout. The trusted identities for ancestors are the current user, Windows
-   System, and the built-in Administrators group. [Windows file access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+   under a Git checkout. The trusted identities for ancestor owners are the current user,
+   Windows System, the built-in Administrators group, and the Windows TrustedInstaller
+   service. TrustedInstaller commonly owns the system volume root; trusting its owner SID
+   does not exempt its DACL grants from the checks. Other identities' grants remain limited
+   to the same read/traverse rights, plus `0x4` at the volume root. [Windows file access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
 3. On the first invocation, Portula creates `portula-quota` under Local AppData with a
    user-only DACL. It compares both Local AppData and the scratch root with the process
    and coordinator start folders by filesystem identity. An 8.3 short name or a junction
@@ -448,6 +451,8 @@ keep the caller-selected working directory. [Windows command search](https://lea
 | Scenario | Batch launches |
 | --- | --- |
 | Local `TEMP`, verified Local AppData, quota refresh needs a probe | 3, each in its own directory |
+| TrustedInstaller owns the volume root, with only read/traverse and `0x4` granted to other users | 1 for a single read, if all other checks pass |
+| TrustedInstaller owns the volume root, but another user has `0x40` there | 0 |
 | A substituted drive hides even 1 ancestor, or a start-folder alias identifies the scratch root | 0 |
 | Local AppData is the current folder, or grants another user permission to create a subdirectory | 0 |
 | An ancestor grants another user `FILE_DELETE_CHILD`, even with a private leaf | 0 |

@@ -385,6 +385,8 @@ directories by filesystem identity, including short names and junction aliases. 
 current directory. It refuses batch launches when it cannot verify those permissions or when
 `TEMP` is a UNC network path. `cmd.exe` can discard a UNC working directory. See the
 [Windows batch launch report](windows-and-mux-backend.md#when-a-batch-file-is-allowed).
+Windows TrustedInstaller is accepted as an ancestor owner; its ownership does not relax
+the restrictions on ACL grants.
 
 ## Limits
 

@@ -42,6 +42,7 @@ FILE_ADD_SUBDIRECTORY = 0x4
 INHERIT_ONLY_ACE = 0x8
 SYSTEM_SID = "S-1-5-18"
 ADMINISTRATORS_SID = "S-1-5-32-544"
+TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 
 
 @dataclass(frozen=True)
@@ -196,7 +197,9 @@ def check_scratch_ancestors(directories: Sequence[Path], *, ops: Win32Ops) -> No
     for index, directory in enumerate(directories):
         # The native security call opens the last component without following reparse points.
         info = ops.security(directory)
-        if info.owner not in trusted or not info.dacl_present or info.dacl is None:
+        # TrustedInstaller owns standard Windows system-volume roots. Trust its
+        # ownership, but do not exempt its ACEs from the ordinary grant checks.
+        if info.owner not in trusted | {TRUSTED_INSTALLER_SID} or not info.dacl_present or info.dacl is None:
             raise PortulaError(f"quota: cannot verify ownership or permissions on {directory}")
         allowed = DIRECTORY_READ_ACCESS
         if index == 0:

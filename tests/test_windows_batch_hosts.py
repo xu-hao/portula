@@ -457,6 +457,7 @@ def batch_scratch(windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize("unsafe_parent", [
     "current folder", "short name", "substituted drive", "foreign writable", "ancestor delete child",
+    "trustedinstaller with foreign write",
 ])
 def test_batch_quota_refuses_an_unsafe_scratch_parent(
     zellij: Zellij, windows: Windows, batch_scratch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsafe_parent: str
@@ -473,6 +474,8 @@ def test_batch_quota_refuses_an_unsafe_scratch_parent(
         monkeypatch.setattr(quota.Path, "cwd", staticmethod(lambda: ShortName(drive / "LOCAL~1")))
     elif unsafe_parent == "substituted drive":
         monkeypatch.setattr(win32.get_ops(), "volume_root", lambda _root: drive.parent)
+    elif unsafe_parent == "trustedinstaller with foreign write":
+        fake.security[drive] = win32.SecurityInfo(win32.TRUSTED_INSTALLER_SID, (win32.Ace(OTHER, 0x40),))
     else:
         candidate, mask = (parent, 0x4) if unsafe_parent == "foreign writable" else (parent.parent, 0x40)
         fake.security[candidate] = win32.SecurityInfo(PRIVATE.owner, (*PRIVATE.dacl, win32.Ace(OTHER, mask)))
@@ -483,6 +486,23 @@ def test_batch_quota_refuses_an_unsafe_scratch_parent(
     assert "cannot prepare a working directory" in err
     assert windows.launched == []
     assert not list(parent.iterdir())
+
+
+def test_batch_quota_accepts_protected_trustedinstaller_volume_root(
+    zellij: Zellij, windows: Windows, batch_scratch, tmp_path: Path
+) -> None:
+    drive, _, fake = batch_scratch
+    # The system volume root has this owner and permits read/traverse and
+    # creation of unrelated root-level directories on the Windows runner.
+    fake.security[drive] = win32.SecurityInfo(
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        (win32.Ace("S-1-5-11", 4), win32.Ace("S-1-5-32-545", 0x1200A9),
+         win32.Ace("S-1-5-18", 0x1F01FF)),
+    )
+    _, _, repo = baton_on(zellij, tmp_path, "codex")
+    code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", cwd=repo)
+    assert code == 0, err
+    assert any("usage" in argv for argv in windows.launched)
 
 
 @pytest.mark.parametrize("temp", [r"\\server\share\temp", r"\\?\UNC\server\share\temp"])
