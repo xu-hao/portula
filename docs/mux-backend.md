@@ -88,7 +88,8 @@ The backend assumes:
 2. Only portula writes inside `<state-root>/zellij/`.
 3. A session name that ends in a hash of the state root and baton name is not
    chosen by anything else.
-4. The discovery path and named pipe follow Zellij's name-based IPC layout.
+4. Zellij uses the contract-version-1 discovery directory and supplies its IPC
+   identity to the coordinator pane on releases that generate session IDs.
 
 ### The version gate
 
@@ -143,7 +144,7 @@ and with the caller's `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`,
 its own Zellij cannot redirect it.
 
 A session is the baton's own when it is listed under exactly that name, the
-launch record on disk equals the one recomputed for the target, and, if it has
+ownership fields in the launch record match those recomputed for the target, and, if it has
 terminal panes, at least one is titled exactly `portula-coord:<session>` or
 `portula-org:<session>`, the names the layout and the org key give their panes.
 Only the title is compared. A pane's command is never read, because it holds the
@@ -153,12 +154,19 @@ that mentions `portula-org:<session>`, or a repository under a folder named
 probe costs one `list-sessions` call when the session is absent and two calls,
 adding `action list-panes --json --state --command`, when it is present.
 When the listing omits the exact name, portula checks
-`<state-root>/zellij/sock/contract_version_1/<session>`. On Unix this is the socket
+`<state-root>/zellij/sock/contract_version_1/<ipc_name>`. The launch record
+stores the display name for 0.44 and 0.45. Starting with the supported 0.46
+releases, the coordinator pane records the `ZELLIJ_SESSION_ID` that its server
+supplies. This can also be the display name if Zellij fell back to name-based
+registration. The snapshot excludes the caller’s ID so it cannot replace the
+pane’s own ID. If the pane never recorded its identity, or an older launch
+record lacks it, an omitted session stays `unknown`. On Unix this is the socket
 Zellij uses to contact the server. On Windows it is a discovery marker, a file
 holding the server's process ID. Zellij 0.44.0 can remove an unreadable marker
 while the server's named pipe, the endpoint clients use to talk to that server,
 is still live. For a missing marker on Windows, portula checks the pipe by
-prefixing the marker path with `\\.\pipe\`. One `WaitNamedPipeW` call requests a
+prefixing the marker path with `\\.\pipe\`. It also checks the
+`-reply` endpoint used by paired pipes. Each `WaitNamedPipeW` call requests a
 1 ms wait and opens no connection. A successful wait or error 121
 (`ERROR_SEM_TIMEOUT`, the pipe had no available instance during the wait)
 counts as present. Error 2 (`ERROR_FILE_NOT_FOUND`) counts as missing. Any
@@ -182,14 +190,20 @@ other error preserves uncertainty, including error 5 (`ERROR_ACCESS_DENIED`).
 ### Lifecycle
 
 On Linux the complete socket pathname is
-`<state-root>/zellij/sock/contract_version_1/<session>`. Count its filesystem
+`<state-root>/zellij/sock/contract_version_1/<ipc_name>`. Count its filesystem
 bytes, including separators. A Linux pathname socket needs a terminating zero
 in its 108-byte address field, leaving 107 bytes for the path. A local bind
 probe accepted 104 and 107 bytes and rejected 108 and 120. With Zellij 0.44.0
 on Linux, sessions at both accepted lengths started, reported a live pane, and
 stopped. At the two longer lengths portula reports the measured byte count and
 limit before launching. A shorter state directory leaves more room for the
-session name. The boundary cases run in `tests/test_zellij_backend.py`.
+session name. The 0.44.0 display name for baton `ops` is 24 ASCII bytes
+(8 for `portula-`, 3 for `ops`, 1 separator and 12 hash digits). In 0.46.2
+the generated ID is 12 hexadecimal digits. With a 92-byte directory prefix
+including its final separator, the old layout needs 116 bytes and the new one
+needs 104. Preflight uses the detected version. If the session index fails and
+Zellij falls back to a longer display name, the launch itself may fail.
+The boundary cases run in `tests/test_zellij_backend.py`.
 Native Windows and macOS were not run. The Windows socket limit is unknown.
 The pathname length check applies only when using the Linux Zellij backend.
 
@@ -408,10 +422,10 @@ baton is still released, the loop stops the session and its org pane. If the
 baton has a newer active generation, the loop skips the kill to protect a
 replacement. An external Zellij client can still replace a session without
 taking portula's lock. The check for an omitted session assumes Zellij's
-contract-version-1 discovery path and the name-based pipe path used by 0.44.0.
-Zellij releases that use an internal session ID can put the marker and pipe
-under that ID, outside this check. The Windows named-pipe behavior was tested
-only through injected Win32 calls on Linux. The printed PowerShell attach line leaves
+contract-version-1 discovery path. Windows pipe naming and wait results were
+tested through injected Win32 calls on Linux. Native Windows and macOS were
+not run. Concurrent Windows start/stop locking, actual PowerShell attachment,
+and the Windows socket limit remain unverified. The printed PowerShell attach line leaves
 `ZELLIJ_SOCKET_DIR` set, and the inherited Zellij variables cleared, in the shell
 that runs it.
 

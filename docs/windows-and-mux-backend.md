@@ -141,8 +141,8 @@ Without the hash, `team.ops` and `team_ops` would share a name, because `.` is r
 A name is a claim, not a proof. A Zellij session is the baton's own when 3 things hold:
 
 1. It is listed under *exactly* that name. A longer name with the same start is another session.
-2. The **launch record** `launch.json` in the state folder equals the one portula computes for
-   this baton now.
+2. The **launch record** `launch.json` in the state folder has the ownership fields portula computes
+   for this baton.
 3. If it has terminal panes, one of them is titled exactly `portula-coord:<session>` or
    `portula-org:<session>`.
 
@@ -228,8 +228,16 @@ exits after a release, the session is stopped as above. When it exits after a ha
 starts in the pane, and portula does not stop the session.
 
 `stop` checks ownership, kills the session by its exact name, and removes its files
-only after confirming absence. If the listing omits the name, a remaining marker
-or named pipe still keeps the launch record. Each command, including the listing
+only after confirming absence. If the listing omits the display name, portula
+checks the recorded IPC name. For 0.44 and 0.45 this is the display name. For
+supported 0.46 releases the coordinator records the name Zellij passed into its
+pane, normally a 12-digit hexadecimal ID. A missing identity, remaining marker,
+live request or reply pipe, or inconclusive pipe check keeps the launch record.
+On Linux the preflight measures the version-specific socket path.
+Native Windows and macOS were not run. The Windows pipe names and wait results
+were exercised through injected Win32 calls on Linux. Concurrent Windows
+start/stop locking, actual PowerShell attachment and the Windows socket limit
+remain unverified. Each command, including the listing
 after deletion of a saved session, can take up to 30 seconds. If the kill ends the
 loop in its own pane, a later stop can confirm absence and clean up. See the
 [Zellij backend lifecycle](mux-backend.md#lifecycle).

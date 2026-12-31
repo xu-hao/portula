@@ -8,7 +8,10 @@
   the session after a handoff followed by release. Managed panes report stop
   failures. A failed listing or an unlisted session with a remaining socket,
   marker, or Windows named pipe preserves the launch record for retry. On Linux,
-  Zellij starts report socket paths over 107 bytes before launch. Explicit Windows
+  Zellij starts measure the display-name path for 0.44–0.45 and the 12-byte ID
+  path for supported 0.46 releases against the 107-byte limit. Stops check the
+  recorded IPC name, including the Windows reply pipe, and retain the record
+  when the identity is unknown. Explicit Windows
   backend selection uses native `.exe` lookup and PowerShell attach commands (#85).
 
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
