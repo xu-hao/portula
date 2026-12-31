@@ -47,7 +47,7 @@ configured in `[gate]` in `agcoord.toml` passes `--require-host-validators` to
 and name any missing validator when `claude` or `agy` is absent.
 
 For standalone Sphinx and build runs on an overflow pool, put output under `/tmp`,
-for example with `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` or
+for example with `python -m sphinx -E -W --keep-going -b html docs /tmp/docs-html` or
 `python -m build --no-isolation -o /tmp/dist`.
 
 The check runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
@@ -145,7 +145,9 @@ can check out `CLAUDE.md` as a plain file containing `AGENTS.md` when `core.syml
 is false. In that checkout the sdist must store a regular file containing exactly
 `AGENTS.md`. With a symlink checkout the sdist must store a symlink to
 `AGENTS.md`. The suite verifies the expected archive type and rejects wrong
-link targets. Build release archives on Linux to retain executable mode bits.
+link targets. The Linux sdist suite requires symlink support and a real `CLAUDE.md`
+symlink. With `core.symlinks=false`, it exits 1 at `scripts/verify-wheel.py:336`.
+Build release archives on Linux to retain executable mode bits.
 
 Native plugin validation uses `claude.exe` and `agy.exe` on Windows. The check skips
 native validation for a `.cmd` shim because `cmd.exe` would interpret characters in

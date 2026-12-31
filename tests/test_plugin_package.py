@@ -319,18 +319,28 @@ def test_native_check_runs_all_hosts_and_cleans_payload(native_check, plain_inst
     assert not Path(calls[2]["args"][2]).exists()
 
 
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def skipped_validator(host, executable):
+    return (
+        f"Skipped {host} host plugin validation because {executable}{EXE_SUFFIX} is not on PATH. "
+        "The landing gate runs it on the host."
+    )
+
+
 @pytest.mark.parametrize("hosts, expected_calls", [((), []), (("agy",), ["agy", "agy"])])
 def test_plugin_check_succeeds_without_claude(native_check, hosts, expected_calls):
     result, calls = native_check("success", hosts=hosts)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Skipped Claude host plugin validation because claude is not on PATH" in result.stdout
+    assert skipped_validator("Claude", "claude") in result.stdout.splitlines()
     assert [call["host"] for call in calls] == expected_calls
 
 
 def test_plugin_check_runs_strict_claude_without_agy(native_check):
     result, calls = native_check("success", hosts=("claude",))
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Skipped Antigravity host plugin validation because agy is not on PATH" in result.stdout
+    assert skipped_validator("Antigravity", "agy") in result.stdout.splitlines()
     assert [call["host"] for call in calls] == ["claude"]
     assert calls[0]["args"][-1] == "--strict"
 
@@ -342,28 +352,30 @@ def test_plugin_check_resolves_relative_path_from_checkout(native_check):
     assert [call["host"] for call in calls] == ["claude"], output
     assert "returned non-zero exit status 9" in output
     assert "Skipped Claude host plugin validation" not in output
-    assert "Skipped Antigravity host plugin validation because agy is not on PATH" in output
+    assert skipped_validator("Antigravity", "agy") in output.splitlines()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="empty PATH lookup from the checkout is POSIX-specific")
 def test_plugin_check_resolves_empty_path_from_checkout(native_check):
     result, calls = native_check("claude-exit", hosts=("claude",), relative_path="")
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert [call["host"] for call in calls] == ["claude"], output
     assert "returned non-zero exit status 9" in output
-    assert "Skipped Antigravity host plugin validation because agy is not on PATH" in output
+    assert skipped_validator("Antigravity", "agy") in output.splitlines()
 
 
 @pytest.mark.parametrize("hosts, missing", [
-    ((), "claude, agy"),
-    (("agy",), "claude"),
-    (("claude",), "agy"),
+    ((), ("claude", "agy")),
+    (("agy",), ("claude",)),
+    (("claude",), ("agy",)),
 ])
 def test_check_requires_host_validators_with_flag(native_check, hosts, missing):
     result, _ = native_check("success", hosts=hosts, check_args=("--require-host-validators",))
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
-    assert f"Missing required host plugin validators on PATH: {missing}" in output
+    names = ", ".join(name + EXE_SUFFIX for name in missing)
+    assert f"Missing required host plugin validators on PATH: {names}" in output.splitlines()
 
 
 def test_plain_check_skips_absent_host_validators(native_check):
@@ -371,10 +383,7 @@ def test_plain_check_skips_absent_host_validators(native_check):
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     for host, executable in (("Claude", "claude"), ("Antigravity", "agy")):
-        assert (
-            f"Skipped {host} host plugin validation because {executable} is not on PATH. "
-            "The landing gate runs it on the host."
-        ) in output.splitlines(), output
+        assert skipped_validator(host, executable) in output.splitlines(), output
     assert calls == []
 
 
@@ -421,6 +430,15 @@ def test_native_check_needs_a_native_validator_on_windows(tmp_path):
     native.write_text("")
     native.chmod(0o755)
     assert checker.native_command("claude", platform="win32", path=str(tmp_path)) == native
+
+
+@pytest.mark.skipif(os.name == "nt", reason="extensionless executable lookup uses POSIX shutil.which")
+def test_native_check_resolves_extensionless_validator_on_posix(tmp_path):
+    checker = script_module("check-plugins")
+    for name in ("claude", "claude.cmd", "claude.exe"):
+        executable = tmp_path / name
+        executable.touch()
+        executable.chmod(0o755)
     assert checker.native_command("claude", platform="linux", path=str(tmp_path)) == tmp_path / "claude"
 
 
@@ -794,6 +812,7 @@ def test_git_free_verifier_reports_missing_directory_symlink(tmp_path):
         assert "Missing docs/linked-skills in sdist" in output, output
 
 
+@pytest.mark.skipif(os.name == "nt", reason="mode-000 directory permissions require POSIX")
 def test_git_free_verifier_reports_unreadable_directory(tmp_path):
     if os.geteuid() == 0:
         pytest.skip("running as root, which can read a mode-000 directory")
