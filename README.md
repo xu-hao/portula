@@ -111,10 +111,10 @@ foreground coordinator, and no `--no-mux` option.
 | Configuration | `${XDG_CONFIG_HOME:-~/.config}/portula/portula.toml` | `%APPDATA%\portula\portula.toml` |
 | Sessions | private tmux server | private Zellij sessions |
 
-The `Ctrl+]` keys are the same on both. **Windows support is new and has not been run on a
-Windows machine:** its tests run on Linux with simulated Windows calls, and the Zellij part was
-tested on Linux builds of Zellij with stand-in hosts. See
-[native Windows](docs/cli.md#native-windows) for the known limits.
+The `Ctrl+]` keys are the same on both. Windows CI runs the installed wheel with Zellij
+0.46.2 and stand-in hosts on Windows Server 2025. The
+[Windows report](docs/windows-and-mux-backend.md#what-still-needs-a-run-on-windows) lists the
+automated checks and what still needs a real host or desktop session.
 
 ## Documentation
 

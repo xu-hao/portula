@@ -160,7 +160,11 @@ def test_markdown_link_check_observes_missing_files_and_ignores_code(tmp_path):
 
 def test_contributor_symlink_resolves_to_canonical_instructions():
     link = ROOT / "CLAUDE.md"
-    assert link.is_symlink()
+    if not link.is_symlink():
+        assert verifier_module().links_are_plain_files()
+        assert link.read_bytes() == b"AGENTS.md"
+        assert (ROOT / "AGENTS.md").is_file()
+        return
     assert link.readlink() == Path("AGENTS.md")
     assert link.resolve() == ROOT / "AGENTS.md"
     assert link.read_bytes() == (ROOT / "AGENTS.md").read_bytes()

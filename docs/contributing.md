@@ -61,11 +61,15 @@ the Claude Code and Antigravity validators without installing anything.
 ### Windows
 
 The **Windows** workflow runs on GitHub-hosted `windows-latest` for pull requests
-and pushes to `main`. Open the PR's **Checks** tab and select the suite and native checks for Python 3.11 and 3.13, the oldest and newest
-versions listed in the package metadata.
-The setup step prints the Windows build, architecture and Zellij version. Pytest
-prints a reason with each skip and an issue number with each expected failure.
-An unexpected failure should be investigated before the independent review finishes.
+and pushes to `main`. Open the PR's **Checks** tab and select the suite and native
+checks for Python 3.11 and 3.15, the minimum supported and latest stable Python
+versions. The Windows Server 2025 runner uses Python 3.11.9 and 3.15.3.
+Setup logs the resolved Python and Windows versions, architecture, and
+Zellij version. The suite lists each test's result, including the no-state
+assertions for read-only commands and the managed session-start hooks run from
+the installed wheel. Pytest prints a reason for each skip and an issue number
+for each expected failure. A known failure passing is an error because its
+marker is strict. Investigate either kind of unexpected result before independent review.
 `agc land` remains the landing gate and the only way to merge.
 
 To run the same checks from a clean checkout, put Git and the Python version you
@@ -84,16 +88,20 @@ $env:PYTHONUTF8 = '1'
 ./scripts/setup-windows-tests.ps1 -TestRoot $root
 $python = Join-Path $root 'venv/Scripts/python.exe'
 & $python scripts/verify-wheel.py
-& $python -m pytest -ra -o pythonpath= --basetemp "$root/e" tests/test_windows_native.py -k inherited_token_owner
+& $python scripts/run-windows-tests.py --group-owner -rA -o pythonpath= --basetemp "$root/e" tests/test_windows_native.py -k inherited_token_owner
 & $python scripts/run-windows-tests.py -ra -o pythonpath= --basetemp "$root/n" tests/test_windows_native.py -k "not inherited_token_owner"
-& $python scripts/run-windows-tests.py -ra -o pythonpath= --basetemp "$root/p" --ignore=tests/test_windows_native.py tests
+& $python scripts/run-windows-tests.py -v -ra --tb=short -o pythonpath= --basetemp "$root/p" --ignore=tests/test_windows_native.py tests
 ```
 
-The inherited-token check keeps an elevated session's default file owner for
-[#105](https://github.com/xu-hao/portula/issues/105). The other invocations set the
-test process's default owner to its own user SID, the owner identity used in a
-standard Windows session. The coordinator and its stand-ins use disposable state,
-and the permissions check creates and removes one temporary local account.
+The group-owner check sets the test process token's default owner to the
+Administrators group and verifies that a fresh SQLite file receives that owner
+before exercising [#105](https://github.com/xu-hao/portula/issues/105).
+The other pytest invocations set the default owner to the current user's SID,
+the identifier used for ownership in a standard Windows session. The coordinator
+and its stand-ins use disposable state. The stand-ins stop their children if
+startup fails before the test receives their PIDs. The permissions check removes
+its temporary account even if creation times out. Remove the disposable test
+directory after the checks finish.
 The workflow uses a read-only repository token and publishes the job logs without
 uploading test artifacts.
 
@@ -101,8 +109,9 @@ The package check uses a second clean venv to verify the standard-library-only C
 It reports the POSIX sdist suite and tmux smoke check as skipped on Windows, where
 it checks that a broken `zellij.exe` is refused before state creation. Git for Windows
 can check out `CLAUDE.md` as a plain file containing `AGENTS.md` when `core.symlinks`
-is false. The sdist verifier accepts that file under that setting, and otherwise
-checks the symlink target. Build release archives on Linux to retain executable
+is false. The suite checks that the plain file contains exactly `AGENTS.md`
+under that setting, or resolves the real symlink to the canonical instructions.
+The sdist verifier accepts both checkout forms. Build release archives on Linux to retain executable
 mode bits.
 
 The live Claude Code and Antigravity plugin validators and the Linux landing gate

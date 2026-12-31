@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.13']
+        python: ['3.11', '3.15']
         check: [native, suite]
     env:
       PYTHONUTF8: '1'
@@ -30,6 +30,8 @@ jobs:
       - name: Install the wheel and verified Zellij
         id: install
         run: |
+          'PORTULA_ROLE','PORTULA_PARENT_NODE','PORTULA_PROJECT','PORTULA_LABEL' |
+              ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
           $root = Join-Path $env:RUNNER_TEMP 'portula-win'
           $env:PORTULA_STATE_DIR = Join-Path $root 'state'
           ./scripts/setup-windows-tests.ps1 -TestRoot $root
@@ -39,11 +41,11 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'native' }}
         run: |
           & "$env:PORTULA_WINDOWS_TEST_ROOT\venv\Scripts\python.exe" scripts/verify-wheel.py
-      - name: Exercise state creation with the inherited token owner
+      - name: Exercise state creation with Administrators as the default owner
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'native' }}
         run: |
           $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" -m pytest -ra -o pythonpath= --basetemp "$root\e" tests/test_windows_native.py -k inherited_token_owner
+          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py --group-owner -rA -o pythonpath= --basetemp "$root\e" tests/test_windows_native.py -k inherited_token_owner
       - name: Exercise the installed CLI and Win32 APIs
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'native' }}
         run: |
@@ -53,7 +55,7 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'suite' }}
         run: |
           $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -ra --tb=short -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py tests
+          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -v -ra --tb=short -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py tests
       - name: Remove the disposable test directory
         if: ${{ always() }}
         run: |

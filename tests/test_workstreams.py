@@ -39,6 +39,7 @@ from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixt
     write_executable,
     write_quota_stub,
 )
+from test_zellij_backend import windows_mux, zellij  # noqa: F401 (fixtures)
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 FOLDERS = ("start-repository", "subfolder", "linked-worktree", "other-repository", "same-name", "outside")
@@ -893,7 +894,9 @@ def test_commands_that_start_nothing_create_nothing(world: World, tmp_path: Path
     for folder in (world.app, world.worktree, world.outside):
         for argv in (["status"], ["config", "show"], ["attach", "--name", "w"],
                      ["handoff", "--check", "--name", "w"], ["hook", "session-start"]):
-            run_cli(argv, cwd=folder, stdin_text='{"session_id": "s"}')
+            code, _, err = run_cli(argv, cwd=folder, stdin_text='{"session_id": "s"}')
+            if argv[0] == "attach":
+                assert code == 1 and "no active or pending coordinator baton" in err
     assert sorted(tmp_path.rglob("*")) == before
     assert not default_root.parent.exists()
 

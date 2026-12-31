@@ -1,15 +1,16 @@
-"""Run pytest with the current user's SID as the default owner of new files.
+"""Run pytest with a specific process token default owner for new files.
 
-Some elevated tokens default to ownership by Administrators. The separate
-elevated-owner regression uses the inherited token and records that behavior.
+Use the current user for the regular suite and Administrators for the
+elevated-owner regression.
 """
 
 import ctypes
 from ctypes import wintypes
 import runpy
+import sys
 
 
-def use_user_as_default_owner() -> None:
+def set_default_owner(*, administrators: bool = False) -> None:
     token_query = 0x0008
     token_adjust_default = 0x0080
     token_user = 1
@@ -28,19 +29,34 @@ def use_user_as_default_owner() -> None:
     if not security.OpenProcessToken(kernel.GetCurrentProcess(), token_query | token_adjust_default, ctypes.byref(token)):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        size = wintypes.DWORD()
-        security.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
-        user = ctypes.create_string_buffer(size.value)
-        if not security.GetTokenInformation(token, token_user, user, size, ctypes.byref(size)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        # TOKEN_USER begins with the user SID pointer. TOKEN_OWNER contains only that pointer.
-        user_sid = ctypes.cast(user, ctypes.POINTER(ctypes.c_void_p)).contents
-        if not security.SetTokenInformation(token, token_owner, ctypes.byref(user_sid), ctypes.sizeof(user_sid)):
+        if administrators:
+            security.CreateWellKnownSid.argtypes = [
+                ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+            ]
+            builtin_administrators = 26
+            size = wintypes.DWORD(68)  # SECURITY_MAX_SID_SIZE
+            group = ctypes.create_string_buffer(size.value)
+            if not security.CreateWellKnownSid(builtin_administrators, None, group, ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            sid = ctypes.cast(group, ctypes.c_void_p)
+        else:
+            size = wintypes.DWORD()
+            security.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+            user = ctypes.create_string_buffer(size.value)
+            if not security.GetTokenInformation(token, token_user, user, size, ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            # TOKEN_USER begins with the user SID pointer.
+            sid = ctypes.cast(user, ctypes.POINTER(ctypes.c_void_p)).contents
+        # TOKEN_OWNER contains only the SID pointer.
+        if not security.SetTokenInformation(token, token_owner, ctypes.byref(sid), ctypes.sizeof(sid)):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel.CloseHandle(token)
 
 
 if __name__ == "__main__":
-    use_user_as_default_owner()
+    group_owner = sys.argv[1:2] == ["--group-owner"]
+    if group_owner:
+        del sys.argv[1]
+    set_default_owner(administrators=group_owner)
     runpy.run_module("pytest", run_name="__main__", alter_sys=True)

@@ -89,8 +89,10 @@ class Pane:
     def portula(*argv: str, stdin: object = "") -> dict[str, object]:
         """Return the step that runs one portula command, as a host runs a hook: through a shell."""
         text = stdin if isinstance(stdin, str) else json.dumps(stdin)
-        command = [sys.executable, "-m", "portula", *argv]
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            command = [sys.executable, "-I", "-m", "portula", *argv]
+        else:
+            command = [sys.executable, "-m", "portula", *argv]
             command = ["sh", "-c", '"$@"; exit $?', "sh", *command]
         return {"argv": command, "stdin": text}
 
@@ -118,11 +120,18 @@ class Pane:
         loop = [sys.executable, "-P", "-c", _LOOP, "_coord-run", "--name", env["PORTULA_BATON_NAME"]]
         host = env["PORTULA_HOST"]
         executable = self.bin / (host + ".exe" if sys.platform == "win32" else host)
+        child_env = dict(os.environ)
+        if sys.platform != "win32":
+            child_env["PYTHONPATH"] = str(SRC)
+        else:
+            child_env.pop("PYTHONPATH", None)
+        child_env.update(PWD=str(cwd))
+        child_env.update(env)
         proc = subprocess.run(
             [*loop, "--", str(executable), *launcher],
             input=json.dumps({"steps": steps, "at_once": at_once}),
             cwd=cwd,
-            env={**os.environ, "PYTHONPATH": str(SRC), "PWD": str(cwd), **env},
+            env=child_env,
             capture_output=True, text=True, timeout=60, check=False,
         )
         assert proc.returncode == 0, proc.stderr

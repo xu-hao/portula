@@ -45,7 +45,7 @@ def run_cli(
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Invoke ``portula.cli.main`` in-process with isolated streams and environment."""
-    if sys.platform == "win32" and argv[0] in ("coord", "attach", "_coord-run"):
+    if sys.platform == "win32" and argv[0] in ("coord", "_coord-run"):
         pytest.skip("this lifecycle fixture exercises the POSIX tmux CLI and its script hosts")
     out = io.StringIO()
     err = io.StringIO()

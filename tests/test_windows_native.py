@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 import json
 import os
 import secrets
 import select
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -20,7 +22,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from portula import coord, mux, process, quota, supervise, win32
-from portula.config import CoordConfig
+from portula.config import CoordConfig, load_config
+from portula.store import BatonStore
 from portula.validation import PortulaError
 from coordinator_pane import write_windows_executable
 from test_coord_handoff import init_git_repo
@@ -37,6 +40,11 @@ STANDIN = Path(__file__).with_name("windows_standin.py")
 NAME = "win-ci"
 PROMPT = 'Continue & preserve "these quotes" and %PATH% literally.'
 CLI = Path(sys.executable).with_name("portula.exe")
+ADMINISTRATORS_SID = "S-1-5-32-544"
+
+
+class KnownWindowsFailure(AssertionError):
+    """A test reached the specific failure reported in its issue."""
 
 
 def wait_until(condition: Callable[[], object], description: str, *, timeout: float = 20) -> None:
@@ -296,18 +304,18 @@ def test_private_state_dacl_denies_a_second_local_account(native: dict, tmp_path
         assert info.dacl is not None and len(info.dacl) == 1
         assert info.dacl[0].kind == 0 and info.dacl[0].sid == info.owner
 
-    account = f"portula-{secrets.token_hex(4)}"
+    account = f"portula-{secrets.token_hex(6)}"
     password = secrets.token_urlsafe(24) + "#aA1"
     powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     create = ("$p = [System.Security.SecureString]::new(); "
               "foreach ($c in [Console]::ReadLine().ToCharArray()) { $p.AppendChar($c) }; "
               f"(New-LocalUser -Name '{account}' -Password $p -ErrorAction Stop).SID.Value")
-    result = subprocess.run(
-        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", create],
-        input=password + "\n", capture_output=True, text=True, timeout=30,
-    )
-    assert result.returncode == 0, f"could not create a disposable local user: {result.stderr}"
     try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", create],
+            input=password + "\n", capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, f"could not create a disposable local user: {result.stderr}"
         sid = result.stdout.strip()
         control = tmp_path / "control"
         control.write_text("allowed", encoding="utf-8")
@@ -323,7 +331,8 @@ def test_private_state_dacl_denies_a_second_local_account(native: dict, tmp_path
     finally:
         subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-             f"Remove-LocalUser -Name '{account}' -ErrorAction Stop"],
+             f"Get-LocalUser -ErrorAction Stop | Where-Object Name -eq '{account}' | "
+             "Remove-LocalUser -ErrorAction Stop"],
             capture_output=True, check=True, timeout=20,
         )
 
@@ -338,15 +347,19 @@ def test_batch_host_refuses_the_prompt_before_state_changes(native: dict) -> Non
     assert not (native["out"] / "claude").exists()
 
 
+@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
+                   reason="portula #88: repository-local git.exe was started")
 def test_repository_local_git_is_never_executed(native: dict) -> None:
     standin(native["repo"], "git")
     result = cli(native, "status", "--json", check=False)
     if (native["out"] / "unexpected-git").exists():
-        pytest.xfail("portula #88: repository-local git.exe was started")
+        raise KnownWindowsFailure("the repository-local git.exe wrote its sentinel")
     assert result.returncode == 0, result.stderr
     assert Path(json.loads(result.stdout)["capture_root"]) == native["repo"]
 
 
+@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
+                   reason="portula #88: agr.cmd started a program from the repo")
 def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
     (native["bin"] / "agr.exe").unlink()
     (native["bin"] / "agr.cmd").write_text("@win-ci-tool.exe\n", encoding="ascii")
@@ -358,12 +371,17 @@ def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
     write_windows_executable(benign)
     try:
         snapshot = quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
-    finally:
+    except PortulaError as exc:
         if (native["out"] / "unexpected-win-ci-tool").exists():
-            pytest.xfail("portula #88: agr.cmd started a program from the repo")
+            raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel") from exc
+        raise
+    if (native["out"] / "unexpected-win-ci-tool").exists():
+        raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel")
     assert snapshot["format"] == "agroute-usage-snapshot-v1"
 
 
+@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
+                   reason="portula #92: detached worker died with the outgoing host tree")
 def test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive(native: dict) -> None:
     marker = native["out"] / "claude"
     run = supervise.run_host(
@@ -378,7 +396,7 @@ def test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive(native:
         assert not process.is_pid_alive(host["exe_pid"])
         assert not process.is_pid_alive(host["child_pid"])
         if not process.is_pid_alive(worker):
-            pytest.xfail("portula #92: detached worker died with the outgoing host tree")
+            raise KnownWindowsFailure("the detached worker died")
     finally:
         if process.is_pid_alive(worker):
             process.terminate_win32_tree(worker)
@@ -391,6 +409,8 @@ def live_sessions(native: dict) -> set[str]:
     return {line.split()[0] for line in listing.stdout.splitlines() if line.strip()}
 
 
+@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
+                   reason="portula #85: host-exit stop ignored the start lock")
 def test_host_exit_holds_the_same_start_lock_as_a_replacement(native: dict) -> None:
     session = mux.zellij_session_name(native["state"], NAME)
     try:
@@ -402,13 +422,15 @@ def test_host_exit_holds_the_same_start_lock_as_a_replacement(native: dict) -> N
             # Hold the lock past two 0.5 second supervisor polls.
             time.sleep(1.2)
             if session not in live_sessions(native):
-                pytest.xfail("portula #85: host-exit stop ignored the start lock")
+                raise KnownWindowsFailure("the session stopped while the start lock was held")
         wait_until(lambda: session not in live_sessions(native), "host-exit stop did not run after unlock")
     finally:
         zellij(native, "kill-session", session)
         zellij(native, "delete-session", "--force", session)
 
 
+@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
+                   reason="portula #85: stop removed the launch record after a failed listing")
 def test_failed_stop_listing_leaves_the_live_session_launch_record(native: dict) -> None:
     session = mux.zellij_session_name(native["state"], NAME)
     kill_requested = False
@@ -434,7 +456,7 @@ def test_failed_stop_listing_leaves_the_live_session_launch_record(native: dict)
             assert "list-sessions failed" in str(exc)
         else:
             if kill_requested and not target.launch_path.exists() and session in live_sessions(native):
-                pytest.xfail("portula #85: stop removed the launch record after a failed listing")
+                raise KnownWindowsFailure("the live session lost its launch record")
             pytest.fail("stop succeeded after a failed listing")
         assert kill_requested
         assert target.launch_path.is_file()
@@ -466,14 +488,65 @@ class UnexpectedStateOwner(AssertionError):
     """The elevated token assigned a fresh SQLite file to a group."""
 
 
-@pytest.mark.xfail(raises=UnexpectedStateOwner, reason="portula #105: SQLite file gets the elevated token's group owner")
-def test_state_write_with_inherited_token_owner(native: dict) -> None:
+@pytest.mark.xfail(strict=True, raises=UnexpectedStateOwner,
+                   reason="portula #105: SQLite file gets the elevated token's group owner")
+def test_state_write_with_inherited_token_owner(native: dict, tmp_path: Path) -> None:
+    probe = tmp_path / "owner-probe.sqlite3"
+    sqlite3.connect(probe).close()
+    ops = win32.get_ops()
+    assert ops.security(probe).owner == ADMINISTRATORS_SID, "SQLite probe must be owned by Administrators"
+
     result = cli(native, "org", "register", "--role", "leaf-worker", "--id", "worker:owner",
                  "--label", "Windows state owner", "--json", check=False)
-    if result.returncode == 1 and "portula.sqlite3 belongs to another user" in result.stderr:
-        raise UnexpectedStateOwner(result.stderr)
+    database = native["state"] / "portula.sqlite3"
+
+    def check_owner_failure(command: subprocess.CompletedProcess) -> None:
+        if command.returncode == 1 and f"{database} belongs to another user" in command.stderr:
+            assert ops.security(database).owner == ADMINISTRATORS_SID
+            raise UnexpectedStateOwner(command.stderr)
+
+    check_owner_failure(result)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["node"]["node_id"] == "worker:owner"
+    # A first write can succeed before the next command checks the database's owner.
+    status = cli(native, "status", "--json", check=False)
+    check_owner_failure(status)
+    assert status.returncode == 0, status.stderr
+
+
+@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
+                   reason="portula #107: WAL vanished while checking its Windows ACL")
+def test_store_read_survives_a_disappearing_wal(native: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    node = "worker:wal"
+    cli(native, "org", "register", "--role", "leaf-worker", "--id", node, "--label", "WAL test")
+    config = load_config(start_dir=native["repo"], env=native["env"])
+    store = BatonStore(config.roots)
+    wal = store.db_path.with_name(store.db_path.name + "-wal")
+    ops = win32.get_ops()
+    disappeared = False
+
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE wal_probe (id INTEGER)")
+        assert wal.is_file()
+
+        def security(path: Path) -> win32.SecurityInfo:
+            nonlocal disappeared
+            if path == wal and not disappeared:
+                # Finish the last SQLite connection between enumeration and the ACL read.
+                writer.close()
+                assert not wal.exists()
+                disappeared = True
+            return ops.security(path)
+
+        monkeypatch.setattr(win32, "_ops", replace(ops, security=security))
+        try:
+            result = store.get_org_node(node)
+        except PortulaError as exc:
+            if disappeared and isinstance(exc.__cause__, OSError) and exc.__cause__.winerror == 2:
+                raise KnownWindowsFailure(str(exc)) from exc
+            raise
+        assert disappeared
+        assert result is not None and result["node_id"] == node
 
 
 def test_refused_batch_agr_reports_a_batch_refusal(native: dict, tmp_path: Path) -> None:
@@ -484,6 +557,4 @@ def test_refused_batch_agr_reports_a_batch_refusal(native: dict, tmp_path: Path)
     env = {**native["env"], "PATH": str(batch_dir) + os.pathsep + native["env"]["PATH"]}
     report = quota.refresh_usage_snapshot(CoordConfig(), cwd=native["repo"], env=env)
     assert "batch file" in report["refresh"]["detail"]
-    if report["refresh"]["reason"] == "agr_not_found":
-        pytest.xfail("portula #93: refused batch agr is reported as missing")
     assert (report["refresh"]["outcome"], report["refresh"]["reason"]) == ("skipped", "agr_refused")

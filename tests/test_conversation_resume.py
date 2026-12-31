@@ -24,7 +24,6 @@ from coordinator_pane import HOSTS, SRC, Pane, write_windows_executable
 from portula import coord
 from portula.config import load_config
 from portula.store import BatonStore
-from portula.validation import PortulaError
 from test_hooks import repo, start_baton, store_for  # noqa: F401 (repo is a fixture)
 
 TITLE = coord.claude_session_title("ops", 1)
@@ -680,12 +679,7 @@ def test_a_handoff_to_another_batons_conversation_is_refused_and_changes_nothing
     )
     assert code != 0
     assert "conv-1" in err and "'ops'" in err and "--resume-session-id" in err
-    try:
-        assert baton_in(repo, "other") == before
-    except PortulaError as exc:
-        if sys.platform == "win32" and "portula.sqlite3-wal: [WinError 2]" in str(exc):
-            pytest.xfail("portula #107: WAL vanished while checking its Windows ACL")
-        raise
+    assert baton_in(repo, "other") == before
     assert handoff_rows(repo) == rows
 
 

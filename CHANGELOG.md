@@ -4,9 +4,10 @@
 
 ### Changed
 
-- Add a GitHub-hosted Windows workflow for Python 3.11 and 3.13. It installs the
+- Add a GitHub-hosted Windows workflow for Python 3.11 and 3.15. It installs the
   built wheel and checksum-verified Zellij 0.46.2, runs the portable suite, and
-  exercises native state and coordinator behavior with stand-ins (#100).
+  exercises native state and coordinator behavior with stand-ins. Strict expected
+  failures identify open Windows issues and flag unexpected passes (#100).
 
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned
@@ -98,8 +99,8 @@
   before the store, baton, or pending prompt changes, and automatic host selection skips
   that host with the reason. A `[coord].quota_cmd` batch file is refused when its path or
   arguments hold characters that `cmd.exe` acts on, and so is a batch-file `agr` with such a
-  path. `portula attach --help` names Zellij too. Tested through an injected Windows
-  lookup, not on a Windows host. Linux and macOS are unchanged (#78).
+  path. `portula attach --help` names Zellij too. Windows CI now exercises the
+  batch host and `agr` refusal cases. Linux and macOS are unchanged (#78).
 
 - Switch hosts automatically on `portula handoff`: the coordinator pane now supervises
   the host as a child process, polls the baton every 0.5 seconds, and once the baton
