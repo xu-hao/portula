@@ -231,7 +231,10 @@ def native_check(tmp_path, request):
     request.addfinalizer(sandbox.cleanup)
     tmp_path = Path(sandbox.name)
     # Use a disposable package with the real instruction symlink and script.
-    package = tmp_path / "portula-ticket-test-package"
+    checkout_parent = getattr(request, "param", None)
+    package_parent = tmp_path if checkout_parent is None else tmp_path / checkout_parent
+    package_parent.mkdir(parents=True, exist_ok=True)
+    package = package_parent / "portula-ticket-test-package"
     package.mkdir()
     for folder in ("skills", "hooks", ".agents", ".claude-plugin", ".antigravity-plugin", "scripts"):
         shutil.copytree(ROOT / folder, package / folder)
@@ -448,6 +451,19 @@ def test_plugin_check_accepts_external_path_entries(native_check, path_value, la
     result, calls = native_check(
         "success", relative_path="../bin", path_value=path_value,
         launch_from_binaries=launch_from_binaries,
+        script_args=("--require-host-validators",),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"], output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("native_check", ["colon:case"], indirect=True,
+                         ids=["colon-in-checkout-path"])
+def test_plugin_check_accepts_checkout_relative_external_path_with_colon_checkout(native_check):
+    result, calls = native_check(
+        "success", relative_path="../bin", path_value="../bin",
         script_args=("--require-host-validators",),
     )
     output = result.stdout + result.stderr

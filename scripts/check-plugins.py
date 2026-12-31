@@ -44,14 +44,14 @@ def native_command(name, *, platform=sys.platform, path=None):
                 if any(os.path.samefile(parent, checkout)
                        for parent in (resolved, *resolved.parents)):
                     continue
-                found = shutil.which(executable, path=str(directory))
-                if found is None:
+                candidate = directory / executable
+                if not candidate.is_file() or not os.access(candidate, os.X_OK):
                     continue
-                target = Path(found).resolve(strict=True)
+                target = candidate.resolve(strict=True)
                 if any(os.path.samefile(parent, checkout)
                        for parent in (target, *target.parents)):
                     continue
-                return Path(found)
+                return candidate
             except (OSError, RuntimeError):
                 # Missing, inaccessible, or looping paths cannot be verified as external.
                 continue
