@@ -316,8 +316,10 @@
   second coordinator of the project (#98). The first session counts: the rule holds for sessions
   that arrive after the coordinator, so a helper that arrives first is recorded in its place until
   `portula org done` closes it and `portula org register` adds the right session. A coordinator
-  added by `org register` counts as the first; workers that set their own values and successors of
-  a finished coordinator still register. See
+  added by `org register` counts as the first. After correction, its resume hook takes over
+  the closed helper's launch claim and returns the coordinator role. Explicitly marking a
+  resumed coordinator done again lets a successor register with the same legacy values.
+  Workers that set their own values still register. See
   [detached coordinators](https://github.com/xu-hao/portula/blob/main/docs/detached-coordinators.md#the-first-session-counts).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via

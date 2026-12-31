@@ -178,6 +178,7 @@ hooks with 1 key, 1 adds a row and 1 adds 0 rows.
 | After it is `done` | Not recorded | Recorded as the **successor**, the next coordinator of the project |
 | After it is `done`, in a process below the coordinator's | Not recorded | Not recorded |
 | After the finished coordinator was resumed with these values | Not recorded | Not recorded |
+| After `org done` explicitly closes that resumed coordinator, outside its process tree | Not recorded | Recorded as the successor |
 
 `detach` sets a fresh launch ID, so its successors always register. Legacy values come from a
 manual launcher, or from `as_project` when `agr send` resumes a coordinator. A manual launcher
@@ -201,7 +202,9 @@ A session that changes the values on purpose is not held to the claim:
   as a leaked environment: it becomes a `leaf-worker` under that coordinator, without a label.
 
 Resuming a recorded conversation keeps its row as it is, finished or not, and binds the values it
-now carries.
+now carries. For legacy values, resuming a finished coordinator holds the claim until
+`org done` explicitly closes that session again. The next successor outside the old
+coordinator's process tree can then register with the same legacy values.
 
 ### Correcting a helper that arrived first
 
@@ -215,8 +218,10 @@ portula org done claude:<helper session> && portula org register --role project-
   --project retry-headers --label "retry-headers: Keep Retry-After on 429 retries"
 ```
 
-The project then has 2 rows: the helper's `done`, the coordinator's `active`. Later sessions with
-the same values add 0. portula has no single command that does both.
+The project then has 2 rows: the helper is `done` and the coordinator is `active`. When the
+registered coordinator's hook runs with the same launch ID, the store transfers the claim
+from the closed helper to that session and supplies its coordinator role. This works without
+process ancestry. Later sessions with the same values add 0.
 
 | Sequence, 1 project | Coordinator rows | Active |
 | --- | --- | --- |
@@ -224,10 +229,12 @@ the same values add 0. portula has no single command that does both.
 | Coordinator, marked done, then a helper with its launch ID | 1 | 0 |
 | A helper first, then the coordinator | 1 (the helper's) | 1 |
 | The same, after the 2 commands above | 2 | 1 |
+| The corrected coordinator resumes with the same launch ID | 2 | 1 |
 | `org register` row, then a session with the same values | 1 | 1 |
 | Coordinator, then 2 workers that name it as parent | 3 | 3 |
 | Coordinator, marked done, then a successor with the legacy values | 2 | 1 |
 | Coordinator, marked done and resumed with the legacy values, then a helper | 1 | 0 |
+| The resumed coordinator is marked done again, then a successor uses the legacy values | 2 | 1 |
 
 Nothing tells the portfolio that a detached process finished. `watch_detached` checks the PID every
 30 s and returns when it is gone; the host runs it as a background task, whose end wakes the chat.

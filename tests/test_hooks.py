@@ -752,6 +752,27 @@ def test_a_helper_that_arrived_first_is_corrected_with_existing_commands(
     ]
 
 
+def test_the_corrected_coordinator_can_resume_with_the_same_launch_id(
+    repo: Path, detached_project_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("portula.hooks.ancestor_pids", lambda **kwargs: [])
+    launch = {**detached_project_env, **LAUNCH_ID}
+    assert context(start(repo, "helper", launch)) == "portula: role=project-coordinator"
+    assert start(repo, "coordinator", launch) == {}
+
+    org(repo, launch, "done", "claude:helper")
+    register_coordinator(repo, launch, "claude:coordinator", "--session-id", "coordinator",
+                         "--label", "alpha:goal")
+
+    resumed = start(repo, "coordinator", launch, source="resume")
+    assert resumed.get("hookSpecificOutput", {}).get("additionalContext") == "portula: role=project-coordinator"
+    assert context(start(repo, "coordinator", launch, source="resume")) == "portula: role=project-coordinator"
+    assert start(repo, "late-helper", launch) == {}
+    assert alpha_rows(repo, launch) == [
+        ("claude:coordinator", COORDINATOR, "active"), ("claude:helper", COORDINATOR, "done"),
+    ]
+
+
 @pytest.mark.parametrize("marker", [{}, LAUNCH_ID], ids=["legacy", "launch-id"])
 @pytest.mark.parametrize(
     "extra", [["--label", "alpha:goal"], [], ["relabelled"]], ids=["labelled", "no-label", "relabelled"]
@@ -810,6 +831,24 @@ def test_a_successor_with_the_same_legacy_values_registers_after_the_first_is_do
     assert "role=project-coordinator" in context(start(repo, "successor", launch))
     assert start(repo, "helper", launch) == {}
 
+    assert alpha_rows(repo, launch) == [
+        ("claude:first", COORDINATOR, "done"), ("claude:successor", COORDINATOR, "active"),
+    ]
+
+
+def test_a_legacy_successor_registers_after_the_resumed_coordinator_is_closed(
+    repo: Path, detached_project_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("portula.hooks.ancestor_pids", lambda **kwargs: [])
+    launch = detached_project_env
+    assert context(start(repo, "first", launch)) == "portula: role=project-coordinator"
+    org(repo, launch, "done", "claude:first", "--outcome", "completed")
+    assert context(start(repo, "first", launch, source="resume")) == "portula: role=project-coordinator"
+    assert start(repo, "helper", launch) == {}
+    org(repo, launch, "done", "claude:first", "--outcome", "completed")
+
+    successor = start(repo, "successor", launch)
+    assert successor.get("hookSpecificOutput", {}).get("additionalContext") == "portula: role=project-coordinator"
     assert alpha_rows(repo, launch) == [
         ("claude:first", COORDINATOR, "done"), ("claude:successor", COORDINATOR, "active"),
     ]

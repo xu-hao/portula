@@ -413,8 +413,28 @@ def _claim_project_launch_in_tx(
         owner = conn.execute(
             "SELECT status, pid FROM org_nodes WHERE node_id = ?", (claimed["node_id"],)
         ).fetchone()
-        # A launch ID is never reused. The older values are, by a successor of a finished
-        # coordinator, unless that coordinator was resumed or the new session runs below it.
+        # Closing a helper and explicitly registering the correct conversation transfers its
+        # launch ID when that conversation starts. Match the recorded assignment and session.
+        if (
+            launch.launch_id is not None
+            and is_coordinator
+            and owner is not None
+            and not _is_running(owner)
+            and conn.execute(
+                """
+                SELECT 1 FROM org_nodes
+                WHERE node_id = ? AND source = 'cli' AND role = 'project-coordinator'
+                    AND status IN ('active', 'waiting') AND agent_id IS NULL
+                    AND node_id = host || ':' || session_id
+                    AND parent_node_id = ? AND project = ? AND label = ?
+                """,
+                (node_id, launch.parent_node_id, launch.project, launch.label),
+            ).fetchone() is not None
+        ):
+            _set_launch_claim(conn, launch, node_id)
+            return True
+        # A UUID claim otherwise stays with its owner. A successor can reuse legacy values
+        # once the coordinator is finished and has released any hold from a resume.
         if (
             launch.launch_id is not None
             or claimed["held"]
@@ -2256,7 +2276,7 @@ class BatonStore:
     def claim_resumed_project_launch(self, launch: ProjectCoordinatorLaunch, *, node_id: str) -> None:
         """Bind the launch values of a resumed coordinator without altering its org row.
 
-        A finished one that is resumed keeps them: what inherits them does not replace it.
+        A finished coordinator that resumes holds legacy values until explicitly closed again.
         """
         with self.write_transaction() as conn:
             row = conn.execute("SELECT status FROM org_nodes WHERE node_id = ?", (node_id,)).fetchone()
@@ -4277,6 +4297,11 @@ class BatonStore:
                     )
                     updated_ids.append(cid)
 
+            conn.executemany(
+                "UPDATE project_coordinator_launches SET held = 0 "
+                "WHERE node_id = ? AND launch_id IS NULL AND held = 1",
+                ((finished_id,) for finished_id in updated_ids),
+            )
             return _written_org_node(conn, root_row), updated_ids
 
     def list_ledger_events(
