@@ -96,24 +96,16 @@ Work is coordinated in up to four layers, and each layer above the last can hold
 | 3 | `epic-coordinator` | One epic of a project. |
 | 4 | `leaf-worker`, `reviewer` | One ticket, or its review. These never hold a baton. |
 
-A project is defined by its intent, not by a repository. Each project gets at most
-one active `project-coordinator`, so no ticket or behavior should have two. Disjoint
+A project is defined by its intent, not by a repository. Under an active portfolio,
+each project always has exactly one `project-coordinator`, so no ticket or behavior
+should have two. Disjoint
 projects can run side by side in one repository, and one project can span several,
 with each worker routed and gated in the repository it edits.
-The `portfolio-coordinator` skill applies these rules; the store records no scope or
-repository for a project and does not enforce them. See
+The `portfolio-coordinator` skill applies the work-tree ownership rule. The store
+rejects a leaf-worker or reviewer registered directly under an active portfolio, but
+it does not read tracker ancestry or decide when an epic coordinator is needed. See
+[the coordinator work-tree report](coordinator-work-tree.md) and
 [Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
-
-**Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):** skip
-`epic-coordinator` when a semantic project consists of a single flat epic or <= 5
-standalone/leaf tickets (no nested sub-epics); spawning a 1:1 middleman adds a routing and
-communication hop with zero decomposition benefit, so `project-coordinator` runs that flat
-DAG and dispatches `leaf-worker` and `reviewer` directly. Spawn `epic-coordinator`s when
-a semantic project spans >= 2 concurrent epics / sub-epics (or a large multi-wave epic with
-> 5 tickets / nested sub-epics), with each owning one epic's internal parent/child links,
-dependency DAG, and worker/review loop while `project-coordinator` coordinates across
-epics, cross-repo dependencies, and milestone readiness. As above, the skill applies this
-policy; the store does not enforce it.
 
 Most owners need one baton, the global `portfolio`, and let that coordinator delegate
 project and epic coordinators as ordinary agent sessions. Start another baton only for a

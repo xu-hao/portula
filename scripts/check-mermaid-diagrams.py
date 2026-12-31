@@ -1,0 +1,164 @@
+"""Stdlib-only structural check for fenced Mermaid flowcharts used in coordination docs.
+
+It is not a renderer. It enforces the rules the docs depend on:
+- every ```mermaid block starts with a flowchart header and is closed;
+- every line is a node definition, an edge, a subgraph/end, a comment, or a style line;
+- solid edges (-->) carry no label and are the contains relation; dashed edges (-.->) must carry a label;
+- a single block never mixes solid and dashed edges (one panel is one relation);
+- every node ID that appears in an edge is defined somewhere, and each ID always has the same label across all blocks in a file (stable identities across panels);
+- quotes and brackets balance per line.
+Usage: python3 scripts/check-mermaid-diagrams.py FILE.md [FILE.md ...]   (exit 0 when clean)
+"""
+import re
+import sys
+
+HEADER = re.compile(r"^flowchart (TB|TD|LR|BT|RL)$")
+OPEN_CLOSE = [("([", "])"), ("[[", "]]"), ("((", "))"), ("[", "]"), ("{", "}"), ("(", ")")]
+NODE = re.compile(r'^([A-Za-z][A-Za-z0-9_]*)\s*(\(\[|\[\[|\(\(|\[|\{|\()\s*"([^"]*)"\s*(\]\)|\]\]|\)\)|\]|\}|\))$')
+BARE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+EDGE = re.compile(r'^(.*?)\s*(-->|-\.->)(?:\|"([^"]*)"\|)?\s*(.*)$')
+EXPECTED_IDS = {
+    "P", "A", "B", "A1", "A2", "PF", "PC", "WA1", "WA2", "RA1", "RA2", "EA", "WB", "RB",
+    "S", "S1", "S1a", "S2", "S3", "A3", "ES", "WS1", "WS2", "WS3", "WA3",
+}
+
+
+def check_legend(text, path):
+    match = re.search(r"^## Legend\s*\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+    if match is None:
+        return [f"{path}: missing '## Legend' section"]
+    legend = match.group(1)
+    required = {
+        "solid arrow meaning": ("Solid arrow `-->`", "contains", "tracker ancestry", "unlabelled"),
+        "dashed arrow meaning": (
+            "Dashed arrow `-.->` with a label", "manages or dispatches", "runtime ownership"
+        ),
+        "shape meanings": ("Square box", "Double-square box", "Stadium box"),
+        "stable identity meaning": ("same ID", "same unit in every panel"),
+    }
+    errors = []
+    for name, phrases in required.items():
+        if not all(phrase in legend for phrase in phrases):
+            errors.append(f"{path}: legend is missing {name}")
+    return errors
+
+
+def parse_segment(seg, defs, errors, where):
+    seg = seg.strip()
+    m = NODE.match(seg)
+    if m:
+        ident, label = m.group(1), m.group(3)
+        opener, closer = m.group(2), m.group(4)
+        if (opener, closer) not in [(o, c) for o, c in OPEN_CLOSE]:
+            errors.append(f"{where}: unmatched shape {opener} {closer} in {seg!r}")
+        defs.setdefault(ident, set()).add(label)
+        return ident
+    if BARE.match(seg):
+        return seg
+    errors.append(f"{where}: cannot parse node segment {seg!r}")
+    return None
+
+
+def check_file(path):
+    text = open(path, encoding="utf-8").read()
+    errors, blocks = check_legend(text, path), []
+    defs = {}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == "```mermaid":
+            start = i + 1
+            j = start
+            while j < len(lines) and lines[j].strip() != "```":
+                j += 1
+            if j >= len(lines):
+                errors.append(f"{path}:{i + 1}: mermaid fence never closed")
+                break
+            blocks.append((start + 1, lines[start:j]))
+            i = j + 1
+        else:
+            i += 1
+    if not blocks:
+        errors.append(f"{path}: no ```mermaid blocks found")
+    for line_no, body in blocks:
+        where0 = f"{path}:{line_no}"
+        content = [l.strip() for l in body if l.strip() and not l.strip().startswith("%%")]
+        if not content or not HEADER.match(content[0]):
+            errors.append(f"{where0}: block must start with 'flowchart TB' (or TD/LR/BT/RL)")
+            continue
+        depth, solid, dashed = 0, 0, 0
+        for k, raw in enumerate(content[1:], start=1):
+            where = f"{where0}+{k}"
+            if raw.count('"') % 2:
+                errors.append(f"{where}: unbalanced quotes in {raw!r}")
+            if raw == "end":
+                depth -= 1
+                if depth < 0:
+                    errors.append(f"{where}: 'end' without subgraph")
+                continue
+            if raw.startswith("subgraph "):
+                depth += 1
+                continue
+            if raw.startswith(("classDef ", "class ", "style ")):
+                continue
+            m = EDGE.match(raw)
+            if m and (("-->" in raw) or ("-.->" in raw)):
+                left, op, label, right = m.group(1), m.group(2), m.group(3), m.group(4)
+                if op == "-->":
+                    solid += 1
+                    if label is not None:
+                        errors.append(f"{where}: solid contains edge must not carry a label")
+                else:
+                    dashed += 1
+                    if not label:
+                        errors.append(f"{where}: dashed manages edge must carry a label")
+                # right side may carry a trailing label-less segment only
+                src = parse_segment(left, defs, errors, where)
+                dst = parse_segment(right, defs, errors, where)
+                for ident in (src, dst):
+                    if ident is None:
+                        continue
+                    if ident not in defs:
+                        errors.append(f"{where}: node {ident} used before it is defined")
+                continue
+            if NODE.match(raw):
+                parse_segment(raw, defs, errors, where)
+                continue
+            errors.append(f"{where}: unrecognised line {raw!r}")
+        if depth != 0:
+            errors.append(f"{where0}: subgraph not closed")
+        if solid and dashed:
+            errors.append(f"{where0}: one panel mixes solid contains and dashed manages edges")
+        if not solid and not dashed:
+            errors.append(f"{where0}: panel has no edges")
+    for ident, labels in sorted(defs.items()):
+        if len(labels) > 1:
+            errors.append(f"{path}: stable ID {ident} has conflicting labels: {sorted(labels)}")
+    missing = sorted(EXPECTED_IDS - set(defs))
+    extra = sorted(set(defs) - EXPECTED_IDS)
+    if missing:
+        errors.append(f"{path}: missing stable IDs from the diagram spec: {missing}")
+    if extra:
+        errors.append(f"{path}: unexpected stable IDs outside the diagram spec: {extra}")
+    return len(blocks), errors, defs
+
+
+def main(paths):
+    total_blocks, all_errors, all_defs = 0, [], {}
+    for path in paths:
+        n, errors, defs = check_file(path)
+        total_blocks += n
+        all_errors += errors
+        for ident, labels in defs.items():
+            all_defs.setdefault(ident, set()).update(labels)
+    for ident, labels in sorted(all_defs.items()):
+        if len(labels) > 1:
+            all_errors.append(f"stable ID {ident} conflicts across files: {sorted(labels)}")
+    print(f"blocks checked: {total_blocks}; stable IDs: {len(all_defs)}; errors: {len(all_errors)}")
+    for e in all_errors:
+        print("ERROR", e)
+    return 1 if all_errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

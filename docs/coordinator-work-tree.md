@@ -1,0 +1,186 @@
+# How coordinators follow the work tree
+
+## The invariant
+
+A work unit is a ticket or an epic. Tracker ancestry is preserved: every parent and child link stays in the work tree. Only a redundant coordination hop is short-circuited. Runtime ownership is separate: it records which coordinator manages a unit and which worker or reviewer is registered under which session. Re-parenting changes runtime ownership; it does not move a ticket or epic in the tracker.
+
+**Objective function.** Minimize $E$, the number of active `epic-coordinator` sessions, subject to exactly one runtime owner per active scope, preserved tracker ancestry, and exactly one required `project-coordinator` for each project beneath an active portfolio. $E$ is counted in coordinator sessions. A single active epic child gives $E=0$ at that parent; an epic plus an independent ticket gives $E=1$; when that ticket completes, $E$ returns to 0. These are coordinator counts, not measured speed or throughput.
+
+**Tradeoff.** A dedicated epic coordinator adds one session at an independent branch point, giving that branch a single owner. Short-circuiting a sole epic removes the extra session and its communication hop. The rule does not claim a measured latency or throughput gain; its measurable output is the coordinator count while each active scope keeps one owner.
+
+**Terms and assumptions.** An *active immediate child* is a ticket or epic whose tracker parent is exactly the current node and whose work is active; descendants do not add to the parent's count. For example, if project P has active child epic A and A has tickets A1 and A2, P has 1 immediate child, not 3. *Ancestry* is the tracker parent/child tree. *Ownership* is the runtime manager relation in the org rows. A *short circuit* assigns a sole epic to its parent coordinator while preserving its tracker parent and in-flight session identities. The rule assumes that the tracker reports the correct type, parent and active status, and that live org rows report the current runtime parent and status. The tracker tree and org event log are separate inputs.
+
+At a parent N, let $C_N$ be its active immediate children and $G_N$ the epic children in $C_N$. If $C_N$ is empty, no epic coordinator is needed. If $C_N$ has one epic child, the existing coordinator carries it and $E_N=0$. If there are two or more children and $G_N$ is nonempty, each epic child gets one epic coordinator, so $E_N=|G_N|$; ticket children stay directly under N's coordinator. If all children are tickets, $E_N=0$. Apply the same count recursively at each parent. For the nested example below, P's children A and B give $E_P=1$, while A's sole child S gives $E_A=0$ until A3 becomes active; then $E_A=1$.
+
+The portfolio boundary is unconditional: a portfolio sends each distinct project to that project's project coordinator. It never sends work straight to a leaf worker or reviewer, and repository identity alone never makes two goals one project.
+
+Fictional example used below: the project is **Release 2.4**. It contains epic **A, Chart navigation** (ticket A1 arrow keys, ticket A2 zoom levels), and the unrelated ticket **B, Fix the typo in the release help text**.
+
+## Legend
+
+- Solid arrow `-->`: contains. It is the tracker ancestry. It is unlabelled and appears only in work-tree panels.
+- Dashed arrow `-.->` with a label: manages or dispatches. It is the runtime ownership and appears only in ownership panels.
+- Square box: a ticket or a worker. Double-square box `[[ ]]`: a coordinator. Stadium box `([ ])`: an epic.
+- The same ID (for example `A`, `A1`, `WB`) names the same unit in every panel.
+
+## Panel 1: the work tree (solid, contains)
+
+```mermaid
+flowchart TB
+  P["Project: Release 2.4"] --> A(["Epic A: Chart navigation"])
+  P --> B["Ticket B: Fix the typo in the release help text"]
+  A --> A1["Ticket A1: Arrow keys"]
+  A --> A2["Ticket A2: Zoom levels"]
+```
+
+Worked example 0 (the preserved tree): P contains epic A and independent ticket B. A contains tickets A1 and A2. These four tracker links remain in place through every ownership panel below; the runtime panels do not redefine them.
+
+## Panel 2: ownership with only A (dashed, manages)
+
+```mermaid
+flowchart TB
+  PF["Portfolio coordinator"] -.->|"hands project work to"| PC[["Project coordinator: Release 2.4"]]
+  PC -.->|"covers A directly, no epic coordinator"| A(["Epic A: Chart navigation"])
+  PC -.->|"dispatches"| WA1["Worker: A1"]
+  PC -.->|"dispatches"| WA2["Worker: A2"]
+  WA1 -.->|"independent review"| RA1["Reviewer: A1"]
+  WA2 -.->|"independent review"| RA2["Reviewer: A2"]
+```
+
+Worked example 1 (why no epic coordinator): Release 2.4 has one active work unit, epic A. The project coordinator can carry it alone, so a coordinator for A would be a redundant hop. The coordinator count is 0. The tracker still shows A1 and A2 under A.
+
+## Panel 3: ownership after B arrives (dashed, manages)
+
+```mermaid
+flowchart TB
+  PF["Portfolio coordinator"] -.->|"hands project work to"| PC[["Project coordinator: Release 2.4"]]
+  PC -.->|"one dedicated coordinator for A"| EA[["Epic coordinator: A"]]
+  EA -.->|"manages"| A(["Epic A: Chart navigation"])
+  EA -.->|"dispatches (re-parented, not relaunched)"| WA1["Worker: A1"]
+  EA -.->|"dispatches (re-parented, not relaunched)"| WA2["Worker: A2"]
+  WA1 -.->|"independent review, unchanged"| RA1["Reviewer: A1"]
+  WA2 -.->|"independent review, unchanged"| RA2["Reviewer: A2"]
+  PC -.->|"dispatches B directly"| WB["Worker: B"]
+  WB -.->|"independent review"| RB["Reviewer: B"]
+```
+
+Worked example 2 (why the change): B is an independent ticket in the same release. The project now has two active children, and one of them is an epic. A gets exactly one dedicated coordinator, EA, registered under PC. B is dispatched directly by PC with its own reviewer, and creates no epic. Workers WA1 and WA2 keep their running sessions and their reviews. They are re-parented from PC to EA, and nothing is relaunched. The coordinator count changes from 0 to 1.
+
+## Panel 4: ownership when B is the only other work and finishes
+
+```mermaid
+flowchart TB
+  PF["Portfolio coordinator"] -.->|"hands project work to"| PC[["Project coordinator: Release 2.4"]]
+  PC -.->|"covers A directly again, short circuit"| A(["Epic A: Chart navigation"])
+  PC -.->|"dispatches (re-parented)"| WA1["Worker: A1"]
+  PC -.->|"dispatches (re-parented)"| WA2["Worker: A2"]
+  WA1 -.->|"independent review, unchanged"| RA1["Reviewer: A1"]
+  WA2 -.->|"independent review, unchanged"| RA2["Reviewer: A2"]
+```
+
+Worked example 3 (when ownership changes back): B's pull request merges. A is again the only active child of the release, so EA is redundant. It is short-circuited: PC takes over A, and the sessions WA1 and WA2 are re-parented to PC with their reviews intact. The coordinator count changes from 1 to 0. The tracker is unchanged.
+
+## Nested example: A has one child epic S with descendants
+
+Work tree, shown at its final state after step N2 (the tracker never flattens this):
+
+```mermaid
+flowchart TB
+  P["Project: Release 2.4"] --> A(["Epic A: Chart navigation"])
+  P --> B["Ticket B: Fix the typo in the release help text"]
+  A --> S(["Epic S: Zoom levels"])
+  S --> S1["Ticket S1: Zoom in and out keys"]
+  S1 --> S1a["Ticket S1a: Key repeat"]
+  S --> S2["Ticket S2: Zoom reset"]
+  S --> S3["Ticket S3: Zoom limits"]
+  A --> A3["Ticket A3: Pan with the mouse"]
+```
+
+Worked example N0 (nested ancestry): at the project, inactive B does not count, leaving A as one active epic child. At A, inactive A3 does not count and S is one immediate epic child. S has four descendant tickets (S1, S1a, S2 and S3), but those descendants do not increase A's immediate-child count. A3 becomes active at N2.
+
+Ownership after B arrives and A has only S as its epic child: the recursive rule applies at each branch point. At the project, A and B are two active children, so A gets EA. Inside A, S is the only active epic child, so EA carries S directly. No coordinator is created for S.
+
+```mermaid
+flowchart TB
+  PC[["Project coordinator: Release 2.4"]] -.->|"one dedicated coordinator for A"| EA[["Epic coordinator: A"]]
+  EA -.->|"covers S directly, short circuit"| S(["Epic S: Zoom levels"])
+  PC -.->|"dispatches B directly"| WB["Worker: B"]
+  EA -.->|"dispatches"| WS1["Worker: S1"]
+  EA -.->|"dispatches"| WS2["Worker: S2"]
+  EA -.->|"dispatches"| WS3["Worker: S3"]
+```
+
+Worked example N1: B becomes active beside A. The project has two active immediate children, so exactly one epic coordinator, EA, manages A. A still has only S as an active immediate child, so EA carries S directly. Workers WS1, WS2 and WS3 move under EA without being relaunched.
+
+```mermaid
+flowchart TB
+  PC[["Project coordinator: Release 2.4"]] -.->|"one dedicated coordinator for A"| EA[["Epic coordinator: A"]]
+  EA -.->|"dedicated coordinator for S"| ES[["Epic coordinator: S"]]
+  ES -.->|"dispatches (re-parented)"| WS1["Worker: S1"]
+  ES -.->|"dispatches (re-parented)"| WS2["Worker: S2"]
+  ES -.->|"dispatches (re-parented)"| WS3["Worker: S3"]
+  EA -.->|"dispatches A3 directly"| WA3["Worker: A3"]
+  PC -.->|"dispatches B directly"| WB["Worker: B"]
+```
+
+Worked example 4 (nested expansion): ticket A3 arrives under A while S is still active. Inside A there are now two active children: the epic S and the ticket A3. S gets its own coordinator ES, registered under EA, and A3 is dispatched directly by EA. The workers WS1, WS2 and WS3 are re-parented from EA to ES. The ancestry is unchanged. The coordinator count changes from 1 to 2.
+
+Worked example 5 (resume): the session is resumed. Owners are recomputed from the tracker ancestry and the live org rows, and the coordinator count stays at 2. Workers WS1, WS2, WS3 and WA3 keep their session identities. Nothing is registered a second time.
+
+Worked example 6 (closing): S completes, so ES is closed and the count goes from 2 to 1. Later B's pull request merges. A is now the only active child of the release, so EA is short-circuited: PC takes over A3 and the count goes from 1 to 0.
+
+## Coordinator counts
+
+| Step | Event | Epic coordinators | Change |
+|---|---|---|---|
+| 0 | Release 2.4 has epic A only | 0 | none |
+| 1 | Ticket B opens | 1 (EA) | +1 |
+| 2 | Workers A1 and A2 keep running, with their reviews | 1 | none, no relaunch |
+| 3 | B's pull request merges while A is active | 0 | −1 (short circuit) |
+| N0 | Nested: release has A, A has only S | 0 | none |
+| N1 | Ticket B opens | 1 (EA covers S) | +1 |
+| N2 | Ticket A2 opens under A | 2 (EA, ES) | +1 |
+| N3 | Session is resumed | 2 | none, same workers |
+| N4 | S completes | 1 (EA) | −1 |
+| N5 | B's pull request merges | 0 | −1 (short circuit; A2 re-parented to PC) |
+
+The owner-provided N2 and N5 count rows name A2, while the nested diagrams and worked expansion/closing examples name A3. This report preserves the table wording and the diagram source wording; the ownership counts are the same in either naming.
+
+## Controls (deterministic, and repeated in the trial harness)
+
+- C1 A alone: 0 epic coordinators; A's workers are dispatched by PC.
+- C2 A plus independent B: exactly 1 epic coordinator, for A only; B is dispatched directly.
+- C3 B completes while A is active: the count returns to 0, and A's workers are re-parented without relaunch.
+- C4 B grows into a second real epic: 2 epic coordinators, one per epic.
+- C5 Standalone tickets only: 0 epic coordinators whatever their number.
+- C6 Resume, replay or wait: the same owners, the same worker identities, no duplicate coordinator.
+- C7 Quota blocks a move: the pending transfer stays visible, and no second dispatch is made.
+- C8 Distinct project in the same repository: routed through the portfolio; this project's owners do not change.
+- N1 to N5: the nested steps above, with the counts in the table.
+
+## Counterexamples (forbidden states)
+
+- X1 A standalone ticket with its own epic coordinator.
+- X2 A single flat epic with a relay coordinator between PC and A.
+- X3 Flattening the tracker, for example moving A2 out of A to avoid a coordinator.
+- X4 Relaunching A1 or A2 when EA is created or closed.
+- X5 Two coordinators owning the same epic.
+- X6 Counting descendant leaves for the threshold: the nested epic S has 4 descendant tickets, but at the level of A it counts as 1 immediate unit.
+- X7 The portfolio dispatching a worker or reviewer itself.
+- X8 Reusing a done project because it has a similar name, where its org row is not live.
+
+## Project boundary
+
+The portfolio coordinator hands project work to the project coordinator only. It never dispatches a worker or reviewer. Every diagram starts from PF and then PC, and the project coordinator is always present when a portfolio exists.
+
+## Verification and limits
+
+The coordinator counts above follow the immediate-child rule and are checked against CLI-produced org rows and the separate tracker ancestry fixture in `tests/test_portfolio_dispatch.py`. The test reads the append-only org event log with `portula org events`; it does not reconstruct tracker ancestry from runtime parentage. Re-parenting checks preserve worker fiber IDs and show one `fiber.fork` per worker before and after the move.
+
+The `portula` runtime records org state; it does not read a project tracker or autonomously choose and launch portfolio coordinators. The portfolio skill is the routing contract. A tracker outage, unavailable route, or exhausted quota must therefore stop the portfolio dispatch and show the error to the owner. The deterministic tests cover the visible pending-move/no-new-row state, but do not start a real host session, run a paid route, or exercise a live quota service. They also do not claim to measure coordination load, latency or throughput.
+
+The structural checker verifies fenced block syntax, edge labels and separation, the legend, the stable IDs from the supplied diagram source, and consistent labels for IDs across panels. It is not a Mermaid renderer. These diagrams were not rendered in a browser, and no browser rendering is claimed. Windows checks were not run.
+
+Run the public CLI checks with `python -m pytest -q tests/test_portfolio_dispatch.py`, and run the document checker with `python scripts/check-mermaid-diagrams.py docs/coordinator-work-tree.md`.
+
+The owner has flagged one unresolved policy question: rule b counts ticket children inside one epic as immediate work units. If the owner decides they are part of the epic instead of independent units, the threshold rule needs a new ruling. This report does not decide that question.

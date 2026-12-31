@@ -4,6 +4,12 @@
 
 ### Changed
 
+- Require portfolio work to pass through its project coordinator, and reject direct
+  registration or re-parenting of a leaf-worker or reviewer under an active portfolio.
+  Replace the old proportional epic rule with immediate-child ownership that preserves
+  tracker ancestry and in-flight worker identities; add the work-tree report and CLI
+  checks for the nested counts and counterexamples (#132).
+
 - Windows batch quota commands accept a protected scratch path whose ancestor is
   owned by the Windows TrustedInstaller service. Other users' ACL grants remain
   restricted as before (#88).

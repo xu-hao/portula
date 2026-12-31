@@ -1875,9 +1875,9 @@ async def test_expand_state_and_highlight_survive_refresh_filters_and_resize(pro
 
 @pytest.mark.asyncio
 async def test_new_nodes_follow_the_startup_rule(projects: BatonStore) -> None:
-    def add(node_id: str, parent: str | None, second: int) -> None:
+    def add(node_id: str, parent: str | None, second: int, role: str = "leaf-worker") -> None:
         projects.upsert_org_node(
-            node_id=node_id, role="leaf-worker", parent_node_id=parent, host="codex",
+            node_id=node_id, role=role, parent_node_id=parent, host="codex",
             now=f"2026-12-20T13:00:{second:02d}Z",
         )
 
@@ -1888,11 +1888,11 @@ async def test_new_nodes_follow_the_startup_rule(projects: BatonStore) -> None:
         add("leaf:a3", "epic:a", 1)  # under a collapsed project: hidden, and counted
         add("leaf:b2", "pj:beta", 2)  # under an expanded one: shown
         add("leaf:g1", "pj:gamma", 3)  # a leaf project's first child
-        add("pj:delta", "baton:portfolio", 4)  # a new top-level project
-        add("epic:d", "pj:delta", 5)
+        add("pj:delta", "baton:portfolio", 4, "project-coordinator")  # a new top-level project
+        add("epic:d", "pj:delta", 5, "epic-coordinator")
         add("leaf:d1", "epic:d", 6)
-        add("pf:other", None, 7)  # a new root, with a project of its own
-        add("pj:other", "pf:other", 8)
+        add("pf:other", None, 7, "portfolio-coordinator")  # a new root, with a project of its own
+        add("pj:other", "pf:other", 8, "project-coordinator")
         add("leaf:o1", "pj:other", 9)
         await refresh(pilot)
         assert column(app, "org", "NODE") == [

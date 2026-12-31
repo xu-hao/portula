@@ -294,9 +294,13 @@ def test_the_recovery_prompt_stays_small_however_much_the_store_holds(hosts: Hos
     hosts.write("agy")
     hosts.start()
     store = store_of(hosts)
+    store.upsert_org_node(
+        node_id="project:bulk", role="project-coordinator", project="bulk",
+        parent_node_id="baton:portfolio", now=at(0),
+    )
     for index in range(60):
         store.upsert_org_node(
-            node_id=f"worker-{index:03d}", role="leaf-worker", source="cli", parent_node_id="baton:portfolio",
+            node_id=f"worker-{index:03d}", role="leaf-worker", source="cli", parent_node_id="project:bulk",
             label=f"ticket {index} " + "x" * 480, now=at(index),
         )
 
@@ -307,7 +311,10 @@ def test_the_recovery_prompt_stays_small_however_much_the_store_holds(hosts: Hos
     listed = [line for line in prompt.splitlines() if "| leaf-worker |" in line]
     shown = len(listed)
     assert 0 < shown < 60
-    assert f"Nodes under this baton that are active or waiting (60, the first {shown} shown):" in prompt
+    shown_nodes = sum(
+        1 for line in prompt.splitlines() if line.startswith("- ") and " | active | " in line
+    )
+    assert f"Nodes under this baton that are active or waiting (61, the first {shown_nodes} shown):" in prompt
     # A node is listed with its whole label or not at all.
     assert all(line.endswith("x" * 480) for line in listed) and "..." not in prompt
     events = len(store.list_ledger_events(baton="portfolio"))
@@ -386,9 +393,13 @@ def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Pat
 
 def test_many_long_events_leave_room_for_the_nodes(tmp_path: Path) -> None:
     store = recorded(tmp_path, "/srv/shop")
+    store.upsert_org_node(
+        node_id="project:bulk", role="project-coordinator", project="bulk",
+        parent_node_id="baton:portfolio", now=at(0),
+    )
     for index in range(20):  # the longest node IDs that the store takes make the longest event lines
         store.upsert_org_node(
-            node_id=f"worker-{index:02d}-" + "n" * 560, role="leaf-worker", parent_node_id="baton:portfolio", now=at(index)
+            node_id=f"worker-{index:02d}-" + "n" * 560, role="leaf-worker", parent_node_id="project:bulk", now=at(index)
         )
 
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
@@ -396,7 +407,7 @@ def test_many_long_events_leave_room_for_the_nodes(tmp_path: Path) -> None:
     events = [line for line in prompt.splitlines() if line.startswith("- #")]
     assert 0 < len(events) < failover.RECOVERY_PROMPT_MAX_EVENTS
     assert sum(len(line) + 1 for line in events) <= failover.RECOVERY_EVENTS_MAX_CHARS == 2000
-    assert events[-1].startswith("- #21 ") and f"(21, the last {len(events)} shown):" in prompt
+    assert events[-1].startswith("- #22 ") and f"(22, the last {len(events)} shown):" in prompt
     assert prompt.count("| leaf-worker |") >= 3 and len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS
 
 

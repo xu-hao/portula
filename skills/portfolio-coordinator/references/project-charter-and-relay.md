@@ -70,16 +70,32 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 - End the turn after dispatch. If nested delegation is unavailable, return a self-contained
   brief to the parent for routed dispatch; do not take the long work inline.
 
-### Proportional epic-coordinator Rule (No 1:1 Pass-Through Wrapper)
-- **Skip `epic-coordinator`** when this project is a single flat epic or <= 5 standalone/leaf
-  tickets (no nested sub-epics): spawning a single 1:1 `epic-coordinator` middleman adds an
-  extra routing/communication hop with zero decomposition benefit, so run that flat DAG and
-  dispatch `leaf-worker` and `reviewer` directly.
-- **Spawn `epic-coordinator`s** when this project spans >= 2 concurrent epics / sub-epics
-  (or a large multi-wave epic with > 5 tickets / nested sub-epics): each `epic-coordinator`
-  owns one epic's internal parent/child links, dependency DAG, and worker/review loop while
-  `project-coordinator` coordinates across epics, cross-repo dependencies, and milestone
-  readiness.
+### Work-tree ownership invariant
+- A work unit is a ticket or an epic. Preserve tracker ancestry; runtime ownership is
+  separate. Under an active portfolio, exactly one project-coordinator is required for
+  each project, and the portfolio dispatches only to it.
+- At each parent, count active immediate children only. One epic child is carried directly
+  by the parent coordinator. With two or more active children including epics, give each
+  epic exactly one coordinator registered under the nearest coordinator above it, and
+  dispatch ticket children directly from their parent coordinator. All-ticket children
+  are dispatched directly. A standalone project ticket never gets an epic-coordinator.
+- Re-evaluate only the affected parent when independent work arrives. An amendment inside
+  an epic stays with its owner and is not a new work unit. A sole remaining epic is
+  short-circuited to its parent coordinator without changing tracker ancestry.
+- Re-parent in-flight workers and reviewers by their existing identities. Never re-launch,
+  duplicate dispatch, or restart them. Replayed events, waits and resumes recompute one
+  owner per scope from tracker ancestry plus live org rows.
+- If quota blocks a move, put the pending transfer on the affected org row and do not
+  dispatch a second worker. If routing is unavailable or quota is exhausted, show the
+  owner the error and stop; never override quota, bypass the plan, or run `agr config trust`.
+- A distinct project, including a different goal in one repository, goes through the
+  portfolio to its own project-coordinator. A standalone session without a portfolio keeps
+  direct leaf routing. Use a transport relay only when its coordinator explicitly asks
+  for one and the host forbids nested delegation.
+- Counts: A alone = 0 epic-coordinators; A plus standalone B = 1 for A and 0 for B; a
+  second real epic = 2, one per epic; standalone tickets only = 0.
+- Read the [coordinator work-tree report](../../../docs/coordinator-work-tree.md) for
+  worked diagrams, nested transitions and counterexamples.
 
 ### Tickets, worker routing and gates
 - One worktree per ticket. Assign the ticket before starting and name <project> in the claim
@@ -94,15 +110,19 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 - Whether launched natively or by CLI, confirm your project row exists and carries
   `project=<project>` in its first-class `org_nodes.project` field before dispatch.
   If missing or ambiguous, resolve it with the portfolio coordinator first.
-- Give each worker its own role (epic-coordinator, leaf-worker or reviewer).
-  Never pass your project-coordinator role or the baton parent to a worker.
-- New epic-coordinator, leaf-worker and reviewer rows attached under `<project_node_id>`
-  inherit its project automatically; their children inherit in turn. Omit redundant
-  `PORTULA_PROJECT` / `--project` unless overriding membership. Reparenting an unassigned
-  worker also inherits the new parent's project. Existing assignments persist;
-  changing your project's tag does not retag existing descendants.
-- For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`, `PORTULA_PARENT_NODE="<project_node_id>"`
-  and `PORTULA_LABEL="<sub-worker-task>"` in the command wrapping `agr exec`.
+- Resolve the owner for each work unit from the immediate-child rule. Use the
+  project-coordinator for project-level tickets and a sole epic it carries; use an
+  epic-coordinator for tickets beneath an epic that has its own coordinator. Register a
+  new epic-coordinator under the nearest coordinator above that epic. Register a reviewer
+  under the worker it reviews. Never pass a portfolio baton as a worker or reviewer parent.
+- Rows attached under the resolved `<owner_node_id>` inherit that parent's project;
+  children inherit in turn. Omit redundant `PORTULA_PROJECT` / `--project` unless
+  overriding membership. Reparenting an unassigned worker also inherits the new parent's
+  project. Existing assignments persist; changing your project's tag does not retag
+  existing descendants.
+- For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`,
+  `PORTULA_PARENT_NODE="<owner_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"` in the
+  command wrapping `agr exec`.
 - For a nested CLI subprocess passively inheriting `PORTULA_ROLE`, `PORTULA_PARENT_NODE`
   and `PORTULA_LABEL`, the session-start hook uses `/proc` ancestry to find the nearest
   live tracked non-baton ancestor. When the claimed parent and role match that ancestor's
@@ -115,25 +135,28 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
   environment. These tools take no per-call `env` map. When the Claude Code or Antigravity
   hook identifies the live delegated CLI parent, it ignores inherited `PORTULA_PARENT_NODE`,
   `PORTULA_ROLE`, `PORTULA_LABEL` and `PORTULA_PROJECT` and places the worker under
-  `<project_node_id>` with the parent's stored project.
+  `<owner_node_id>` with the parent's stored project.
   Run `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
   Repeat hooks with only inherited values preserve the role, label, project and any updated parent.
   If the host omits parent identity, inspect `portula org --json` and repair the parent with
-  `--parent "<project_node_id>"` or register a missing row.
+  `--parent "<owner_node_id>"` or register a missing row.
 - For a native Claude Code project (`claude:<portfolio_sid>:<proj_agent_id>`),
   worker hooks report the root `session_id` and the worker's `agent_id` without
   a `parent_agent_id`. Workers initially appear under `baton:<name>`. If Claude
-  allows only one subagent level, return the worker brief to the portfolio
-  coordinator for routed dispatch. Whoever launches the worker must run
-  `portula org update <worker_node_id> --parent "<project_node_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
-  or, if the row is missing, `portula org register --parent "<project_node_id>" --id <worker_node_id> --host claude --role <sub-worker-role> --label "<sub-worker-task>"`.
+  allows only one subagent level, return the worker brief to its owning coordinator for
+  routed dispatch when that coordinator can launch it. Do not add a transport relay unless
+  the coordinator explicitly asks for one and the host forbids nested delegation. Whoever
+  launches the worker must set its owner to `<owner_node_id>`: run
+  `portula org update <worker_node_id> --parent "<owner_node_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
+  for an existing row, or `portula org register --parent "<owner_node_id>" --id <worker_node_id> --host claude --role <sub-worker-role> --label "<sub-worker-task>"`
+  if the row is missing.
   Verify the worker's parent in `portula org --json` before relying on
   `portula org done <project_node_id> --recursive`. Repeat hooks with only the
   root session and no explicit override preserve this assignment.
 - Native Antigravity projects expose `parentConversationId` on worker hooks,
   so workers attach automatically under the live `agy:<proj_conv_id>` row.
 - Codex native hooks share the parent's session ID. Register each worker explicitly with
-  `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
+  `portula org register --role <sub-worker-role> --id <worker_id> --parent "<owner_node_id>" --host codex --label "<sub-worker-task>"`.
   This lets `portula org done <project_node_id> --recursive` close the entire project subtree.
 - Leave `--outcome` out when you close a worker's row: it says how the whole project ended, and
   the portfolio coordinator records it on the project row.

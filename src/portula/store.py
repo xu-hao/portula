@@ -725,6 +725,26 @@ def _lookup_org_parent_info_in_tx(
     )
 
 
+def _reject_portfolio_leaf_parent_in_tx(
+    conn: sqlite3.Connection, *, role: str, parent_node_id: str | None
+) -> None:
+    """Keep active portfolio rows from owning workers or reviewers directly."""
+    if parent_node_id != "baton:portfolio" or role not in ("leaf-worker", "reviewer"):
+        return
+    parent = conn.execute(
+        "SELECT role, status FROM org_nodes WHERE node_id = ?", (parent_node_id,)
+    ).fetchone()
+    if (
+        parent is not None
+        and parent["role"] == "portfolio-coordinator"
+        and parent["status"] in ("active", "waiting")
+    ):
+        raise PortulaError(
+            "org: portfolio coordinator may dispatch only to project-coordinator; "
+            "leaf workers and reviewers must be children of a project coordinator"
+        )
+
+
 def _append_ledger_event_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -3423,6 +3443,10 @@ class BatonStore:
         if keep_existing_role and existing is not None:
             norm_role = str(existing["role"])
 
+        _reject_portfolio_leaf_parent_in_tx(
+            conn, role=norm_role, parent_node_id=eff_parent
+        )
+
         if existing is None:
             eff_fiber_kind = norm_fiber_kind or ("baton" if norm_source == "baton" else "delegated")
             fiber_id = _allocate_fiber_id_in_tx(conn)
@@ -3886,6 +3910,10 @@ class BatonStore:
 
             next_label = norm_label if norm_label is not None else existing["label"]
             next_role = norm_role if norm_role is not None else str(existing["role"])
+            if next_parent != existing["parent_node_id"] or next_role != existing["role"]:
+                _reject_portfolio_leaf_parent_in_tx(
+                    conn, role=next_role, parent_node_id=next_parent
+                )
             next_baton = norm_baton if norm_baton is not None else existing["baton"]
             next_project = norm_project if norm_project is not None else existing["project"]
             if clear_project:

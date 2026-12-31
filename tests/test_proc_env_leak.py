@@ -695,6 +695,7 @@ def test_helper_org_node_never_reparents_to_baton_under_inherited_parent_env(
         cwd=repo,
         host="claude",
         now="2026-12-29T12:01:00Z",
+        PORTULA_ROLE="project-coordinator",
     )
     code, _, err = run_cli(
         [
@@ -718,6 +719,8 @@ def test_helper_org_node_never_reparents_to_baton_under_inherited_parent_env(
         cwd=repo,
         host="claude",
         now="2026-12-29T12:02:00Z",
+        PORTULA_ROLE="reviewer",
+        PORTULA_PARENT_NODE="claude:root:proj-a",
     )
     code, _, err = run_cli(
         [

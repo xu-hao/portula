@@ -1517,24 +1517,28 @@ def test_native_claude_worker_keeps_explicit_project_parent_on_refire(repo: Path
     store = store_for(repo)
     store.start_baton(name="portfolio", host="claude", start_dir=repo, session_id="root", status="active")
 
-    def fire(agent: str) -> None:
+    def fire(agent: str, *, role: str | None = None, parent: str | None = None) -> None:
+        env = {}
+        if role is not None:
+            env["PORTULA_ROLE"] = role
+        if parent is not None:
+            env["PORTULA_PARENT_NODE"] = parent
         code, _, err = run_cli(
             ["hook", "session-start", "--host", "claude"], cwd=repo,
             stdin_text=json.dumps({"session_id": "root", "agent_id": agent, "agent_type": "reviewer"}),
+            env=env,
         )
         assert (code, err) == (0, "")
 
     project = "claude:root:proj-a"
     worker = "claude:root:worker-b"
-    fire("proj-a")
-    run_json(["org", "update", project, "--role", "project-coordinator"], cwd=repo)
-    fire("worker-b")
+    fire("proj-a", role="project-coordinator")
+    fire("worker-b", role="leaf-worker", parent=project)
+    project_node = store.get_org_node(project)
+    assert project_node is not None and project_node["parent_node_id"] == "baton:portfolio"
     node = store.get_org_node(worker)
-    assert node is not None and node["parent_node_id"] == "baton:portfolio"
-    run_json(
-        ["org", "update", worker, "--parent", project, "--role", "leaf-worker", "--label", "Issue #9"],
-        cwd=repo,
-    )
+    assert node is not None and (node["parent_node_id"], node["role"]) == (project, "leaf-worker")
+    run_json(["org", "update", worker, "--label", "Issue #9"], cwd=repo)
     fire("worker-b")
     node = store.get_org_node(worker)
     assert node is not None

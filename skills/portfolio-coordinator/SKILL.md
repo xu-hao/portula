@@ -4,9 +4,9 @@ description: >-
   Use inside a `portula coord` session holding a `portfolio-coordinator` baton
   (the default global `portfolio` baton) to act as the owner's single
   conversational front door across projects: clarify or confirm a compact
-  Project Charter, launch at most one non-blocking, detached background
+  Project Charter, ensure exactly one non-blocking background
   `project-coordinator` per semantic project (a cohesive feature, improvement,
-  or fix, not a repository) and end the turn immediately, relay owner
+  or fix, not a repository; detached CLI by default when available) and end the turn immediately, relay owner
   questions and live approvals (`portula org update`), route cross-project
   dependencies, complete, pause or stop projects cleanly with their outcome
   (`portula org done --recursive --outcome`),
@@ -40,21 +40,50 @@ execution. After dispatch, end the turn so coordination and communication stay
 available. If the host restricts nested delegation, return the self-contained
 brief to the parent for routed dispatch; do not absorb the work inline.
 
-## Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper)
+## Work-tree ownership invariant
 
-Use `epic-coordinator` only when it removes coordination load rather than adding
-a pass-through hop:
+A work unit is a ticket or an epic. Keep tracker ancestry intact; runtime
+ownership is a separate tree. Only short-circuit a redundant coordinator hop.
+Under an active portfolio, every project always has exactly one
+`project-coordinator`, and the portfolio dispatches only to that coordinator.
+Do not insert a second coordinator to relay a sole epic.
 
-- **Skip `epic-coordinator`** when a semantic project consists of **a single
-  flat epic or <= 5 standalone/leaf tickets** (no nested sub-epics): spawning a
-  single 1:1 `epic-coordinator` middleman adds an extra routing/communication
-  hop with zero decomposition benefit, so `project-coordinator` runs that flat
-  DAG and dispatches `leaf-worker` and `reviewer` directly.
-- **Spawn `epic-coordinator`s** when a semantic project spans **>= 2 concurrent
-  epics / sub-epics** (or a large multi-wave epic with **> 5 tickets** / nested
-  sub-epics): each `epic-coordinator` owns one epic's internal parent/child
-  links, dependency DAG, and worker/review loop while `project-coordinator`
-  coordinates across epics, cross-repo dependencies, and milestone readiness.
+At each parent N, count active immediate children only; never count descendant
+leaves. Apply the rule again at the affected parent whenever independent work
+arrives:
+
+- One active immediate child and it is an epic: its parent coordinator carries
+  the epic directly. Start no `epic-coordinator`.
+- Two or more active immediate children, with one or more epics: start exactly
+  one `epic-coordinator` for each epic, registered under the nearest coordinator
+  above it. Dispatch ticket children of N directly from N's coordinator, each
+  with an independent reviewer.
+- A standalone ticket (a direct child of the project) never gets an
+  `epic-coordinator`. If N has only ticket children, dispatch each directly and
+  give each an independent reviewer.
+- A ticket or scope amendment inside an epic goes to that epic's current owner;
+  it is not an independent work unit and does not change the parent's count.
+
+The counts are deterministic: one flat epic alone has 0 epic coordinators; that
+epic plus an independent standalone ticket has 1, for the epic only; a second
+real epic makes 2, one for each epic; any number of standalone tickets alone has
+0. When a sibling ticket finishes and the epic becomes the sole remaining
+child, short-circuit its coordinator back to the parent. Re-parent in-flight
+workers and their reviewers by their existing identities. Do not re-launch,
+duplicate dispatch, or restart them. On resume, replay, or wait, recompute owners
+from tracker ancestry plus live org rows and keep exactly one owner per scope.
+If quota blocks a move, keep the pending transfer visible on the affected org
+row and do not dispatch a second worker.
+
+For a distinct project, including a different goal in the same repository, go
+through the portfolio to that project's own project coordinator. A standalone
+session without a portfolio keeps direct leaf routing. If routing is unavailable
+or quota is exhausted, stop and show the owner the error. Never override quota,
+bypass the plan, or run `agr config trust`. Use a transport relay only when the
+coordinator explicitly asks for it and the host forbids nested delegation.
+
+See the first-principles [coordinator work-tree report](https://github.com/xu-hao/portula/blob/main/docs/coordinator-work-tree.md)
+for worked ownership diagrams, the nested example, counts and counterexamples.
 
 ## What a project is
 
@@ -109,9 +138,13 @@ finish the charter.
 
 ## 2. Non-blocking background `project-coordinator` launch
 
-Enforce **at most one active `project-coordinator` per semantic project**:
+Under an active portfolio, enforce **exactly one active or waiting
+`project-coordinator` per project**. It is always required; the portfolio itself
+never dispatches a leaf worker or reviewer:
 
-1. Check `portula org --json` and your portfolio registry first, and compare the
+1. Check `portula org --json` and your portfolio registry first. Treat live org
+   rows and tracker ancestry as the runtime and scope inputs; a private registry
+   helps recover a charter but never makes a done project live. Compare the
    request's scope and tickets with every `active`, `waiting`, or paused project:
    - **Overlaps a running project** (its `project-coordinator` or dedicated child
      baton is `active` or `waiting`): forward the new instruction or scope update
@@ -191,14 +224,13 @@ history, make every launch brief self-contained:
 - **Ticket ownership:** give each ticket its own worktree and assign it before
   starting; leave a ticket assigned to someone else alone. Several coordinators
   may act as the same tracker account, so name `<project>` in the claim comment.
-- **Delegation & proportional `epic-coordinator` rules:** include both rules
-  from above—never run long or multi-turn work inline (delegate research,
-  design, implementation, fixes, and reviews, or return the brief to the parent
-  if nested delegation is unavailable), skip `epic-coordinator` for a single
-  flat epic or <= 5 standalone/leaf tickets (no nested sub-epics), and spawn
-  `epic-coordinator`s for >= 2 concurrent epics/sub-epics or > 5 tickets /
-  nested sub-epics. Copy the full brief clauses from the
-  [child brief template](references/project-charter-and-relay.md).
+  - **Delegation and work-tree ownership:** include both rules from above—never
+    run long or multi-turn work inline (delegate research, design,
+    implementation, fixes, and reviews, or return the brief to the parent if
+    nested delegation is unavailable); preserve tracker ancestry and use the
+    immediate-child rule at each parent. State the exact coordinator counts,
+    transfer identity rule, and quota stop behavior. Copy the full brief clauses
+    from the [child brief template](references/project-charter-and-relay.md).
 - **Autonomous coordination:** drive `<project>` toward **Done when** by
   maintaining tickets/epics and dispatching execution, verification, review,
   and landing under each repository's rules (using installed `agroute` and
@@ -207,14 +239,18 @@ history, make every launch brief self-contained:
   `cd <repo-dir>` before `agr candidates` → `howhard` → `agr plan`, run gates,
   and close/record the route there so `.git/agroute` and `.git/howhard` bind to
   the edited checkout. Across repositories, land prerequisites first.
-- **Worker registration in both modes:** before dispatching workers, confirm
-  `<project_node_id>` (from the brief or `portula org --json`) exists with
-  `project=<project>` (resolve with the portfolio coordinator if missing or
-  ambiguous). Never reuse the `project-coordinator` role or baton parent for a
-  worker. New rows attached under `<project_node_id>` inherit its `project`; omit
-  redundant `PORTULA_PROJECT` / `--project`.
+- **Worker registration in both modes:** confirm `<project_node_id>` exists in
+  `portula org --json` with `project=<project>` before dispatch. For each ticket,
+  resolve `<owner_node_id>` from its immediate tracker parent: use the project
+  coordinator for a project-level ticket or sole epic it carries, and use the
+  owning epic coordinator for a ticket beneath an epic with its own coordinator.
+  Register a needed epic coordinator under the nearest coordinator above its
+  epic. Register each reviewer under the worker it reviews. Never register a
+  worker or reviewer directly under `baton:portfolio`. Rows attached under the
+  resolved owner inherit its project; omit redundant `PORTULA_PROJECT` /
+  `--project`.
   - **CLI workers:** export `PORTULA_ROLE="<sub-worker-role>"`,
-    `PORTULA_PARENT_NODE="<project_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"`
+    `PORTULA_PARENT_NODE="<owner_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"`
     wrapping `agr exec`.
   - **Native workers:** they take no per-call `env`; hooks attach some of them,
     and Codex needs an explicit `portula org register`. Verify worker parents in
