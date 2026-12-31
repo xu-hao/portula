@@ -854,6 +854,57 @@ def test_a_legacy_successor_registers_after_the_resumed_coordinator_is_closed(
     ]
 
 
+def test_resuming_an_older_legacy_coordinator_preserves_the_newer_held_claim(
+    repo: Path, detached_project_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("portula.hooks.ancestor_pids", lambda **kwargs: [])
+    launch = detached_project_env
+    start(repo, "first", launch)
+    org(repo, launch, "done", "claude:first", "--outcome", "completed")
+    start(repo, "successor", launch)
+    org(repo, launch, "done", "claude:successor", "--outcome", "completed")
+
+    assert context(start(repo, "successor", launch, source="resume")) == "portula: role=project-coordinator"
+    assert start(repo, "helper-after-successor-resume", launch) == {}
+
+    start(repo, "first", launch, source="resume")
+    org(repo, launch, "done", "claude:first", "--outcome", "completed")
+    assert start(repo, "helper-after-first-close", launch) == {}
+
+    org(repo, launch, "done", "claude:successor", "--outcome", "completed")
+    assert context(start(repo, "next-successor", launch)) == "portula: role=project-coordinator"
+    assert alpha_rows(repo, launch) == [
+        ("claude:first", COORDINATOR, "done"),
+        ("claude:next-successor", COORDINATOR, "active"),
+        ("claude:successor", COORDINATOR, "done"),
+    ]
+
+
+def test_a_transferred_launch_claim_rejects_the_original_helper_on_resume(
+    repo: Path, detached_project_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("portula.hooks.ancestor_pids", lambda **kwargs: [])
+    launch = {**detached_project_env, **LAUNCH_ID}
+    env_file = tmp_path / "claude.env"
+    hook_env = {**launch, "CLAUDE_ENV_FILE": str(env_file)}
+    assert context(start(repo, "helper", hook_env)) == "portula: role=project-coordinator"
+    assert start(repo, "coordinator", hook_env) == {}
+
+    org(repo, launch, "done", "claude:helper")
+    register_coordinator(repo, launch, "claude:coordinator", "--session-id", "coordinator",
+                         "--label", "alpha:goal")
+    assert context(start(repo, "coordinator", hook_env, source="resume")) == (
+        "portula: role=project-coordinator"
+    )
+    assert start(repo, "late-helper", hook_env) == {}
+    before_displaced_resume = env_file.read_text(encoding="utf-8")
+
+    displaced_resume = start(repo, "helper", hook_env, source="resume")
+    assert displaced_resume == {}
+    assert env_file.read_text(encoding="utf-8") == before_displaced_resume
+
+
 @pytest.mark.parametrize("first_marker", [{}, LAUNCH_ID], ids=["legacy", "launch-id"])
 def test_resuming_a_finished_coordinator_does_not_let_an_inherited_session_reopen_the_project(
     repo: Path, detached_project_env: dict[str, str], first_marker: dict[str, str]
