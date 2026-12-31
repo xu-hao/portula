@@ -1,5 +1,5 @@
 [gate]
-command = ["bash", "scripts/check"]
+command = ["bash", "scripts/check", "--require-host-validators"]
 no_overflow = true
 
 [gate.resources]
