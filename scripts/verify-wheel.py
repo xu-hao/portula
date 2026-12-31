@@ -19,7 +19,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ("coordinator-handoff", "portfolio-coordinator")
 MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")
-PACKAGE_DIRS = ("src", "skills", "hooks", "docs", "scripts", "tests", ".agents", ".claude-plugin", ".antigravity-plugin")
+PACKAGE_SOURCE = "src/portula"
+SDIST_INCLUDE_DIRS = ("skills", "hooks", "docs", "scripts", "tests", ".agents", ".claude-plugin", ".antigravity-plugin")
 PACKAGE_FILES = (
     "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "LICENSE",
     "pyproject.toml", ".howhard-description", ".readthedocs.yaml", "plugin.json",
@@ -65,6 +66,61 @@ def indexed_files() -> dict[str, Entry]:
             entry = {b"100644": REGULAR, b"100755": EXECUTABLE}[mode]
         files[os.fsdecode(path)] = entry
     return files
+
+
+def has_git_metadata() -> bool:
+    # Linked worktrees use a .git file. Invalid metadata must still fail the Git checks.
+    return os.path.lexists(ROOT / ".git")
+
+
+def check_package_source_path() -> None:
+    """Reject linked components before reading package files in an exported tree."""
+    path = ROOT
+    for component in Path(PACKAGE_SOURCE).parts:
+        path /= component
+        if path.is_symlink():
+            raise ValueError(f"Symlinked package source component: {path.relative_to(ROOT).as_posix()}")
+
+
+def source_files() -> dict[str, Entry]:
+    """Inventory the package's source files when the checkout has no Git metadata."""
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    check_package_source_path()
+    paths = [ROOT / name for name in PACKAGE_FILES if os.path.lexists(ROOT / name)]
+    for directory in (PACKAGE_SOURCE, *SDIST_INCLUDE_DIRS):
+        source_dir = ROOT / directory
+        try:
+            mode = source_dir.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(mode):
+            paths.append(source_dir)
+            continue
+        for folder, dirs, files in os.walk(source_dir, followlinks=False, onerror=raise_walk_error):
+            parent = Path(folder)
+            dirs[:] = [name for name in dirs if name not in {"__pycache__", ".pytest_cache"}
+                       and parent / name != ROOT / "docs" / "_build"]
+            # walk lists links to directories in dirs even when it does not follow them.
+            paths.extend(parent / name for name in dirs if (parent / name).is_symlink())
+            paths.extend(parent / name for name in files if not name.endswith((".pyc", ".pyo")))
+
+    entries = {}
+    for path in paths:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            entry = Entry(0o755, "symlink", os.readlink(path))
+        elif stat.S_ISREG(mode):
+            entry = EXECUTABLE if mode & stat.S_IXUSR else REGULAR
+        else:
+            raise ValueError(f"Unsupported source file type: {path}")
+        entries[path.relative_to(ROOT).as_posix()] = entry
+    return entries
+
+
+def expected_files() -> dict[str, Entry]:
+    return indexed_files() if has_git_metadata() else source_files()
 
 
 def links_are_plain_files() -> bool:
@@ -144,8 +200,8 @@ def check_wheel(wheel: Path, expected: str) -> None:
         raise FileNotFoundError(f"Expected built wheel at {wheel}")
     with zipfile.ZipFile(wheel) as archive:
         dist_info = f"portula-{expected}.dist-info"
-        wanted = {path.removeprefix("src/"): entry for path, entry in indexed_files().items()
-                  if path.startswith("src/portula/")}
+        wanted = {path.removeprefix("src/"): entry for path, entry in expected_files().items()
+                  if path.startswith(PACKAGE_SOURCE + "/")}
         package_files = sorted(wanted)
         members = []
         for info in archive.infolist():
@@ -199,8 +255,8 @@ def check_sdist(sdist: Path, expected: str) -> None:
         raise FileNotFoundError(f"Expected built sdist at {sdist}")
     prefix = f"portula-{expected}"
     with tarfile.open(sdist) as archive:
-        files = indexed_files()
-        plain_links = links_are_plain_files()
+        files = expected_files()
+        plain_links = has_git_metadata() and links_are_plain_files()
         archived = archived_files(files, plain_links=plain_links)
         wanted = {f"{prefix}/{path}": entry for path, entry in archived.items()}
         wanted[f"{prefix}/PKG-INFO"] = REGULAR
@@ -218,7 +274,9 @@ def check_sdist(sdist: Path, expected: str) -> None:
             members.append((member.name, entry))
         check_members(sdist, members, wanted)
         names = set(archive.getnames())
-        required = set(PACKAGE_FILES) | {path for path in files if path.split("/", 1)[0] in PACKAGE_DIRS}
+        required = set(PACKAGE_FILES) | {
+            path for path in files if path.split("/", 1)[0] in ("src", *SDIST_INCLUDE_DIRS)
+        }
         for path in sorted(required):
             assert f"{prefix}/{path}" in names, f"Missing {path} in sdist"
         if plain_links:
@@ -739,6 +797,8 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
 
 
 def main() -> None:
+    if not has_git_metadata():
+        check_package_source_path()
     check_project_metadata()
     expected = read_checkout_version()
     for manifest in MANIFESTS:

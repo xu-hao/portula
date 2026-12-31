@@ -50,7 +50,7 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'native' }}
         run: |
           $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -ra -o pythonpath= --basetemp "$root\n" tests/test_windows_native.py -k "not inherited_token_owner"
+          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -v -ra -o pythonpath= --basetemp "$root\n" tests/test_windows_native.py -k "not inherited_token_owner"
       - name: Run the test suite
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'suite' }}
         run: |
