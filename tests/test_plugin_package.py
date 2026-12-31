@@ -235,7 +235,7 @@ def native_check(tmp_path, request):
     log = tmp_path / "native-calls.jsonl"
 
     def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False,
-            relative_path=None, check_args=None):
+            relative_path=None, check_args=None, windows_lookup=False):
         binaries = tmp_path / "bin" if relative_path is None else package / relative_path
         binaries.mkdir(exist_ok=True)
         (binaries / "python3").symlink_to(sys.executable)
@@ -247,8 +247,11 @@ def native_check(tmp_path, request):
             (package / "CLAUDE.md").unlink()
             (package / "CLAUDE.md").write_text("AGENTS.md")
         for host in hosts:
-            binary = binaries / host
-            binary.write_text(FAKE_CLIENT)
+            binary = binaries / (host + ".exe" if windows_lookup else host)
+            client = FAKE_CLIENT
+            if windows_lookup:
+                client = client.replace("host = Path(sys.argv[0]).name", "host = Path(sys.argv[0]).stem")
+            binary.write_text(client)
             binary.chmod(0o755)
         env = {
             **os.environ,
@@ -272,6 +275,13 @@ def native_check(tmp_path, request):
             )
             python.chmod(0o755)
             command = [shutil.which("bash"), str(package / "scripts" / "check"), *check_args]
+        if windows_lookup:
+            # Exercise the Windows executable lookup with runnable POSIX stubs.
+            command = [sys.executable, "-c",
+                       "import runpy; "
+                       "m = runpy.run_path('scripts/check-plugins.py'); "
+                       "m['native_command'].__kwdefaults__['platform'] = 'win32'; "
+                       "m['main']()"]
         result = subprocess.run(
             command, cwd=package if relative_path is None else tmp_path,
             env=env, capture_output=True, text=True, timeout=30,
@@ -1005,3 +1015,27 @@ if args[:2] == ['-m', 'sphinx']:
                 assert (docs / "_build/html").is_dir()
         finally:
             docs.chmod(0o755)
+
+
+@pytest.mark.parametrize("windows_lookup", [False, True], ids=["posix", "windows-mode"])
+def test_native_check_echoes_logical_host_names(native_check, windows_lookup):
+    result, calls = native_check("success", windows_lookup=windows_lookup)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"]
+    echoes = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("$ ")]
+    assert echoes == ["claude", "agy", "agy"]
+
+
+@pytest.mark.parametrize("component", ["src", "src/portula"])
+def test_git_free_verifier_rejects_linked_package_ancestors(tmp_path, component):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        checkout = verifier_checkout(Path(directory))
+        build_verifier_artifacts(checkout)
+        source = checkout / component
+        moved = Path(directory) / "moved-source"
+        source.rename(moved)
+        source.symlink_to(moved, target_is_directory=True)
+        result = run_verifier(checkout)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1, output
+        assert f"Symlinked package source component: {component}" in output, output

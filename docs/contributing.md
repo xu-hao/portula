@@ -40,7 +40,8 @@ with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-ro
 plugin check verifies manifest JSON and skill files when a native validator is absent
 and reports which host checks it skipped. It resolves relative `PATH` entries from the
 checkout directory and treats an explicitly empty POSIX `PATH` as the checkout
-directory. It runs the resolved validators from that directory. The local gate
+directory. It runs the resolved validators from that directory and displays their
+logical host names (`claude` and `agy`), including for Windows executables. The local gate
 configured in `[gate]` in `agcoord.toml` passes `--require-host-validators` to
 `scripts/check` for `agc full` and `agc land`. The flag makes the plugin check fail
 and name any missing validator when `claude` or `agy` is absent.
@@ -64,7 +65,9 @@ have mode 0755, and symlinks must retain the indexed target.
 
 In a copy without `.git`, the verifier inventories `src/portula/`, the directories explicitly
 included by Flit for the sdist, and the shipped top-level paths. Other files under `src/`
-are outside that inventory. It ignores generated caches, bytecode, and the Sphinx
+are outside that inventory. Before reading package files, it rejects a symlink at
+`src` or `src/portula`; directory symlinks elsewhere are recorded without descending.
+It ignores generated caches, bytecode, and the Sphinx
 build directory and fails if it cannot traverse an inventoried directory. It checks
 for missing and unexpected archive members and compares modes and symlink targets
 with what is present in the copy. A file within the packaged directories added to

@@ -39,8 +39,8 @@ def native_command(name, *, platform=sys.platform, path=None):
     return Path(found).absolute() if found is not None else None
 
 
-def run(command, *arguments):
-    print("$ " + " ".join(map(str, (command.name, *arguments))), flush=True)
+def run(command, *arguments, host):
+    print("$ " + " ".join(map(str, (host, *arguments))), flush=True)
     result = subprocess.run(
         (command, *arguments), cwd=ROOT, capture_output=True, timeout=60,
         text=True, encoding="utf-8", errors="replace",
@@ -54,7 +54,7 @@ def run(command, *arguments):
 
 def validate_agy(command, path, *, strict=False):
     flags = ("--strict", "--json") if strict else ("--json",)
-    report = json.loads(run(command, "plugin", "validate", str(path), *flags))
+    report = json.loads(run(command, "plugin", "validate", str(path), *flags, host="agy"))
     # Fail closed even if a client returns exit zero with error findings.
     forbidden = {"error", "warning"} if strict else {"error"}
     findings = report["findings"]
@@ -109,7 +109,7 @@ def main():
                   "The landing gate runs it on the host.")
 
     if claude is not None:
-        run(claude, "plugin", "validate", str(ROOT), "--strict")
+        run(claude, "plugin", "validate", str(ROOT), "--strict", host="claude")
     if agy is None:
         return
     validate_agy(agy, ROOT)

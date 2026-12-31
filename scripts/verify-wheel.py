@@ -72,11 +72,21 @@ def has_git_metadata() -> bool:
     return os.path.lexists(ROOT / ".git")
 
 
+def check_package_source_path() -> None:
+    """Reject linked components before reading package files in an exported tree."""
+    path = ROOT
+    for component in Path(PACKAGE_SOURCE).parts:
+        path /= component
+        if path.is_symlink():
+            raise ValueError(f"Symlinked package source component: {path.relative_to(ROOT).as_posix()}")
+
+
 def source_files() -> dict[str, Entry]:
     """Inventory the package's source files when the checkout has no Git metadata."""
     def raise_walk_error(error: OSError) -> None:
         raise error
 
+    check_package_source_path()
     paths = [ROOT / name for name in PACKAGE_FILES if os.path.lexists(ROOT / name)]
     for directory in (PACKAGE_SOURCE, *SDIST_INCLUDE_DIRS):
         source_dir = ROOT / directory
@@ -768,6 +778,8 @@ def smoke_test_installed_wheel(wheel: Path, expected: str) -> None:
 
 
 def main() -> None:
+    if not has_git_metadata():
+        check_package_source_path()
     check_project_metadata()
     expected = read_checkout_version()
     for manifest in MANIFESTS:
