@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -757,11 +758,25 @@ def test_a_host_that_gets_the_baton_back_is_told_again_why_nothing_happens(
     assert handoffs(hosts)[1:] == [(2, "manual", "agy", "codex"), (3, "manual", "codex", "agy")]
 
 
+def has_exited(pid: int) -> bool:
+    """Whether the child *pid*, which nobody has reaped yet, has exited.
+
+    `ps` says so on Linux and macOS without reaping it, so the supervisor still reads its status.
+    """
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return state.stdout.strip().startswith("Z")
+
+
 def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_failed_over(
     hosts: Hosts, agr: Agr
 ) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
-    hosts.write("agy", "while not (OUT / 'moved').exists():\n    time.sleep(0.02)\nnote('agy.left')\nsys.exit(7)\n")
+    # The host takes longer to leave than the supervisor's next look at the baton. Unless the
+    # test holds that look back until the host has exited, the supervisor ends the host itself.
+    hosts.write(
+        "agy",
+        "while not (OUT / 'moved').exists():\n    time.sleep(0.02)\ntime.sleep(3)\nnote('agy.left')\nsys.exit(7)\n",
+    )
     hosts.write("codex")
     hosts.start()
     config = load_config(start_dir=hosts.repo)
@@ -780,7 +795,7 @@ def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_fa
         def get_baton(self, name: str):  # type: ignore[no-untyped-def]
             if self.failing:
                 self.failing = False
-                wait_until(lambda: hosts.has("agy.left") and not alive(hosts.note("agy.pid")))
+                wait_until(lambda: hosts.has("agy.left") and has_exited(hosts.note("agy.pid")))
                 raise sqlite3.OperationalError("database is locked")
             return super().get_baton(name)
 
