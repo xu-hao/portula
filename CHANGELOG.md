@@ -342,9 +342,12 @@
   added by `org register` counts as the first. After correction, its resume hook takes over
   the closed helper's launch claim and returns the coordinator role. A resume by an earlier
   generation cannot replace a later generation's held legacy claim, and a displaced helper's
-  resume gets no role context or role export. The claim remains held until its owner is explicitly
-  closed again; `portula org done` is the normal release, after which a successor can register
-  with the same legacy values.
+  resume gets no role context or role export. A matching correction also works when the intended
+  coordinator already has a known session row. Explicitly parented project-coordinator children
+  keep ordinary resume behavior even when they share inherited launch values. A displaced
+  Antigravity helper receives no role at SessionStart or PreInvocation and writes no injection
+  state. The claim remains held until its owner is explicitly closed again; `portula org done` is
+  the normal release, after which a successor can register with the same legacy values.
   Workers that set their own values still register. See
   [detached coordinators](https://github.com/xu-hao/portula/blob/main/docs/detached-coordinators.md#the-first-session-counts).
 

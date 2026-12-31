@@ -1149,6 +1149,12 @@ def _handle_pre_invocation(
     session = store.get_session(host="agy", session_id=sid)
     if session is None:
         return {}
+    if session["role"] == "project-coordinator":
+        project_launch = _project_coordinator_launch(host, env, "project-coordinator")
+        if project_launch is not None and not store.claim_resumed_project_launch(
+            project_launch, node_id=f"{host}:{sid}"
+        ):
+            return {}
     managed: str | None = None
     guidance: str | None = None
     if session["baton_holder"]:

@@ -389,20 +389,25 @@ def _set_launch_claim(
     )
 
 
+def _ordinary_project_launch_delegation(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch
+) -> bool:
+    """Whether the launch values describe an explicit assignment below a tracked coordinator."""
+    if launch.parent_node_id.startswith("baton:"):
+        return False
+    parent = conn.execute(
+        "SELECT role FROM org_nodes WHERE node_id = ?", (launch.parent_node_id,)
+    ).fetchone()
+    return parent is not None and parent["role"] != "portfolio-coordinator"
+
+
 def _claim_project_launch_in_tx(
     conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str, *, is_coordinator: bool = True
 ) -> bool:
     """Whether *node_id* may be recorded: the first session with a launch's values counts."""
-    parent = conn.execute(
-        "SELECT role FROM org_nodes WHERE node_id = ?", (launch.parent_node_id,)
-    ).fetchone()
     # No launch puts a coordinator below a worker or another project's coordinator: the caller
     # named this parent itself, so this is an ordinary delegation.
-    if (
-        not launch.parent_node_id.startswith("baton:")
-        and parent is not None
-        and parent["role"] != "portfolio-coordinator"
-    ):
+    if _ordinary_project_launch_delegation(conn, launch):
         return True
     claimed = conn.execute(
         "SELECT node_id, held FROM project_coordinator_launches WHERE launch_key = ?", (launch.key,)
@@ -2280,17 +2285,11 @@ class BatonStore:
         Return whether this conversation owns the claim after the transaction.
         """
         with self.write_transaction() as conn:
+            if _ordinary_project_launch_delegation(conn, launch):
+                return True
             row = conn.execute("SELECT status FROM org_nodes WHERE node_id = ?", (node_id,)).fetchone()
-            claimed = conn.execute(
-                "SELECT node_id, held FROM project_coordinator_launches WHERE launch_key = ?",
-                (launch.key,),
-            ).fetchone()
-            if claimed is not None and claimed["node_id"] != node_id:
-                owner = conn.execute(
-                    "SELECT status FROM org_nodes WHERE node_id = ?", (claimed["node_id"],)
-                ).fetchone()
-                if launch.launch_id is not None or claimed["held"] or _is_running(owner):
-                    return False
+            if not _claim_project_launch_in_tx(conn, launch, node_id):
+                return False
             _set_launch_claim(conn, launch, node_id, held=row is not None and not _is_running(row))
             return True
 
