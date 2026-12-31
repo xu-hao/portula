@@ -1,5 +1,6 @@
 """Read-only native validation of the checkout and an exact disposable payload."""
 
+from contextlib import chdir
 import json
 from pathlib import Path
 import shutil
@@ -23,23 +24,20 @@ MANIFESTS = (
 
 
 def native_command(name, *, platform=sys.platform, path=None):
-    """Return how to run the validator *name*.
+    """Resolve the validator from the current directory and PATH.
 
     Windows starts only a native ``.exe`` without ``cmd.exe``, which would interpret the
     characters of the checkout's path, so a ``.cmd`` shim does not count there.
     """
-    if platform != "win32":
-        return name
-    found = shutil.which(f"{name}.exe", path=path)
-    if found is None:
-        raise FileNotFoundError(f"{name}.exe was not found on PATH; a {name}.cmd shim is not enough")
-    return found
+    executable = f"{name}.exe" if platform == "win32" else name
+    found = shutil.which(executable, path=path)
+    return Path(found).absolute() if found is not None else None
 
 
-def run(name, *arguments):
-    print("$ " + " ".join(map(str, (name, *arguments))), flush=True)
+def run(command, *arguments):
+    print("$ " + " ".join(map(str, (command.name, *arguments))), flush=True)
     result = subprocess.run(
-        (native_command(name), *arguments), cwd=ROOT, capture_output=True, timeout=60,
+        (command, *arguments), cwd=ROOT, capture_output=True, timeout=60,
         text=True, encoding="utf-8", errors="replace",
     )
     print(result.stdout, flush=True)
@@ -49,9 +47,9 @@ def run(name, *arguments):
     return result.stdout
 
 
-def validate_agy(path, *, strict=False):
+def validate_agy(command, path, *, strict=False):
     flags = ("--strict", "--json") if strict else ("--json",)
-    report = json.loads(run("agy", "plugin", "validate", str(path), *flags))
+    report = json.loads(run(command, "plugin", "validate", str(path), *flags))
     # Fail closed even if a client returns exit zero with error findings.
     forbidden = {"error", "warning"} if strict else {"error"}
     findings = report["findings"]
@@ -86,18 +84,22 @@ def main():
     sys.stdout.reconfigure(errors="backslashreplace")
     suffix = ".exe" if sys.platform == "win32" else ""
     hosts = {"claude": "Claude", "agy": "Antigravity"}
-    missing = [name for name in hosts if shutil.which(name + suffix) is None]
+    # Resolve relative PATH entries from the same directory the validators run in.
+    with chdir(ROOT):
+        claude = native_command("claude")
+        agy = native_command("agy")
+    missing = [name for name, command in (("claude", claude), ("agy", agy)) if command is None]
     if missing:
         validate_static_payload()
         for name in missing:
             print(f"Skipped {hosts[name]} host plugin validation because {name + suffix} is not on PATH. "
                   "The landing gate runs it on the host.")
 
-    if "claude" not in missing:
-        run("claude", "plugin", "validate", str(ROOT), "--strict")
-    if "agy" in missing:
+    if claude is not None:
+        run(claude, "plugin", "validate", str(ROOT), "--strict")
+    if agy is None:
         return
-    validate_agy(ROOT)
+    validate_agy(agy, ROOT)
 
     # The checkout includes portable metadata and contributor instructions that
     # Antigravity intentionally ignores. Check its exact host payload strictly.
@@ -108,7 +110,7 @@ def main():
         shutil.copytree(ROOT / ".antigravity-plugin", payload / ".antigravity-plugin")
         shutil.copytree(ROOT / "skills", payload / "skills")
         shutil.copy2(ROOT / "hooks.json", payload / "hooks.json")
-        validate_agy(payload, strict=True)
+        validate_agy(agy, payload, strict=True)
     if not missing:
         print("Verified Claude manifests and Antigravity checkout/exact payload; no installs")
 

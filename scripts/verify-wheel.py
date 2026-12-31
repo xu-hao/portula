@@ -18,7 +18,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ("coordinator-handoff", "portfolio-coordinator")
 MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")
-PACKAGE_DIRS = ("src", "skills", "hooks", "docs", "scripts", "tests", ".agents", ".claude-plugin", ".antigravity-plugin")
+PACKAGE_SOURCE = "src/portula"
+SDIST_INCLUDE_DIRS = ("skills", "hooks", "docs", "scripts", "tests", ".agents", ".claude-plugin", ".antigravity-plugin")
 PACKAGE_FILES = (
     "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "LICENSE",
     "pyproject.toml", ".howhard-description", ".readthedocs.yaml", "plugin.json",
@@ -73,9 +74,17 @@ def has_git_metadata() -> bool:
 
 def source_files() -> dict[str, Entry]:
     """Inventory the package's source files when the checkout has no Git metadata."""
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
     paths = [ROOT / name for name in PACKAGE_FILES if os.path.lexists(ROOT / name)]
-    for directory in PACKAGE_DIRS:
-        for folder, dirs, files in os.walk(ROOT / directory):
+    for directory in (PACKAGE_SOURCE, *SDIST_INCLUDE_DIRS):
+        source_dir = ROOT / directory
+        try:
+            source_dir.lstat()
+        except FileNotFoundError:
+            continue
+        for folder, dirs, files in os.walk(source_dir, onerror=raise_walk_error):
             parent = Path(folder)
             dirs[:] = [name for name in dirs if name not in {"__pycache__", ".pytest_cache"}
                        and parent / name != ROOT / "docs" / "_build"]
@@ -171,7 +180,7 @@ def check_wheel(wheel: Path, expected: str) -> None:
     with zipfile.ZipFile(wheel) as archive:
         dist_info = f"portula-{expected}.dist-info"
         wanted = {path.removeprefix("src/"): entry for path, entry in expected_files().items()
-                  if path.startswith("src/portula/")}
+                  if path.startswith(PACKAGE_SOURCE + "/")}
         package_files = sorted(wanted)
         members = []
         for info in archive.infolist():
@@ -244,7 +253,9 @@ def check_sdist(sdist: Path, expected: str) -> None:
             members.append((member.name, entry))
         check_members(sdist, members, wanted)
         names = set(archive.getnames())
-        required = set(PACKAGE_FILES) | {path for path in files if path.split("/", 1)[0] in PACKAGE_DIRS}
+        required = set(PACKAGE_FILES) | {
+            path for path in files if path.split("/", 1)[0] in ("src", *SDIST_INCLUDE_DIRS)
+        }
         for path in sorted(required):
             assert f"{prefix}/{path}" in names, f"Missing {path} in sdist"
         if plain_links:

@@ -277,13 +277,15 @@
 ### Fixed
 
 - Verify the wheel and sdist from exported source trees without `.git`, including
-  overflow check copies. In a Git checkout the verifier compares the artifacts
-  with the index (#97).
+  overflow check copies. The source inventory scans `src/portula/` for Python
+  package files and reports directory traversal errors. In a Git checkout the
+  verifier compares the artifacts with the index (#97).
 
 - `scripts/check` reports when a native plugin validator is absent from `PATH`
-  and still checks the plugin manifests and skill files. The landing gate runs
-  native validation on the host. If the docs directory is read-only, the check
-  builds the docs in temporary storage and cleans up afterward (#97).
+  and still checks the plugin manifests and skill files. It resolves and runs
+  validators from the checkout directory. The landing gate runs native validation
+  on the host. If the docs directory is read-only, the check builds the docs in
+  temporary storage and cleans up afterward (#97).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook

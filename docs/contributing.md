@@ -37,8 +37,9 @@ bash scripts/check
 with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-root user
 `runner`. The wheel and sdist verifier supports source copies without `.git`. The
 plugin check verifies manifest JSON and skill files when a native validator is absent
-and reports which host checks it skipped. The landing gate (`[gate]` in `agcoord.toml`)
-runs locally with the workstation validators.
+and reports which host checks it skipped. It resolves relative `PATH` entries from the
+checkout directory and runs the resolved validators from that directory. The landing
+gate (`[gate]` in `agcoord.toml`) runs locally with the workstation validators.
 
 For standalone Sphinx and build runs on an overflow pool, put output under `/tmp`,
 for example with `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` or
@@ -57,14 +58,16 @@ It requires every tracked package file in the wheel and rejects untracked archiv
 members. Ordinary files must have mode 0644, executable files and directories must
 have mode 0755, and symlinks must retain the indexed target.
 
-In a copy without `.git`, the verifier inventories the source files under the package's
-own directories and the explicitly shipped top-level paths. It ignores generated caches,
-bytecode, and the Sphinx build directory when forming the expected inventory. It checks
-for missing and unexpected archive members and compares modes and symlink targets with
-what is present in the copy. A file within the packaged directories added to or lost from
-both the copy and the archives is invisible to this comparison unless it is explicitly
-required. The copy also cannot reveal executable bits or link targets changed before the
-build. Both modes allow generated distribution metadata such as `PKG-INFO`.
+In a copy without `.git`, the verifier inventories `src/portula/`, the directories explicitly
+included by Flit for the sdist, and the shipped top-level paths. Other files under `src/`
+are outside that inventory. It ignores generated caches, bytecode, and the Sphinx
+build directory and fails if it cannot traverse an inventoried directory. It checks
+for missing and unexpected archive members and compares modes and symlink targets
+with what is present in the copy. A file within the packaged directories added to
+or lost from both the copy and the archives is invisible to this comparison unless
+it is explicitly required. The copy also cannot reveal executable bits or link
+targets changed before the build. Both modes allow generated distribution metadata
+such as `PKG-INFO`.
 
 The wheel check installs the built wheel without its dependencies in a clean virtual
 environment and smoke-tests the CLI there: every command but `portula tui` must work
