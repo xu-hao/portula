@@ -804,7 +804,7 @@ def test_git_free_verifier_reports_missing_directory_symlink(tmp_path):
     with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
         checkout = verifier_checkout(Path(directory))
         build_verifier_artifacts(checkout)
-        (checkout / "docs" / "linked-skills").symlink_to("../skills", target_is_directory=True)
+        (checkout / "docs" / "linked-skills").symlink_to(checkout / "skills", target_is_directory=True)
 
         result = run_verifier(checkout)
         output = result.stdout + result.stderr
