@@ -456,7 +456,7 @@ def test_a_damaged_baton_does_not_block_the_others(
 ) -> None:
     world.start(world.app, "--name", "bad")
     good = world.start(world.lib, "--name", "good")
-    with sqlite3.connect(default_root / "portula.sqlite3") as conn:
+    with contextlib.closing(sqlite3.connect(default_root / "portula.sqlite3")) as conn:
         conn.execute("PRAGMA ignore_check_constraints = ON")
         if isinstance(value, bytes):  # undecodable text, in a row that is damaged as well
             conn.execute(
@@ -465,7 +465,7 @@ def test_a_damaged_baton_does_not_block_the_others(
             )
         else:
             conn.execute(f"UPDATE coordinator_baton SET {column} = ? WHERE name = 'bad'", (value,))
-    conn.close()
+        conn.commit()
 
     status = world.ok(world.outside, "status")
     assert status["coordinator_batons"] == [good["baton"]]
@@ -496,10 +496,10 @@ def test_force_new_replaces_a_damaged_baton_and_only_that_one(
     world.start(world.app)
     world.ok(world.app, "handoff", "--to", "agy")
     good = world.start(world.lib, "--name", "good")
-    with sqlite3.connect(default_root / "portula.sqlite3") as conn:
+    with contextlib.closing(sqlite3.connect(default_root / "portula.sqlite3")) as conn:
         conn.execute("PRAGMA ignore_check_constraints = ON")
         conn.execute(f"UPDATE coordinator_baton SET {column} = ? WHERE name = 'portfolio'", (value,))
-    conn.close()
+        conn.commit()
 
     # Every other command refuses, changes nothing, and says what to do.
     for command in COMMANDS.values():

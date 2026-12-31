@@ -6,6 +6,7 @@ command runner, and clock are injected, and Win32 locking goes through ``Win32Op
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from contextlib import closing
 import functools
 import io
 import json
@@ -1264,7 +1265,7 @@ def test_a_store_from_before_zellij_gains_the_launch_mode_without_losing_a_row(t
         return conn.execute("SELECT sql FROM sqlite_master WHERE name = 'coordinator_baton'").fetchone()[0]
 
     # Put the table back as the release before this one created it, with a damaged row in it.
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         current = baton_sql(conn)
         assert "'tmux', 'zellij', 'agy-ls', 'codex-queue'" in current
         conn.execute("ALTER TABLE coordinator_baton RENAME TO moved")
@@ -1287,10 +1288,10 @@ def test_a_store_from_before_zellij_gains_the_launch_mode_without_losing_a_row(t
 
     # Reading changes nothing; the first write widens the constraint and keeps every row.
     assert store.get_baton("ops")["launch_mode"] == "tmux"
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert old_check in baton_sql(conn) and tables(conn) == before
     store.start_baton(name="win", host="codex", start_dir=repo, launch_mode="zellij")
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert baton_sql(conn) == current
         after = tables(conn)
         assert "moved" not in after and "coordinator_baton_modes" not in after
@@ -1312,7 +1313,7 @@ def test_a_failed_first_write_leaves_the_older_table_as_it_was(tmp_path: Path) -
     repo = init_git_repo(tmp_path / "repo")
     store = BatonStore(load_config(start_dir=repo, state_dir=tmp_path / "state").roots)
     store.start_baton(name="ops", host="codex", start_dir=repo)
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         current = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'coordinator_baton'").fetchone()[0]
         conn.execute("ALTER TABLE coordinator_baton RENAME TO moved")
         conn.execute(current.replace("'tmux', 'zellij', ", "'tmux', "))
@@ -1324,7 +1325,7 @@ def test_a_failed_first_write_leaves_the_older_table_as_it_was(tmp_path: Path) -
         store.start_baton(name="bad", host="codex", start_dir=repo, launch_mode="screen")
     with pytest.raises(PortulaError):
         store.handoff_baton(name="none", to_host="codex", launch_mode="zellij", trigger="manual")
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall() == before
 
 
