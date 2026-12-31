@@ -791,5 +791,5 @@ def test_check_executes_every_required_stage(tmp_path):
     }, capture_output=True, text=True)
     assert [json.loads(line) for line in log.read_text().splitlines()] == [
         ["-m", "pytest", "-q"], ["-m", "build"], ["scripts/verify-wheel.py"],
-        ["scripts/check-plugins.py"], ["-m", "sphinx", "-W", "--keep-going", "-b", "html", "docs", "docs/_build/html"],
+        ["scripts/check-plugins.py"], ["-m", "sphinx", "-E", "-W", "--keep-going", "-b", "html", "docs", "docs/_build/html"],
     ]
