@@ -1189,10 +1189,10 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     when inherited from an open baton, with `PORTULA_LABEL` as its label and
     `PORTULA_PROJECT` as its project, otherwise inheriting the parent's project). Invalid
     project environment values are ignored so the hook can still record the node.
-    A detached project launch claims its assignment for one conversation. A new conversation
-    carrying an already claimed launch assignment creates no org row, even after the first
-    conversation completes. The launch ID distinguishes a successor with the same assignment.
-    See [registration and the PID caveat](detached-coordinators.md#registration-liveness-and-replies).
+    For a detached project coordinator the first session counts: a later conversation that only
+    inherited its launch values creates no org row, while a helper that arrives first takes the
+    coordinator's place until corrected. A coordinator added by `org register` counts as the first.
+    See [the rules, their limits and the correction](detached-coordinators.md#the-first-session-counts).
     Before registering the session, the hook also walks `/proc/<pid>/stat` parent PIDs
     via `ancestor_pids()` strictly above the current host CLI process (unwrapping any
     hook wrapper shell so a same-process `/clear` or `/new` conversation is never

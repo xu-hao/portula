@@ -626,8 +626,10 @@ def detached_project_env(repo: Path) -> dict[str, str]:
 
 @pytest.mark.parametrize("finish_first", [False, True], ids=["running", "completed"])
 @pytest.mark.parametrize("marked", [False, True], ids=["legacy", "launch-id"])
+@pytest.mark.usefixtures("delegation_process_tree")
 def test_inherited_project_launch_does_not_register_second_coordinator(
-    repo: Path, detached_project_env: dict[str, str], finish_first: bool, marked: bool
+    repo: Path, detached_project_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    finish_first: bool, marked: bool,
 ) -> None:
     launch = detached_project_env
     if marked:
@@ -636,10 +638,12 @@ def test_inherited_project_launch_does_not_register_second_coordinator(
     first = "11111111-1111-4111-8111-111111111111"
     second = "22222222-2222-4222-8222-222222222222"
     payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(repo)}
+    monkeypatch.setattr(os, "getppid", lambda: 200)
     hook("session-start", {**payload, "session_id": first}, cwd=repo, host="claude", **launch)
     if finish_first:
         code, _, err = run(["org", "done", f"claude:{first}", "--outcome", "completed"], cwd=repo, **state)
         assert code == 0, err
+    monkeypatch.setattr(os, "getppid", lambda: 300)  # the helper runs below the coordinator
     hook("session-start", {**payload, "session_id": second}, cwd=repo, host="claude", **launch)
 
     code, out, err = run(["org", "--all", "--json"], cwd=repo, **state)
@@ -686,7 +690,134 @@ def test_explicit_assignment_can_register_below_a_detached_launch(
     assert code == 0, err
     nodes = {n["node_id"]: n for n in json.loads(out)["nodes"]}
     assert nodes["claude:coordinator"]["role"] == "project-coordinator"
-    assert nodes["codex:worker"][field] == value
+    worker = nodes["codex:worker"]
+    if variable == "PORTULA_LABEL":  # only the label is its own: still a worker under the coordinator
+        # Process lineage repairs it, which drops the label as it did before.
+        assert (worker["role"], worker["parent_node_id"]) == ("leaf-worker", "claude:coordinator")
+    else:
+        assert worker[field] == value
+
+
+def start(repo: Path, session: str, env: dict[str, str], source: str = "startup") -> dict:
+    return hook("session-start", {"session_id": session, "source": source}, cwd=repo, host="claude", **env)
+
+
+def alpha_rows(repo: Path, env: dict[str, str]) -> list[tuple[str, str, str]]:
+    code, out, err = run(["org", "--all", "--json"], cwd=repo, PORTULA_STATE_DIR=env["PORTULA_STATE_DIR"])
+    assert code == 0, err
+    return sorted(
+        (n["node_id"], n["role"], n["status"]) for n in json.loads(out)["nodes"] if n["project"] == "alpha"
+    )
+
+
+def org(repo: Path, env: dict[str, str], *argv: str) -> None:
+    code, _, err = run(["org", *argv], cwd=repo, PORTULA_STATE_DIR=env["PORTULA_STATE_DIR"])
+    assert code == 0, err
+
+
+def register_coordinator(repo: Path, env: dict[str, str], node_id: str, *extra: str) -> None:
+    org(repo, env, "register", "--id", node_id, "--role", "project-coordinator", "--parent", "pf:x",
+        "--project", "alpha", "--host", "claude", *extra)
+
+
+LAUNCH_ID = {"PORTULA_PROJECT_LAUNCH_ID": "b119b6c1-5465-40f2-a91e-97756bf01d29"}
+COORDINATOR = "project-coordinator"
+
+
+@pytest.mark.parametrize("marker", [{}, LAUNCH_ID], ids=["legacy", "launch-id"])
+def test_a_helper_that_arrived_first_is_corrected_with_existing_commands(
+    repo: Path, detached_project_env: dict[str, str], marker: dict[str, str]
+) -> None:
+    launch = {**detached_project_env, **marker}
+    start(repo, "helper", launch)
+    assert start(repo, "coordinator", launch) == {}
+
+    org(repo, launch, "done", "claude:helper")
+    register_coordinator(repo, launch, "claude:coordinator", "--session-id", "coordinator",
+                         "--label", "alpha:goal")
+    start(repo, "late-helper", launch)
+
+    assert alpha_rows(repo, launch) == [
+        ("claude:coordinator", COORDINATOR, "active"), ("claude:helper", COORDINATOR, "done"),
+    ]
+
+
+@pytest.mark.parametrize("marker", [{}, LAUNCH_ID], ids=["legacy", "launch-id"])
+@pytest.mark.parametrize(
+    "extra", [["--label", "alpha:goal"], [], ["relabelled"]], ids=["labelled", "no-label", "relabelled"]
+)
+def test_a_coordinator_added_by_org_register_counts_as_the_first(
+    repo: Path, detached_project_env: dict[str, str], marker: dict[str, str], extra: list[str]
+) -> None:
+    launch = {**detached_project_env, **marker}
+    relabel = extra == ["relabelled"]
+    register_coordinator(repo, launch, "project:alpha", *(["--label", "alpha:goal"] if relabel else extra))
+    if relabel:
+        org(repo, launch, "update", "project:alpha", "--status", "waiting", "--label", "alpha: asking")
+
+    assert start(repo, "descendant", launch) == {}
+
+    assert [row[0] for row in alpha_rows(repo, launch)] == ["project:alpha"]
+
+
+@pytest.mark.usefixtures("delegation_process_tree")
+def test_a_descendant_of_a_finished_fallback_coordinator_does_not_reopen_the_project(
+    repo: Path, detached_project_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = {**detached_project_env, **LAUNCH_ID}
+    register_coordinator(repo, launch, "project:alpha", "--pid", "200", "--label", "alpha:goal")
+    org(repo, launch, "done", "project:alpha", "--outcome", "completed")
+    monkeypatch.setattr(os, "getppid", lambda: 300)
+
+    assert start(repo, "descendant", launch) == {}
+
+    assert alpha_rows(repo, launch) == [("project:alpha", COORDINATOR, "done")]
+
+
+def test_two_workers_with_the_same_explicit_parent_both_register(
+    repo: Path, detached_project_env: dict[str, str]
+) -> None:
+    for marker in ({}, LAUNCH_ID):
+        launch = {**detached_project_env, **marker}
+        tag = "id" if marker else "legacy"
+        start(repo, "coordinator", launch)
+        worker = {**launch, "PORTULA_PARENT_NODE": "claude:coordinator"}
+        start(repo, f"{tag}-one", worker)
+        start(repo, f"{tag}-two", worker)
+
+    assert [row[0] for row in alpha_rows(repo, detached_project_env)] == [
+        "claude:coordinator", "claude:id-one", "claude:id-two", "claude:legacy-one", "claude:legacy-two",
+    ]
+
+
+def test_a_successor_with_the_same_legacy_values_registers_after_the_first_is_done(
+    repo: Path, detached_project_env: dict[str, str]
+) -> None:
+    launch = detached_project_env
+    start(repo, "first", launch)
+    org(repo, launch, "done", "claude:first", "--outcome", "completed")
+
+    assert "role=project-coordinator" in context(start(repo, "successor", launch))
+    assert start(repo, "helper", launch) == {}
+
+    assert alpha_rows(repo, launch) == [
+        ("claude:first", COORDINATOR, "done"), ("claude:successor", COORDINATOR, "active"),
+    ]
+
+
+@pytest.mark.parametrize("first_marker", [{}, LAUNCH_ID], ids=["legacy", "launch-id"])
+def test_resuming_a_finished_coordinator_does_not_let_an_inherited_session_reopen_the_project(
+    repo: Path, detached_project_env: dict[str, str], first_marker: dict[str, str]
+) -> None:
+    launch = detached_project_env
+    start(repo, "first", {**launch, **first_marker})
+    org(repo, launch, "done", "claude:first", "--outcome", "completed")
+    org(repo, launch, "update", "claude:first", "--label", "alpha: finished")
+
+    start(repo, "first", launch, source="resume")
+    assert start(repo, "helper", launch) == {}
+
+    assert alpha_rows(repo, launch) == [("claude:first", COORDINATOR, "done")]
 
 
 @pytest.mark.usefixtures("delegation_process_tree")

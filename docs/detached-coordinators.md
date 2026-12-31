@@ -13,8 +13,9 @@ Python code starts and supervises nothing here; it records the org chart.
 
 **Objective:** make the number of running project coordinators that stop because the portfolio's
 TUI exited, or because the baton moved, equal to 0, while 0 of them becomes a holder of the
-portfolio's baton. Each detached launch should also add 0 duplicate coordinator rows when a
-helper copies its environment. A **TUI** (terminal user interface) is the full-screen chat program of a host:
+portfolio's baton. A helper that copies a coordinator's environment and arrives after it should
+also add 0 coordinator rows. **The first session counts:** a helper that arrives before the
+coordinator is recorded in its place, until [corrected](#correcting-a-helper-that-arrived-first). A **TUI** (terminal user interface) is the full-screen chat program of a host:
 Codex, Claude Code, or Antigravity. A **project coordinator** is the agent that runs one project
 for the portfolio chat.
 
@@ -31,7 +32,7 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 | A launch that starts nothing is reported only after a wait | About 5 s (50 checks, 0.1 s apart) |
 | Nothing stops a coordinator automatically | 1 explicit command per coordinator |
 | The coordinator is **headless**: no person can answer its prompts | A permission prompt goes unanswered |
-| Registration remembers which conversation first used a launch assignment | A start and a later resume through `detach` retain 2 claims for 1 coordinator row |
+| Registration goes to the first conversation that arrives with a launch's values | A helper that arrives first takes the place of 1 coordinator until 2 commands correct it |
 
 **Assumptions:**
 
@@ -44,7 +45,8 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 5. The host CLI can finish its work headless, with the permissions the owner configured.
 6. Whatever adopts an orphaned process collects it when it exits, as PID 1 normally does.
 7. The launcher passes its environment to the host, and the coordinator's session-start hook
-   runs before a helper opens a separate conversation using the same launch assignment.
+   runs before any helper's that carries the same values. portula does not check this: it has no
+   binding between a launch and a host conversation.
 
 ## From one background command to a detached launch
 
@@ -161,38 +163,71 @@ It records `<host>:<its session ID>` with role `project-coordinator` under `bato
 still names conversation `front-door`, so it still has 1 holder. If no hook runs, the template's
 `register_detached` adds the row `project:retry-headers` with the recorded PID.
 
-For an unmanaged `project-coordinator` with an explicit parent, project, and label, the
-**launch key** is the combination of those 3 assignment values and the launch ID. The store
-keeps a **claim**, which maps that key to the first host and conversation to register it.
-SQLite checks and records the claim in the same write transaction as the session and org row.
-With 2 hooks carrying the same key, the first write records 1 claim and 1 coordinator row.
-When the second hook presents a different conversation, it creates 0 rows. The store retains
-the claim after completion and after edits to the org row. A failed registration rolls its
-claim back with the row so a retry can use the key.
+### The first session counts
 
-Changing the role, parent, or label supplies new delegation information. A full assignment
-with a launch ID keeps those overrides even if the new process descends from a coordinator.
-The hook can still use process lineage to repair a worker row explicitly registered by
-`portula org register` before that worker's host starts.
+Every process below the coordinator inherits its variables, so a second host session that one of
+them starts looks like another launch. For a `project-coordinator` session that `portula coord`
+does not manage and that has a parent, project and label, the store keeps a **claim**: the
+**launch key** (parent, project, label and launch ID) mapped to the first conversation that
+registered with it. The check and the registration are one SQLite write transaction, so of 2
+hooks with 1 key, 1 adds a row and 1 adds 0 rows.
 
-Resuming the same conversation keeps its recorded org state and binds a fresh launch key to
-it when `detach` is used. A successor with a fresh UUID can register with exactly the same
-assignment as its predecessor. A manual launcher can do the same by setting
-`PORTULA_PROJECT_LAUNCH_ID` to a fresh UUID for each launch and passing it to the host along with
-the four assignment variables.
-
-With the older four-variable environment, the key uses an empty launch ID. When no claim
-exists yet, a stored coordinator conversation with the same parent, project, and label
-supplies the claim. This also works for completed rows. A fresh conversation with the same
-legacy assignment is indistinguishable from a helper carrying its copy, so a manual
-successor needs its own launch ID.
-
-| Hook sequence | Coordinator rows for the project | Active coordinator rows |
+| A session that carries the same values arrives | With the same launch ID | With the older 4 variables (**legacy** values) |
 | --- | --- | --- |
-| First launch, then a helper with its launch assignment | 1 | 1 |
-| Coordinator marked completed, then a helper with its launch assignment | 1 | 0 |
-| A second launch resumes the first conversation, then a helper copies the second launch's assignment | 1 | 1 |
-| The first coordinator is completed and a successor starts with a fresh launch ID | 2 | 1 |
+| While the coordinator is `active` or `waiting` | Not recorded | Not recorded |
+| After it is `done` | Not recorded | Recorded as the **successor**, the next coordinator of the project |
+| After it is `done`, in a process below the coordinator's | Not recorded | Not recorded |
+| After the finished coordinator was resumed with these values | Not recorded | Not recorded |
+
+`detach` sets a fresh launch ID, so its successors always register. Legacy values come from a
+manual launcher, or from `as_project` when `agr send` resumes a coordinator. A manual launcher
+can set `PORTULA_PROJECT_LAUNCH_ID` to a fresh UUID per launch, which is exact where the legacy
+rules are inferences: a finished coordinator's helper and its successor carry the same 4 values,
+and only process ancestry or a resume tells them apart.
+
+A coordinator row added by `portula org register` (the template's `register_detached`, or a Codex
+coordinator, which does not register itself) counts as the first one, with or without a launch
+ID. It matches on parent and project, and on a label that it has or once had, or on no label.
+Running rows count; finished ones count only for processes below their recorded PID. The store
+learns such a row's launch ID only when a session arrives with it while the row is running, so
+after `done` a detached process that was never seen is recorded.
+
+A session that changes the values on purpose is not held to the claim:
+
+- A parent that is a recorded coordinator of a project or epic, or a worker, is never a launch's
+  parent. 2 workers that each set `PORTULA_PARENT_NODE` to their coordinator add 2 rows.
+- With a launch ID, a different role, parent, project or label is the caller's own change.
+- On Linux, a worker that changes only the label below a tracked coordinator is still recognized
+  as a leaked environment: it becomes a `leaf-worker` under that coordinator, without a label.
+
+Resuming a recorded conversation keeps its row as it is, finished or not, and binds the values it
+now carries.
+
+### Correcting a helper that arrived first
+
+The helper's row is then the coordinator, and the intended coordinator's hook added nothing.
+Close the wrong row and register the right session, with its session ID (from the host's JSON
+output in `$dir/launch.log`) and the launch's parent, project and label:
+
+```sh
+portula org done claude:<helper session> && portula org register --role project-coordinator \
+  --id claude:<session> --host claude --session-id <session> --parent baton:ops \
+  --project retry-headers --label "retry-headers: Keep Retry-After on 429 retries"
+```
+
+The project then has 2 rows: the helper's `done`, the coordinator's `active`. Later sessions with
+the same values add 0. portula has no single command that does both.
+
+| Sequence, 1 project | Coordinator rows | Active |
+| --- | --- | --- |
+| Coordinator, then a helper | 1 | 1 |
+| Coordinator, marked done, then a helper with its launch ID | 1 | 0 |
+| A helper first, then the coordinator | 1 (the helper's) | 1 |
+| The same, after the 2 commands above | 2 | 1 |
+| `org register` row, then a session with the same values | 1 | 1 |
+| Coordinator, then 2 workers that name it as parent | 3 | 3 |
+| Coordinator, marked done, then a successor with the legacy values | 2 | 1 |
+| Coordinator, marked done and resumed with the legacy values, then a helper | 1 | 0 |
 
 Nothing tells the portfolio that a detached process finished. `watch_detached` checks the PID every
 30 s and returns when it is gone; the host runs it as a background task, whose end wakes the chat.
@@ -274,10 +309,21 @@ How each assumption can fail:
    coordinator stays a **zombie**, a process that has exited but is still listed. `kill -0` counts it
    as running, so `detach` refuses and `watch_detached` never returns. `ps` shows its state as `Z`;
    remove `$dir/pid` after that look.
-7. **A helper hooks first:** the claim goes to the first registering conversation. It cannot
-   establish which process the launcher intended. A host that drops the launch ID falls back to
-   legacy matching. For pre-upgrade rows that were edited before a claim existed, the old
-   assignment may be unavailable. Existing duplicate rows must be closed explicitly.
+7. **A helper hooks first:** it is recorded as the coordinator and the real one is not. Nothing
+   detects this; read `portula org` after a launch and [correct it](#correcting-a-helper-that-arrived-first).
+   The first-session rule protects only against sessions that arrive after the coordinator.
+
+The claim has further gaps:
+
+- **A legacy helper that outlives its coordinator's process tree.** After `done`, one that is not
+  below the coordinator's recorded PID (a detached process, or no readable ancestry) is taken for a
+  successor, and the project shows as running again. Close its row with `portula org done`.
+- **A successor after a resume.** Once a finished coordinator was resumed with legacy values, a
+  new coordinator with exactly those values is not recorded. Give it a launch ID, or add it with
+  `portula org register`.
+- **A dead `org register` row.** While it is `active`, it keeps a new coordinator with the same
+  values out of the chart. Close it, or let `register_detached` update it.
+- **Rows from an earlier portula.** A duplicate that already exists stays until closed.
 
 Other limits:
 

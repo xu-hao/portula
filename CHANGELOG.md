@@ -276,9 +276,13 @@
 
 ### Fixed
 
-- A detached project coordinator's launch assignment registers one conversation. A helper
-  that inherits the same assignment leaves the project's running or completed status alone.
-  Resumes keep the existing row, and successors get a fresh launch ID (#98).
+- A session that only inherited a detached coordinator's launch values is no longer recorded as a
+  second coordinator of the project (#98). The first session counts: the rule holds for sessions
+  that arrive after the coordinator, so a helper that arrives first is recorded in its place until
+  `portula org done` closes it and `portula org register` adds the right session. A coordinator
+  added by `org register` counts as the first; workers that set their own values and successors of
+  a finished coordinator still register. See
+  [detached coordinators](docs/detached-coordinators.md#the-first-session-counts).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook

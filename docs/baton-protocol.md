@@ -126,9 +126,9 @@ exports. The table is for helpers of type `reviewer` below a `project-coordinato
 | `epic-coordinator` | — | `epic-coordinator` |
 | `project-coordinator` | `Epic 3` | `project-coordinator` |
 
-The [detached project launch](detached-coordinators.md#registration-liveness-and-replies)
-records a claim for its assignment. If another CLI session copies that assignment, it adds
-0 coordinator rows even when the first coordinator is already completed.
+For a [detached project launch](detached-coordinators.md#the-first-session-counts) the first
+session counts: a CLI session that copies the launch's values after the coordinator arrived adds
+0 coordinator rows.
 
 ## Native helpers of delegated sessions
 

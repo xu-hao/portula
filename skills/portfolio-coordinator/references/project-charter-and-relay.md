@@ -316,6 +316,10 @@ configured and never add permission-bypass flags yourself.
    `<project>` under `baton:<name>`, which its `session-start` hook adds from the four
    registration variables. With no hook (plugin not installed or not trusted), call
    `register_detached <host>`.
+   **The first session counts:** the first conversation that arrives with these values is the
+   coordinator, and only later ones are kept out. If the row names a helper session instead,
+   close it and register the coordinator's own session (ID from `$dir/launch.log`):
+   `portula org done <host>:<helper> && portula org register --role project-coordinator --id <host>:<session> --host <host> --session-id <session> --parent "baton:<name>" --project "<project>" --label "<project>: <goal>"`.
 3. **Record and watch:** put `$dir`, the route ID and the row ID in the portfolio
    registry. Then start the watcher as the host's background task and end your turn.
    That task is a new shell: give it the whole block again, with `dir` set, and then

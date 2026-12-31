@@ -193,9 +193,8 @@ open `PORTULA_BATON_NAME` still supplies `reg_parent = "baton:<name>"` for norma
 registration, but leaves $p_{\text{env}} = \text{None}$.
 
 Let $A$ be the ancestor selected by `_select_proc_ancestor` and $r_{\text{env}}$ be the
-delegated `PORTULA_ROLE`. When the hook uses ancestry to decide whether to repair an
-assignment, `resolve_delegated_lineage` classifies it as a passive environment leak if all
-six terms hold:
+delegated `PORTULA_ROLE`. `resolve_delegated_lineage` classifies the launch as a passive
+environment leak if and only if all six terms hold:
 
 $$
 \text{is\_leak} \iff
@@ -207,13 +206,10 @@ $$
 \land (r_{\text{env}} = A.\text{role})
 $$
 
-An already claimed [detached project launch assignment](detached-coordinators.md#registration-liveness-and-replies)
-creates zero rows or registration events when a later conversation copies it. The claim check
-also applies when Linux ancestry is unavailable. A launch ID lets a full assignment retain
-explicit overrides even under a tracked ancestor. An explicitly registered CLI worker can
-still be repaired through ancestry. When $\text{is\_leak}$ is true and the hook can register
-the session, `hooks._handle_session_start` repairs the child in one atomic transaction
-(`store.register_delegated_session`):
+When $\text{is\_leak}$ is true, `hooks._handle_session_start` repairs the child in one
+atomic transaction (`store.register_delegated_session`). The one exception is a session that
+only copied a [detached project launch](detached-coordinators.md#the-first-session-counts) whose
+values are already claimed: it adds 0 rows and 0 ledger events.
 
 - `role` is demoted to `leaf-worker` in `sessions`, `org_nodes`, hook context output, and
   `CLAUDE_ENV_FILE`;

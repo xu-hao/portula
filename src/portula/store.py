@@ -163,7 +163,9 @@ CREATE INDEX IF NOT EXISTS idx_org_nodes_fiber_id
 
 CREATE TABLE IF NOT EXISTS project_coordinator_launches (
     launch_key TEXT PRIMARY KEY,
-    node_id TEXT NOT NULL
+    launch_id TEXT,
+    node_id TEXT NOT NULL,
+    held INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS org_outcomes (
@@ -334,39 +336,104 @@ class ProjectCoordinatorLaunch:
     project: str
     label: str
     launch_id: str | None
+    ancestors: tuple[int, ...] = ()
+    """PIDs strictly above the host process that runs the hook."""
+
+    @property
+    def key(self) -> str:
+        return json.dumps([self.launch_id, self.parent_node_id, self.project, self.label])
+
+
+def _is_running(row: sqlite3.Row | None) -> bool:
+    return row is not None and row["status"] not in TERMINAL_ORG_STATUSES
+
+
+def _coordinator_row(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str
+) -> str | None:
+    """A recorded coordinator of this assignment that keeps a new session from being one.
+
+    It was added by ``org register``, or, without a launch ID, by any session. It counts while it
+    is running, and afterwards for the processes below it.
+    """
+    rows = conn.execute(
+        """
+        SELECT node_id, status, pid FROM org_nodes
+        WHERE project = ? AND parent_node_id = ? AND role = 'project-coordinator'
+            AND agent_id IS NULL AND node_id != ?
+            AND (source = 'cli' OR (? AND session_id IS NOT NULL))
+            AND (label = ? OR (label IS NULL AND source = 'cli') OR EXISTS (
+                SELECT 1 FROM ledger_events
+                WHERE ledger_events.node_id = org_nodes.node_id AND ledger_events.label = ?
+            ))
+        ORDER BY created_at, node_id
+        """,
+        (
+            launch.project, launch.parent_node_id, node_id, launch.launch_id is None,
+            launch.label, launch.label,
+        ),
+    )
+    for row in rows:
+        if _is_running(row) or row["pid"] in launch.ancestors:
+            return str(row["node_id"])
+    return None
+
+
+def _set_launch_claim(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str, *, held: bool = False
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO project_coordinator_launches (launch_key, launch_id, node_id, held) "
+        "VALUES (?, ?, ?, ?)",
+        (launch.key, launch.launch_id, node_id, held),
+    )
 
 
 def _claim_project_launch_in_tx(
     conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str, *, is_coordinator: bool = True
 ) -> bool:
-    key = json.dumps([launch.launch_id, launch.parent_node_id, launch.project, launch.label])
+    """Whether *node_id* may be recorded: the first session with a launch's values counts."""
+    parent = conn.execute(
+        "SELECT role FROM org_nodes WHERE node_id = ?", (launch.parent_node_id,)
+    ).fetchone()
+    # No launch puts a coordinator below a worker or another project's coordinator: the caller
+    # named this parent itself, so this is an ordinary delegation.
+    if (
+        not launch.parent_node_id.startswith("baton:")
+        and parent is not None
+        and parent["role"] != "portfolio-coordinator"
+    ):
+        return True
     claimed = conn.execute(
-        "SELECT node_id FROM project_coordinator_launches WHERE launch_key = ?", (key,)
+        "SELECT node_id, held FROM project_coordinator_launches WHERE launch_key = ?", (launch.key,)
     ).fetchone()
     if claimed is not None:
-        return claimed["node_id"] == node_id
-
-    owner = node_id if is_coordinator else None
-    if launch.launch_id is None:
-        # An older portula may already have registered this assignment without a claim.
-        previous = conn.execute(
-            """
-            SELECT node_id FROM org_nodes
-            WHERE project = ? AND parent_node_id = ? AND label = ?
-                AND role = 'project-coordinator' AND session_id IS NOT NULL AND agent_id IS NULL
-            ORDER BY created_at, node_id LIMIT 1
-            """,
-            (launch.project, launch.parent_node_id, launch.label),
+        if claimed["node_id"] == node_id:
+            return True
+        owner = conn.execute(
+            "SELECT status, pid FROM org_nodes WHERE node_id = ?", (claimed["node_id"],)
         ).fetchone()
-        if previous is not None:
-            owner = str(previous["node_id"])
+        # A launch ID is never reused. The older values are, by a successor of a finished
+        # coordinator, unless that coordinator was resumed or the new session runs below it.
+        if (
+            launch.launch_id is not None
+            or claimed["held"]
+            or _is_running(owner)
+            or (owner is not None and owner["pid"] in launch.ancestors)
+        ):
+            return False
+    elif launch.launch_id is not None and conn.execute(
+        "SELECT 1 FROM project_coordinator_launches WHERE launch_id = ?", (launch.launch_id,)
+    ).fetchone():
+        return True  # Same launch, different values: the caller changed them itself.
 
-    if owner is None:
-        return True  # Process-lineage repair has classified this as a worker.
-    conn.execute(
-        "INSERT INTO project_coordinator_launches (launch_key, node_id) VALUES (?, ?)", (key, owner)
-    )
-    return owner == node_id
+    previous = _coordinator_row(conn, launch, node_id)
+    if previous is not None:
+        _set_launch_claim(conn, launch, previous)
+        return False
+    if is_coordinator:  # Process lineage may have classified this session as a worker.
+        _set_launch_claim(conn, launch, node_id)
+    return True
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -2187,9 +2254,22 @@ class BatonStore:
             )
 
     def claim_resumed_project_launch(self, launch: ProjectCoordinatorLaunch, *, node_id: str) -> None:
-        """Bind a fresh launch of a known conversation without altering its org row."""
+        """Bind the launch values of a resumed coordinator without altering its org row.
+
+        A finished one that is resumed keeps them: what inherits them does not replace it.
+        """
         with self.write_transaction() as conn:
-            _claim_project_launch_in_tx(conn, launch, node_id)
+            row = conn.execute("SELECT status FROM org_nodes WHERE node_id = ?", (node_id,)).fetchone()
+            claimed = conn.execute(
+                "SELECT node_id FROM project_coordinator_launches WHERE launch_key = ?", (launch.key,)
+            ).fetchone()
+            if claimed is not None and claimed["node_id"] != node_id:
+                owner = conn.execute(
+                    "SELECT status FROM org_nodes WHERE node_id = ?", (claimed["node_id"],)
+                ).fetchone()
+                if launch.launch_id is not None or _is_running(owner):
+                    return
+            _set_launch_claim(conn, launch, node_id, held=row is not None and not _is_running(row))
 
     def register_delegated_session(
         self,

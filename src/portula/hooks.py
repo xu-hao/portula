@@ -278,17 +278,19 @@ def _coordinated_baton(
 
 
 def _project_coordinator_launch(
-    env: Mapping[str, str], delegated_role: str | None
+    host: str, env: Mapping[str, str], delegated_role: str | None
 ) -> ProjectCoordinatorLaunch | None:
     if delegated_role != "project-coordinator" or env.get("PORTULA_COORD_MANAGED") == "1":
         return None
     launch_id = (env.get("PORTULA_PROJECT_LAUNCH_ID") or "").strip().lower()
+    pid = _hook_caller_pid(host)
     try:
         return ProjectCoordinatorLaunch(
             parent_node_id=normalize_node_id(env.get("PORTULA_PARENT_NODE"), field="PORTULA_PARENT_NODE"),
             project=normalize_project(env.get("PORTULA_PROJECT"), field="PORTULA_PROJECT"),
             label=normalize_label(env.get("PORTULA_LABEL"), field="PORTULA_LABEL"),
             launch_id=launch_id if _LAUNCH_ID_RE.fullmatch(launch_id) else None,
+            ancestors=() if pid is None else tuple(ancestor_pids(start_pid=pid)[1:]),
         )
     except PortulaError:
         return None
@@ -642,7 +644,6 @@ def resolve_delegated_lineage(
     delegated_role: str,
     env: Mapping[str, str],
     snapshot: BatonSnapshot | None = None,
-    repair_env_leak: bool = True,
 ) -> DelegatedLineageResolution:
     """Resolve parent, effective role, and passive ``PORTULA_*`` env-leak provenance via ``/proc``."""
     own_node_id = None if any(ch.isspace() for ch in session_id) else f"{host}:{session_id}"
@@ -677,8 +678,7 @@ def resolve_delegated_lineage(
             cand_project = normalize_project(env["PORTULA_PROJECT"], field="PORTULA_PROJECT")
 
     is_leak = (
-        repair_env_leak
-        and ancestor is not None
+        ancestor is not None
         and ancestor["source"] != "baton"
         and env_claimed_parent is not None
         and env_claimed_parent != ancestor["node_id"]
@@ -965,19 +965,15 @@ def _handle_session_start(
     delegated_role = _explicit_delegated_role(store, env)
     session = store.get_session(host=host, session_id=sid)
     node_id = f"{host}:{sid}"
-    project_launch = _project_coordinator_launch(env, delegated_role)
+    project_launch = _project_coordinator_launch(host, env, delegated_role)
     holder: dict[str, object] | None = None
     managed: dict[str, object] | None = None
     resolution: DelegatedLineageResolution | None = None
     delegated_org_node: dict[str, object] | None = None
     if session is not None and not session["baton_holder"]:
-        # A fresh launch can resume a known conversation. Bind its ID to the
+        # A launch can resume a known conversation. Bind its values to the
         # existing row without reactivating or reassigning the session.
-        if (
-            project_launch is not None
-            and project_launch.launch_id is not None
-            and session["role"] == "project-coordinator"
-        ):
+        if project_launch is not None and session["role"] == "project-coordinator":
             store.claim_resumed_project_launch(project_launch, node_id=node_id)
     elif session is None and delegated_role is not None:
         snap = (
@@ -995,9 +991,6 @@ def _handle_session_start(
             delegated_role=delegated_role,
             env=env,
             snapshot=snap,
-            repair_env_leak=(
-                project_launch is None or project_launch.launch_id is None or reconcile_cli_worker
-            ),
         )
         if reconcile_cli_worker and resolution.inherited_env_leak:
             # Reconcile an explicitly registered worker even if its host inherited the launch.
