@@ -8,11 +8,16 @@ boundary](mux-backend.md), [private files](windows-files.md), and [process
 identity](win32-process.md); the rule for who holds a baton is in [the baton
 protocol](baton-protocol.md).
 
-**Nothing in this report has run on Windows.** The automated tests run the Windows branches on
-Linux behind injected stand-ins for Zellij, the Windows API, and the clock. The Zellij backend
-was also tested on Linux builds of Zellij 0.44.0, 0.45.1, 0.46.1 and 0.46.2, with stand-in
-hosts. [What still needs
-Windows](#what-still-needs-a-run-on-windows) lists what that leaves open.
+The [Windows workflow](https://github.com/xu-hao/portula/actions/workflows/windows.yml)
+runs the suite and native checks on x64 Windows Server 2025, build 10.0.26100,
+using Python 3.11.9 and 3.15.3 with the installed wheel and Zellij 0.46.2.
+The native jobs exercise the coordinator lifecycle with synthetic console input,
+permissions with two local accounts, a real junction, and a lock held by a
+process that is terminated. The setup log records the exact Python patch versions.
+Linux tests continue to exercise injected Zellij, Windows API and clock responses.
+Earlier Linux integration runs used Zellij 0.44.0, 0.45.1, 0.46.1 and 0.46.2 with
+stand-in hosts. The [Windows checks below](#what-still-needs-a-run-on-windows)
+describe the scope of the native job and the remaining limits.
 
 ## Objective and tradeoffs
 
@@ -564,20 +569,26 @@ None of these keeps a history. After a failure, the next command starts from a n
 
 ### What still needs a run on Windows
 
-Linux tests show what portula does with an answer from Windows. They cannot show that Windows
-gives that answer. This list has not been run:
+The Windows workflow uses an installed wheel, verified Zellij 0.46.2, and native
+console executables standing in for the hosts and routing tools. A native test
+observes only values it supplied, such as a marker carried into the host
+environment. The process inspection code reads the command line from the PEB
+and derives origin from the live parent chain.
 
-| Area | What only Windows can show |
-| --- | --- |
-| **ConPTY**, the Windows layer between a console program and its terminal | A host's screen, resizing, and colors inside a Zellij pane, and that a detached session outlives its terminal |
-| Key delivery | That `Ctrl+]` arrives as one of its two bound forms, in Windows Terminal and in the older console |
-| Permissions | That a new folder has exactly 1 entry, that files inherit it, and that a second account is locked out |
-| Reparse points | That junctions are refused on a real drive, and how folders of file-sync tools are marked |
-| Locks | That two processes exclude each other with `LockFileEx`, and that Windows releases the lock of a killed one |
-| Ending a host | That a host that stays is ended with its children, that the next host gets a usable console, and which workers go on |
-| Process inspection | That the PEB of a real `codex.exe` can be read, and which origin an ordinary desktop terminal gets |
-| Zellij | That a real `zellij.exe` behaves like the tested Linux builds: start without pipes, stop from inside the pane, and the width of the org chart |
-| Batch files | What `cmd.exe` really does to the prompts above, and that a real `claude.cmd` is refused with the prompt kept |
+| Area | Automated check on Windows | Desktop or release check still needed |
+| --- | --- | --- |
+| ConPTY and keys | An attached pseudo-console client detaches twice while the same coordinator stays alive. | Physical `Ctrl+]` delivery in Windows Terminal and in the older console. Screen layout, resizing, colors and the org chart split. |
+| Permissions | Inspect the state folder and an inheriting file for a single user ACE. A temporary second local user can read a control file and is denied access to the private folder and file. The [#105](https://github.com/xu-hao/portula/issues/105) check sets the token's default owner to Administrators and verifies that a SQLite file receives that owner. The [#107](https://github.com/xu-hao/portula/issues/107) check closes the last SQLite connection just before the write-ahead log's ACL is inspected, reproducing its disappearance at a known point. | Other file systems, account policies and profile layouts. |
+| Reparse points | Create a directory junction and confirm the installed CLI refuses state through it. | Reparse tags used by file-sync providers. |
+| Locks | One process holds a byte-range lock, a second process times out, and the second process acquires it after Windows terminates the first. | Long-running contention workloads. |
+| Ending a host | Switch hosts, check the outgoing host and its child are gone, and verify the successor has a console. A detached-worker regression covers [#92](https://github.com/xu-hao/portula/issues/92). | Real hosts and their helpers. |
+| Process inspection | Read a native stand-in's process identity and command line. A descendant of the hosted process reports its launched origin. Managed hook subprocesses use the installed wheel even if `PYTHONPATH` points to a different copy. | Origin from interactive desktop and launcher combinations. |
+| Zellij | Start without attaching, reattach, release and stop. Separate cases exercise the start lock, failed listing, and a Windows socket path longer than 107 characters for [#85](https://github.com/xu-hao/portula/issues/85). | Limits of longer paths and other Zellij versions on Windows. |
+| Batch files and executable lookup | Refuse a real `claude.cmd`. Temp repositories contain harmless sentinel executables for the [#88](https://github.com/xu-hao/portula/issues/88) Git and batch `agr` cases. | Real installer shims and hosts. |
+
+See [Contributing](contributing.md#windows) for run commands and the location of
+the verdicts. A test with an expected failure includes its issue number in the job
+output. Unexpected passes fail the job so the issue and its marker can be reviewed.
 
 ## Checking this report
 

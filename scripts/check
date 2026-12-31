@@ -10,4 +10,5 @@ if [[ ! -w docs ]]; then
     docs_output=$(mktemp -d "${TMPDIR:-/tmp}/portula-docs.XXXXXXXX")
     trap 'rm -rf -- "$docs_output"' EXIT
 fi
-python -m sphinx -W --keep-going -b html docs "$docs_output"
+# Re-read every page so cached warnings cannot disappear on a repeated check.
+python -m sphinx -E -W --keep-going -b html docs "$docs_output"

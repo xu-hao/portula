@@ -16,6 +16,7 @@ from portula.cli import main as cli_main
 from portula.store import BatonStore
 from project_history import HISTORY_NOW, PROJECTS, correct, session_id, write_history
 from test_coord_handoff import fake_tmux_bin, init_git_repo  # noqa: F401 (autouse fake_tmux_bin)
+from test_zellij_backend import windows_mux, zellij  # noqa: F401 (Windows fixtures)
 from test_tui import (
     _snapshot_store_dir,
     build,
