@@ -401,7 +401,7 @@ following characters in its path or arguments.
 
 | System | Command | Decision |
 | --- | --- | --- |
-| Windows | `agr.cmd usage show --json` | allowed in verified private scratch. The volume GUID path retains its final backslash so the identity check opens the root directory. |
+| Windows | `agr.cmd usage show --json` | allowed |
 | Windows | `agr.cmd usage probe --json` | allowed |
 | Windows | `C:\R&D\agr.cmd usage show --json` | refused |
 | Windows | `agr.cmd usage a&b` | refused |
@@ -648,7 +648,7 @@ and derives origin from the live parent chain.
 | Ending a host | Switch hosts, check the outgoing host and its child are gone, and verify the successor has a console. A detached-worker regression covers [#92](https://github.com/xu-hao/portula/issues/92). | Real hosts and their helpers. |
 | Process inspection | Read a native stand-in's process identity and command line. A descendant of the hosted process reports its launched origin. Managed hook subprocesses use the installed wheel even if `PYTHONPATH` points to a different copy. | Origin from interactive desktop and launcher combinations. |
 | Zellij | Start without attaching, reattach, release and stop. Separate cases exercise the start lock, failed listing, and a Windows socket path longer than 107 characters for [#85](https://github.com/xu-hao/portula/issues/85). | Limits of longer paths and other Zellij versions on Windows. |
-| Batch files and executable lookup | Refuse a real `claude.cmd`. Temp repositories contain harmless sentinel executables for the [#88](https://github.com/xu-hao/portula/issues/88) Git and batch `agr` cases. | Native `cmd.exe` batch execution and arguments, npm `agr.cmd` finding Node from the private working directory, and native Git startup with `git.exe` on `PATH` and a same-named file in the start folder. Real installer shims and hosts. |
+| Batch files and executable lookup | Refuse a real `claude.cmd`. Quota checks use the volume GUID root with its trailing backslash when verifying private scratch. Temp repositories contain harmless sentinel executables for the [#88](https://github.com/xu-hao/portula/issues/88) Git and batch `agr` cases. | Native `cmd.exe` batch execution and arguments, npm `agr.cmd` finding Node from the private working directory, and native Git startup with `git.exe` on `PATH` and a same-named file in the start folder. Real installer shims and hosts. |
 
 See [Contributing](contributing.md#windows) for run commands and the location of
 the verdicts. A test with an expected failure includes its issue number in the job
