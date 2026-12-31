@@ -33,6 +33,7 @@ from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixt
     init_git_repo,
     make_agent_usage,
     make_snapshot,
+    requires_posix_tmux,
     run_cli,
     tmux_calls,
     user_config,
@@ -127,6 +128,7 @@ def quota_env(tmp_path: Path) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("folder", FOLDERS)
+@requires_posix_tmux
 def test_a_named_baton_is_the_same_from_every_folder(
     world: World, tmp_path: Path, fake_tmux_bin: Path, folder: str  # noqa: F811
 ) -> None:
@@ -175,6 +177,7 @@ def test_hooks_find_the_coordinator_from_every_folder(world: World, tmp_path: Pa
     assert [s["session_id"] for s in world.ok(cwd, "status")["active_sessions"]] == ["a-1"]
 
 
+@requires_posix_tmux
 def test_attach_works_from_a_symlinked_folder_but_a_new_baton_is_refused_there(world: World) -> None:
     link = world.outside / "link"
     link.symlink_to(world.app)
@@ -205,6 +208,7 @@ def test_a_command_that_fails_before_anything_is_recorded_leaves_a_readable_stor
 
 
 @pytest.mark.parametrize("folder", FOLDERS)
+@requires_posix_tmux
 def test_an_omitted_name_is_the_one_global_portfolio_from_every_folder(world: World, folder: str) -> None:
     started = world.start(world.folders[folder])
     assert (started["name"], started["baton"]["role"]) == ("portfolio", "portfolio-coordinator")
@@ -231,8 +235,8 @@ def test_the_environment_names_the_baton_only_inside_a_managed_coordinator(world
 
 
 @pytest.mark.parametrize("command", ["coord", "attach", "handoff --check", "org", "tui", "org update n"])
-def test_the_old_workstream_option_is_gone(world: World, command: str, capsys: pytest.CaptureFixture[str]) -> None:
-    code, _, _ = run_cli([*command.split(), "--workstream=x"], cwd=world.app)
+def test_the_old_workstream_option_is_gone(tmp_path: Path, command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, _ = run_cli([*command.split(), "--workstream=x"], cwd=tmp_path)
     assert code == 2
     assert "unrecognized arguments: --workstream" in capsys.readouterr().err
 
@@ -310,6 +314,7 @@ def test_a_released_name_is_free_for_another_repository(world: World) -> None:
     assert (started["baton"]["generation"], started["baton"]["start_dir"]) == (2, str(world.app))
 
 
+@requires_posix_tmux
 def test_a_coordinator_that_omits_the_name_means_its_own_baton(world: World, tmp_path: Path) -> None:
     world.start(world.lib, "--name", "lib")
     billing = world.start(world.app, "--name", "billing")
@@ -325,6 +330,7 @@ def test_a_coordinator_that_omits_the_name_means_its_own_baton(world: World, tmp
     }
 
 
+@requires_posix_tmux
 def test_names_are_exact_and_get_separate_sessions(world: World) -> None:
     names = ["billing", "Billing", "a.b", "a_b", "a:b", "é", "x;", "#{pid}", "n" * 128]
     sessions = {world.start(world.app, "--name", n)["tmux"]["session"] for n in names}
@@ -364,6 +370,7 @@ def test_commands_need_an_open_baton(world: World, status: str, command: str) ->
 
 @pytest.mark.parametrize("status", ["pending_launch", "active"])
 @pytest.mark.parametrize("gone", ["deleted", "removed-worktree", "replaced-by-symlink"])
+@requires_posix_tmux
 def test_a_missing_start_folder_is_reported_and_nothing_starts_elsewhere(
     world: World, tmp_path: Path, fake_tmux_bin: Path, status: str, gone: str  # noqa: F811
 ) -> None:
@@ -473,6 +480,7 @@ def test_a_damaged_baton_does_not_block_the_others(
      ("status", "odd", 3), ("start_dir", "rel", 3), ("role", "reviewer", 3), ("parent_name", "portfolio", 3)],
 )
 @pytest.mark.parametrize("named", [True, False], ids=["named", "default-name"])
+@requires_posix_tmux
 def test_force_new_replaces_a_damaged_baton_and_only_that_one(
     world: World, default_root: Path, fake_tmux_bin: Path, column: str, value: object,  # noqa: F811
     generation: int, named: bool,
@@ -652,6 +660,7 @@ EVERY_COMMAND = {
 
 @pytest.mark.parametrize("command", EVERY_COMMAND)
 @pytest.mark.parametrize("writer", ["none", "open", "crashed"])
+@requires_posix_tmux
 def test_no_command_changes_anything_in_a_0_1_0_store(world: World, command: str, writer: str) -> None:
     old = make_v1_store(world.app / ".git/portula", "active" if writer == "none" else None)
     argv = EVERY_COMMAND[command]
@@ -707,6 +716,7 @@ def test_a_0_1_0_store_in_the_ignored_configuration_is_found(world: World) -> No
     assert f"--state-dir {shlex.quote(str(old))}" in err
 
 
+@requires_posix_tmux
 def test_a_0_1_0_store_kept_with_state_dir_still_works_but_has_no_start_folder(world: World) -> None:
     old = str(make_v1_store(world.app / ".git/portula", "active"))
     name = ("--name", "default", "--state-dir", old)
@@ -727,6 +737,7 @@ def test_a_0_1_0_store_kept_with_state_dir_still_works_but_has_no_start_folder(w
         ("flag-tilde", "tilde"),
     ],
 )
+@requires_posix_tmux
 def test_where_the_state_directory_is(world: World, tmp_path: Path, case: str, expected: str) -> None:
     home = Path(os.environ["HOME"])
     env = {"XDG_STATE_HOME": ""}
@@ -764,6 +775,7 @@ def test_without_home_the_default_is_refused(env: dict[str, str]) -> None:
     assert state.user_directory({**env, "XDG_STATE_HOME": "/x"}, "XDG_STATE_HOME", "") == Path("/x/portula")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="checks POSIX umask and state file modes")
 @pytest.mark.parametrize("umask", [0o000, 0o002, 0o077])
 def test_the_store_is_created_private(world: World, default_root: Path, umask: int) -> None:
     old = os.umask(umask)
@@ -868,6 +880,7 @@ def test_a_state_directory_that_cannot_be_written_is_a_clear_error(
         assert str(default_root) in err
 
 
+@requires_posix_tmux
 def test_the_quota_command_runs_in_the_start_folder_wherever_the_caller_is(
     world: World, tmp_path: Path
 ) -> None:

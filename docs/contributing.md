@@ -65,9 +65,13 @@ and pushes to `main`. Open the PR's **Checks** tab and select the suite and nati
 checks for Python 3.11 and 3.15, the minimum supported and latest stable Python
 versions. The Windows Server 2025 runner uses Python 3.11.9 and 3.15.3.
 Setup logs the resolved Python and Windows versions, architecture, and
-Zellij version. The suite lists each test's result, including the no-state
-assertions for read-only commands and the managed session-start hooks run from
-the installed wheel. Pytest prints a reason for each skip and an issue number
+the pinned Zellij release (0.46.2). In **Run the test suite**, look for
+`test_the_old_workstream_option_is_gone[coord]`, the companion and quota
+preflight cases, and the no-state assertions for read-only commands. Only
+the coordinator cases that need the POSIX tmux fixture carry its skip marker.
+The managed session-start hooks, conversation-resume loops, and standard-library
+`org events` and `org audit` checks use the wheel venv's isolated interpreter
+(`python -I`). Pytest prints a reason for each skip and an issue number
 for each expected failure. A known failure passing is an error because its
 marker is strict. Investigate either kind of unexpected result before independent review.
 `agc land` remains the landing gate and the only way to merge.
@@ -109,14 +113,15 @@ The package check uses a second clean venv to verify the standard-library-only C
 It reports the POSIX sdist suite and tmux smoke check as skipped on Windows, where
 it checks that a broken `zellij.exe` is refused before state creation. Git for Windows
 can check out `CLAUDE.md` as a plain file containing `AGENTS.md` when `core.symlinks`
-is false. The suite checks that the plain file contains exactly `AGENTS.md`
-under that setting, or resolves the real symlink to the canonical instructions.
-The sdist verifier accepts both checkout forms. Build release archives on Linux to retain executable
-mode bits.
+is false. In that checkout the sdist must store a regular file containing exactly
+`AGENTS.md`. With a symlink checkout the sdist must store a symlink to
+`AGENTS.md`. The suite verifies the expected archive type and rejects wrong
+link targets. Build release archives on Linux to retain executable mode bits.
 
-The live Claude Code and Antigravity plugin validators and the Linux landing gate
-were left out of the Windows jobs. See [the Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows)
-for the remaining desktop and real-host checks.
+The Windows jobs leave physical key delivery, desktop rendering and resizing,
+real interactive hosts, file-sync reparse points, live Claude Code and Antigravity
+plugin validators, and the Linux landing gate to separate checks.
+See [the Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows).
 
 ## Land
 

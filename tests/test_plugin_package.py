@@ -531,13 +531,14 @@ def test_sdist_member_contract(tmp_path, verifier, suffix, mode, expected):
         verifier.check_sdist(sdist, version)
 
 
-@pytest.mark.parametrize(("path", "expected"), [("CLAUDE.md", "AGENTS.md"), ("README.md", "regular file")])
-def test_sdist_rejects_unexpected_symlink(tmp_path, verifier, path, expected):
+@pytest.mark.parametrize("path", ["CLAUDE.md", "README.md"])
+def test_sdist_rejects_unexpected_symlink(tmp_path, verifier, path):
+    expected = "symlink to 'AGENTS.md'" if (ROOT / path).is_symlink() else "regular file"
     version = verifier.read_checkout_version()
     name = f"portula-{version}/{path}"
     sdist = tmp_path / "test.tar.gz"
     write_sdist(sdist, version, links={name: "LICENSE"})
-    with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*{expected}"):
+    with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*expected \d{{4}} {re.escape(expected)}"):
         verifier.check_sdist(sdist, version)
 
 
@@ -625,6 +626,12 @@ def test_sdist_of_a_checkout_without_symlinks(tmp_path, plain_link_checkout, cha
     version = verifier.read_checkout_version(clone)
     sdist, = (clone / "dist").glob("*.tar.gz")
     if change == "none":
+        import tarfile
+
+        with tarfile.open(sdist) as archive:
+            member = archive.getmember(f"portula-{version}/CLAUDE.md")
+            assert member.isreg()
+            assert archive.extractfile(member).read() == b"AGENTS.md"
         verifier.check_sdist(sdist, version)
     else:
         with pytest.raises(AssertionError, match="CLAUDE.md"):

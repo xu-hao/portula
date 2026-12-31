@@ -255,16 +255,19 @@ def stub_hosts(tmp_path: Path) -> SimpleNamespace:
             write_windows_executable(script)
         else:
             script.chmod(0o755)
-    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC),
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
            "STUB_LOG": str(tmp_path / "launches.jsonl")}
+    if sys.platform != "win32":
+        env["PYTHONPATH"] = str(SRC)
     return SimpleNamespace(env=env, log=tmp_path / "launches.jsonl")
 
 
 def run_loop(repo: Path, world: SimpleNamespace, *, steps: tuple = (), gone: tuple = (), fail: bool = False) -> subprocess.CompletedProcess:
     """Run one pane loop (portula _coord-run) in a real process, and wait for it."""
     env = {**os.environ, **world.env, "STUB_GONE": json.dumps(list(gone)), "STUB_FAIL": "1" if fail else "0"}
+    python = [sys.executable, "-I"] if sys.platform == "win32" else [sys.executable]
     proc = subprocess.run(
-        [sys.executable, "-m", "portula", "_coord-run", "--name", "ops"],
+        [*python, "-m", "portula", "_coord-run", "--name", "ops"],
         cwd=repo, env=env, input=json.dumps({"steps": list(steps)}),
         capture_output=True, text=True, timeout=120, check=False,
     )

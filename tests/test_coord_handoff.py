@@ -36,6 +36,10 @@ _STRIP_ENV_KEYS = frozenset(
     }
 )
 
+requires_posix_tmux = pytest.mark.skipif(
+    sys.platform == "win32", reason="uses the POSIX tmux lifecycle fixture and its script hosts"
+)
+
 
 def run_cli(
     argv: list[str],
@@ -45,8 +49,6 @@ def run_cli(
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Invoke ``portula.cli.main`` in-process with isolated streams and environment."""
-    if sys.platform == "win32" and argv[0] in ("coord", "_coord-run"):
-        pytest.skip("this lifecycle fixture exercises the POSIX tmux CLI and its script hosts")
     out = io.StringIO()
     err = io.StringIO()
     clean_env = {
@@ -60,9 +62,14 @@ def run_cli(
         # A process of its own, as in the tmux pane: portula looks for it above the host's commands.
         if "--name" not in argv:
             argv = [*argv, "--name", "portfolio"]
+        if sys.platform == "win32":
+            python_flag = "-I"
+        else:
+            python_flag = "-P"
+            clean_env.update(PYTHONPATH=str(SRC), PWD=str(cwd))
         proc = subprocess.run(
-            [sys.executable, "-P", "-m", "portula", *argv],
-            cwd=cwd, env={**clean_env, "PYTHONPATH": str(SRC), "PWD": str(cwd)},
+            [sys.executable, python_flag, "-m", "portula", *argv],
+            cwd=cwd, env=clean_env,
             input=stdin_text, capture_output=True, text=True, timeout=60, check=False,
         )
         return proc.returncode, proc.stdout, proc.stderr
@@ -174,9 +181,11 @@ def write_executable(path: Path, body: str) -> Path:
 
 
 def path_with_git(bin_dir: Path) -> str:
-    """Return a PATH of only *bin_dir*, with the real `git` linked into it."""
+    """Make the stubs and real Git available on PATH."""
     git = shutil.which("git")
     assert git is not None
+    if sys.platform == "win32":
+        return os.pathsep.join((str(bin_dir), str(Path(git).parent)))
     if not (bin_dir / "git").exists():
         (bin_dir / "git").symlink_to(git)
     return str(bin_dir)
@@ -355,6 +364,7 @@ def test_coord_config_defaults_overrides_and_fail_closed_validation(tmp_path: Pa
             load_config(start_dir=repo, config_path=bad_file)
 
 
+@requires_posix_tmux
 def test_a_configuration_file_given_with_config_sets_coord_and_state_dir(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     pyproject = repo / "pyproject.toml"
@@ -418,7 +428,11 @@ def test_invalid_configuration_tables_fail_closed(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("quota", ["default", "custom", "disabled"])
 @pytest.mark.parametrize("missing", ["agr", "howhard"])
-@pytest.mark.parametrize("mode", ["implicit", "explicit", "force-new", "reattach"])
+@pytest.mark.parametrize("mode", [
+    "implicit", "explicit",
+    pytest.param("force-new", marks=requires_posix_tmux),
+    pytest.param("reattach", marks=requires_posix_tmux),
+])
 def test_coord_requires_companions_before_baton_or_tmux_changes(
     tmp_path: Path, fake_tmux_bin: Path, missing: str, mode: str, quota: str
 ) -> None:
@@ -437,7 +451,8 @@ def test_coord_requires_companions_before_baton_or_tmux_changes(
     before = store.get_baton("portfolio")
     assert (before is not None) == (mode in ("force-new", "reattach"))
     calls = tmux_calls(fake_tmux_bin)
-    (fake_tmux_bin / missing).unlink()
+    suffix = ".exe" if sys.platform == "win32" else ""
+    (fake_tmux_bin / (missing + suffix)).unlink()
     args = ["coord"]
     if mode in ("explicit", "force-new"):
         args.extend(["--host", "claude"])
@@ -450,6 +465,7 @@ def test_coord_requires_companions_before_baton_or_tmux_changes(
     assert tmux_calls(fake_tmux_bin) == calls
 
 
+@requires_posix_tmux
 def test_baton_lifecycle_reattach_force_new_release_and_status(
     tmp_path: Path, fake_tmux_bin: Path
 ) -> None:
@@ -741,6 +757,7 @@ def test_baton_cas_conflict_caller_ownership_and_concurrent_handoff_race(tmp_pat
     assert "generation conflict" in err
 
 
+@requires_posix_tmux
 def test_existing_agrein_baton_state_is_ignored(tmp_path: Path) -> None:
     """portula keeps its own state directory and never reads or changes agrein's baton store."""
     repo = init_git_repo(tmp_path / "repo")
@@ -775,6 +792,7 @@ def test_existing_agrein_baton_state_is_ignored(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_posix_tmux
 def test_quota_evaluation_hysteresis_multipool_priority_cooldown_and_force(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     bin_dir = tmp_path / "bin"
@@ -969,6 +987,7 @@ def test_quota_evaluation_hysteresis_multipool_priority_cooldown_and_force(tmp_p
     assert post_cd["baton"]["generation"] == 4
 
 
+@requires_posix_tmux
 def test_handoff_check_without_companions_accepts_custom_quota(
     tmp_path: Path, fake_tmux_bin: Path
 ) -> None:
@@ -994,6 +1013,11 @@ def test_quota_unavailable_disabled_and_malformed_snapshots_fail_closed(
     tmp_path: Path, fake_tmux_bin: Path
 ) -> None:
     repo = init_git_repo(tmp_path / "repo")
+    if sys.platform == "win32":
+        write_executable(
+            fake_tmux_bin / "zellij",
+            "import sys\nassert sys.argv[1:] == ['--version']\nprint('zellij 0.46.2')\n",
+        )
 
     # Disabled quota_cmd refuses implicit host selection.
     user_config().write_text("[coord]\nquota_cmd = []\n", encoding="utf-8")
@@ -1058,6 +1082,7 @@ def test_quota_unavailable_disabled_and_malformed_snapshots_fail_closed(
 # ---------------------------------------------------------------------------
 
 
+@requires_posix_tmux
 def test_coord_run_switch_loop_across_agy_claude_and_codex_in_one_pane(
     tmp_path: Path, fake_tmux_bin: Path
 ) -> None:
@@ -1217,6 +1242,7 @@ assert json.loads(res.stdout)["baton"]["generation"] == 3
     assert final_baton["pending_prompt"] is None
 
 
+@requires_posix_tmux
 def test_claude_session_id_then_resume_with_session_name(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     bin_dir = tmp_path / "bin"
@@ -1261,6 +1287,7 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     assert cmd_text.rstrip().endswith("attach-session -t =portula-portfolio")
 
 
+@requires_posix_tmux
 def test_codex_queue_precreate_and_no_loop_stop(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     bin_dir = tmp_path / "bin"
@@ -1341,6 +1368,7 @@ subprocess.run(
     assert degraded["baton"]["pending_prompt"] == "Fresh codex"
 
 
+@requires_posix_tmux
 def test_agy_optional_conversation_service_precreate_and_fallback(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     code, _, err = run_cli(["coord", "--host", "codex", "--no-attach"], cwd=repo)
@@ -1441,6 +1469,7 @@ def test_agy_optional_conversation_service_precreate_and_fallback(tmp_path: Path
         thread.join(timeout=5)
 
 
+@requires_posix_tmux
 def test_prompt_file_symlink_and_invalid_flag_combinations_fail_closed(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     code, _, err = run_cli(["coord", "--host", "codex", "--no-attach"], cwd=repo)
@@ -1480,6 +1509,7 @@ def test_prompt_file_symlink_and_invalid_flag_combinations_fail_closed(tmp_path:
     assert "not allowed with --release" in err
 
 
+@requires_posix_tmux
 def test_attach_loop_exits_cleanly_when_session_releases_baton(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     bin_dir = tmp_path / "bin"
@@ -1508,6 +1538,7 @@ subprocess.run(
     assert res["attach_hint"] is None
 
 
+@requires_posix_tmux
 def test_relative_quota_cmd_claude_resume_session_and_release(
     tmp_path: Path,
 ) -> None:
@@ -1575,6 +1606,7 @@ def test_relative_quota_cmd_claude_resume_session_and_release(
     assert json.loads(status_out)["active_sessions"] == []
 
 
+@requires_posix_tmux
 def test_env_snapshot_is_private_and_removed_when_tmux_new_session_fails(
     tmp_path: Path, fake_tmux_bin: Path
 ) -> None:
@@ -1620,6 +1652,7 @@ sys.exit(1)
     assert not snapshot.exists()
 
 
+@requires_posix_tmux
 def test_coord_run_consumes_only_its_own_env_snapshots(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     bin_dir = tmp_path / "bin"
@@ -1676,6 +1709,7 @@ with open({str(log_file)!r}, "w", encoding="utf-8") as fh:
 
 
 @pytest.mark.parametrize("host", ["claude", "codex", "agy"])
+@requires_posix_tmux
 def test_coord_strips_project_from_snapshot_attach_plan_and_launched_host(
     tmp_path: Path, fake_tmux_bin: Path, host: str,
 ) -> None:
@@ -1850,6 +1884,7 @@ def test_caller_session_mismatch_without_host_and_delegated_role_rejection(tmp_p
     assert store.get_session(host="codex", session_id="worker-codex-1")["status"] == "active"
 
 
+@requires_posix_tmux
 def test_missing_executable_preserves_pending_prompt_and_active_claude_none_session_safe(
     tmp_path: Path, fake_tmux_bin: Path
 ) -> None:
@@ -1961,6 +1996,7 @@ with open({str(claude_log)!r}, "a", encoding="utf-8") as fh:
     uuid.UUID(invoked[1])
 
 
+@requires_posix_tmux
 def test_hyphen_leading_prompts_and_session_ids_handled_safely(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     bin_dir = tmp_path / "bin"
@@ -2097,6 +2133,7 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     assert ["agy", "-r", "existing-agy-1", "-i=--help"] in calls
 
 
+@requires_posix_tmux
 def test_agy_resume_with_precreate_ls_address_validation_subdir_quota_cooldown_and_stale_check(
     tmp_path: Path,
 ) -> None:
@@ -2339,6 +2376,7 @@ def active_sessions(repo: Path) -> set[tuple[str, str]]:
     return {key for key, status in recorded_sessions(repo).items() if status == "active"}
 
 
+@requires_posix_tmux
 def test_resume_keeps_a_coordinator_released_after_the_next_coordinator_hands_off(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo")
     hosts = CoordinatorHosts(tmp_path, repo)
@@ -2355,6 +2393,7 @@ def test_resume_keeps_a_coordinator_released_after_the_next_coordinator_hands_of
     assert recorded_sessions(repo) == {("claude", first): "released", ("claude", second): "released"}
 
 
+@requires_posix_tmux
 def test_resume_keeps_every_earlier_coordinator_released_while_the_latest_holds_the_baton(
     tmp_path: Path,
 ) -> None:
@@ -2376,6 +2415,7 @@ def test_resume_keeps_every_earlier_coordinator_released_while_the_latest_holds_
 
 
 @pytest.mark.parametrize("how", ["release", "handoff", "force-new"])
+@requires_posix_tmux
 def test_resume_keeps_a_coordinator_released_after_its_baton_left(tmp_path: Path, how: str) -> None:
     repo = init_git_repo(tmp_path / "repo")
     hosts = CoordinatorHosts(tmp_path, repo)
@@ -2392,6 +2432,7 @@ def test_resume_keeps_a_coordinator_released_after_its_baton_left(tmp_path: Path
 
 
 @pytest.mark.parametrize("baton_status", ["pending_launch", "active"])
+@requires_posix_tmux
 def test_resume_reactivates_a_coordinator_that_was_handed_the_baton_back(
     tmp_path: Path, baton_status: str
 ) -> None:
@@ -2434,6 +2475,7 @@ def _make_state_pre_migration(repo: Path) -> None:
     assert {"baton_released_at", "baton_holder"}.isdisjoint(_session_columns(repo))
 
 
+@requires_posix_tmux
 def test_a_state_database_from_before_the_migration_keeps_released_coordinators_released(
     tmp_path: Path,
 ) -> None:

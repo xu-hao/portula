@@ -5,9 +5,12 @@
 ### Changed
 
 - Add a GitHub-hosted Windows workflow for Python 3.11 and 3.15. It installs the
-  built wheel and checksum-verified Zellij 0.46.2, runs the portable suite, and
-  exercises native state and coordinator behavior with stand-ins. Strict expected
-  failures identify open Windows issues and flag unexpected passes (#100).
+  built wheel and checksum-verified Zellij 0.46.2 on Windows Server 2025. The
+  portable suite includes coordinator parser and preflight cases, isolated
+  wheel subprocesses for conversation resume and org audit, and sdist checks
+  for both checkout forms of `CLAUDE.md`. Native checks exercise state and
+  coordinator behavior with stand-ins. Strict expected failures identify open
+  Windows issues and flag unexpected passes (#100).
 
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned

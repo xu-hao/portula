@@ -657,9 +657,15 @@ def test_org_audit_residuals_exact_arithmetic_dead_pid_and_scoping(
 
 
 def test_org_events_and_audit_are_stdlib_only(repo: Path) -> None:
-    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if sys.platform == "win32":
+        python_flag = "-I"
+        source_path_setup = ""
+    else:
+        python_flag = "-P"
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        source_path_setup = f"sys.path.insert(0, {src_dir!r}); "
     script = (
-        f"import sys; sys.path.insert(0, {src_dir!r}); sys.modules['textual'] = None; "
+        f"import sys; {source_path_setup}sys.modules['textual'] = None; "
         "from pathlib import Path; import io; "
         "from portula.cli import main; "
         "out = io.StringIO(); "
@@ -667,7 +673,7 @@ def test_org_events_and_audit_are_stdlib_only(repo: Path) -> None:
         f"rc2 = main(['org', 'audit', '--json'], stdout=io.StringIO(), stderr=io.StringIO(), cwd=Path({str(repo)!r})); "
         "assert rc1 == 0 and rc2 == 0"
     )
-    proc = subprocess.run([sys.executable, "-P", "-c", script], capture_output=True, text=True, check=False)
+    proc = subprocess.run([sys.executable, python_flag, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
 
 
