@@ -282,7 +282,8 @@
 
 - `scripts/check` reports when a native plugin validator is absent from `PATH`
   and still checks the plugin manifests and skill files. The landing gate runs
-  native validation on the host (#97).
+  native validation on the host. If the docs directory is read-only, the check
+  builds the docs in temporary storage and cleans up afterward (#97).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook

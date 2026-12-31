@@ -828,15 +828,53 @@ def test_source_root_has_no_symlink_component():
     assert list(symlinked_tmpdir.iterdir()) == []
 
 
-def test_check_executes_every_required_stage(tmp_path):
-    python = tmp_path / "python"
-    python.write_text(f"#!{sys.executable}\nimport json, os, sys\nwith open(os.environ['CHECK_CALLS'], 'a') as log:\n    log.write(json.dumps(sys.argv[1:]) + '\\n')\n")
-    python.chmod(0o755)
-    log = tmp_path / "calls.jsonl"
-    subprocess.run(["bash", str(ROOT / "scripts/check")], check=True, env={
-        **os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "CHECK_CALLS": str(log),
-    }, capture_output=True, text=True)
-    assert [json.loads(line) for line in log.read_text().splitlines()] == [
-        ["-m", "pytest", "-q"], ["-m", "build"], ["scripts/verify-wheel.py"],
-        ["scripts/check-plugins.py"], ["-m", "sphinx", "-W", "--keep-going", "-b", "html", "docs", "docs/_build/html"],
-    ]
+@pytest.mark.parametrize("read_only_docs", [False, True], ids=["writable", "read-only"])
+def test_check_executes_every_required_stage(tmp_path, read_only_docs):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        sandbox = Path(directory)
+        scripts = sandbox / "scripts"
+        scripts.mkdir()
+        shutil.copy2(ROOT / "scripts/check", scripts / "check")
+        docs = sandbox / "docs"
+        docs.mkdir()
+        scratch = sandbox / "tmp"
+        scratch.mkdir()
+        python = sandbox / "python"
+        python.write_text(f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+with open(os.environ['CHECK_CALLS'], 'a') as log:
+    log.write(json.dumps(args) + '\\n')
+if args[:2] == ['-m', 'sphinx']:
+    Path(args[-1]).mkdir(parents=True, exist_ok=True)
+""")
+        python.chmod(0o755)
+        log = sandbox / "calls.jsonl"
+        if read_only_docs:
+            docs.chmod(0o555)
+        try:
+            if read_only_docs and os.access(docs, os.W_OK):
+                pytest.skip("this user can write to a mode-0555 directory")
+            result = subprocess.run(["bash", str(scripts / "check")], env={
+                **os.environ, "TMPDIR": str(scratch),
+                "PATH": directory + os.pathsep + os.environ["PATH"], "CHECK_CALLS": str(log),
+            }, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0, result.stdout + result.stderr
+            *stages, sphinx = [json.loads(line) for line in log.read_text().splitlines()]
+            assert stages == [
+                ["-m", "pytest", "-q"], ["-m", "build"],
+                ["scripts/verify-wheel.py"], ["scripts/check-plugins.py"],
+            ]
+            assert sphinx[:-1] == ["-m", "sphinx", "-W", "--keep-going", "-b", "html", "docs"]
+            if read_only_docs:
+                assert Path(sphinx[-1]).is_relative_to(scratch)
+                assert not (docs / "_build").exists()
+                assert not list(scratch.iterdir())
+            else:
+                assert (docs / "_build/html").is_dir()
+        finally:
+            docs.chmod(0o755)
