@@ -242,7 +242,7 @@ def native_check(tmp_path, request):
 
     def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False,
             relative_path=None, check_args=None, windows_lookup=False, path_value=None,
-            script_args=(), checkout_executable=False):
+            script_args=(), checkout_executable=False, alias_case=None):
         binaries = tmp_path / "bin" if relative_path is None else package / relative_path
         binaries.mkdir(exist_ok=True)
         (binaries / "python3").symlink_to(sys.executable)
@@ -267,6 +267,14 @@ def native_check(tmp_path, request):
             checkout_binary = package / "claude"
             checkout_binary.write_text("#!/bin/sh\nexit 9\n")
             checkout_binary.chmod(0o755)
+        if alias_case:
+            alias = tmp_path / "checkout-alias"
+            alias.symlink_to(package, target_is_directory=True)
+            if alias_case == "executable":
+                (binaries / "claude").symlink_to(alias / "claude")
+                path_value = "{host}"
+            else:
+                path_value = str(alias)
         env = {
             **os.environ,
             "PATH": (str(binaries) if relative_path is None else relative_path)
@@ -290,6 +298,29 @@ def native_check(tmp_path, request):
             )
             python.chmod(0o755)
             command = [shutil.which("bash"), str(package / "scripts" / "check"), *check_args]
+        if alias_case:
+            # Model a case-insensitive filesystem retaining an alternate spelling in resolve().
+            env["PORTULA_TEST_ALIAS"] = str(alias)
+            env["PORTULA_TEST_PACKAGE"] = str(package)
+            env["PORTULA_TEST_BINARY"] = str(binaries / "claude")
+            command = [sys.executable, "-c", """
+import os, pathlib, runpy, sys
+resolve = pathlib.Path.resolve
+package = pathlib.Path(os.environ['PORTULA_TEST_PACKAGE'])
+alias = pathlib.Path(os.environ['PORTULA_TEST_ALIAS'])
+binary = pathlib.Path(os.environ['PORTULA_TEST_BINARY'])
+def retain_alias(self, *args, **kwargs):
+    result = resolve(self, *args, **kwargs)
+    if self == alias or alias in self.parents or self == binary:
+        try:
+            return alias / result.relative_to(package)
+        except ValueError:
+            pass
+    return result
+pathlib.Path.resolve = retain_alias
+script = sys.argv.pop()
+runpy.run_path(script, run_name='__main__')
+""", str(package / "scripts" / "check-plugins.py")]
         if windows_lookup:
             # Exercise the Windows executable lookup with runnable POSIX stubs.
             command = [sys.executable, "-c",
@@ -393,6 +424,17 @@ def test_plugin_check_uses_host_directory_after_current_directory_entry(native_c
     result, calls = native_check("success", path_value=".:{host}", checkout_executable=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert [call["host"] for call in calls] == ["claude", "agy", "agy"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("alias_case", ["directory", "executable"])
+def test_plugin_check_ignores_checkout_identity_through_alias(native_check, alias_case):
+    result, calls = native_check("success", hosts=(), checkout_executable=True,
+                                 alias_case=alias_case)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert calls == [], output
+    assert skipped_validator("Claude", "claude") in output.splitlines()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")

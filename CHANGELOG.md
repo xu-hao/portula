@@ -299,7 +299,8 @@
 - The plugin check no longer runs checkout executables when POSIX `PATH` is
   empty. With `PATH` empty or unset, plain mode skips both host checks and
   strict mode fails. POSIX lookup continues past relative entries, the
-  current directory, the checkout tree and symlink loops. Windows still
+  current directory, the checkout tree (including alternate spellings) and
+  symlink loops. Windows still
   resolves relative entries from the checkout root (#124).
 
 - Verify the wheel and sdist from exported source trees without `.git`, including

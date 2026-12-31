@@ -40,9 +40,10 @@ with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-ro
 
 On POSIX, `scripts/check-plugins.py` searches absolute `PATH` directories in order.
 It skips empty and relative entries, directories it cannot resolve, the caller's
-current directory and the checkout tree. It also skips executables that resolve
-into the checkout or directly into the current directory. An empty or unset
-`PATH` supplies no candidates. On Windows, relative entries such as `bin` resolve
+current directory and the checkout tree, comparing directory identity even when
+the same location has another spelling. It also skips executables that resolve
+into the checkout or directly into the current directory by identity. If a path
+cannot be checked, it is skipped. An empty or unset `PATH` supplies no candidates. On Windows, relative entries such as `bin` resolve
 from the checkout root. On both platforms the check runs validators from the
 checkout root and displays their logical names (`claude` and `agy`).
 
@@ -160,7 +161,7 @@ plugin check from outside the checkout with `PATH=bin` and verifies that the
 checkout's `bin/claude.exe` runs. It also checks that a `.cmd` shim alone does
 not qualify, since `cmd.exe` would interpret characters in the checkout's path.
 The POSIX lookup cases run on Linux and skip Windows. The macOS lookup was
-reviewed by inspection only.
+reviewed by inspection and a Linux alias test; it was not run on macOS.
 
 The Windows jobs leave physical key delivery, desktop rendering and resizing,
 real interactive hosts, file-sync reparse points, live Claude Code and Antigravity

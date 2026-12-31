@@ -42,17 +42,22 @@ def native_command(name, *, platform=sys.platform, path=None):
                 continue
             try:
                 resolved = directory.resolve(strict=True)
-            except (OSError, RuntimeError):  # Python 3.11 and 3.12 raise RuntimeError for loops.
+                if (os.path.samefile(resolved, current)
+                        or any(os.path.samefile(parent, checkout)
+                               for parent in (resolved, *resolved.parents))):
+                    continue
+                found = shutil.which(executable, path=entry)
+                if found is None:
+                    continue
+                target = Path(found).resolve(strict=True)
+                if (os.path.samefile(target.parent, current)
+                        or any(os.path.samefile(parent, checkout)
+                               for parent in (target, *target.parents))):
+                    continue
+                return Path(found).absolute()
+            except (OSError, RuntimeError):
+                # Missing, inaccessible, or looping paths cannot be verified as external.
                 continue
-            if resolved == current or resolved == checkout or checkout in resolved.parents:
-                continue
-            found = shutil.which(executable, path=entry)
-            if found is None:
-                continue
-            target = Path(found).resolve()
-            if target == checkout or checkout in target.parents or target.parent == current:
-                continue
-            return Path(found).absolute()
         return None
     # Windows resolves relative PATH entries from the directory the validator runs in.
     with chdir(ROOT):
