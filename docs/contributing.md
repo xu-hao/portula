@@ -24,22 +24,25 @@ For bugs, reproduce with a failing behavioral test before changing production co
 ## Run the gate
 
 Run the gate on Linux: the test suite uses POSIX modules and a real tmux server.
-`tmux`, `claude`, and `agy` must be on `PATH`. The checks validate local files; they
-do not install the plugin or call a live agent. Run:
+`tmux` must be on `PATH`. The landing host also needs `claude` and `agy` on `PATH`
+for native plugin validation. The checks validate local files without installing
+the plugin or calling a live agent. Run:
 
 ```sh
 bash scripts/check
 ```
 
-For portable `agc run` overflow checks (such as `python -m pytest -q`),
+`agc run --label "Check portula" -- bash scripts/check` can run on an overflow pool.
 `.agcoord/overflow.json` and `.agcoord/Dockerfile` declare a Python 3.12 toolchain image
 with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-root user
-`runner`. Portable `sphinx` and `build` overflow runs should write outputs under `/tmp`
-(for example `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` and
-`python -m build --no-isolation -o /tmp/dist`). The full gate (`[gate]` in
-`agcoord.toml`) remains local (`no_overflow = true`) because `scripts/check-plugins.py`
-invokes the workstation `claude` and `agy` validators. The wheel and sdist verifier
-also runs on source copies without `.git`, including overflow source layers.
+`runner`. The wheel and sdist verifier supports source copies without `.git`. The
+plugin check verifies manifest JSON and skill files when a native validator is absent
+and reports which host checks it skipped. The landing gate (`[gate]` in `agcoord.toml`)
+runs locally with the workstation validators.
+
+For standalone Sphinx and build runs on an overflow pool, put output under `/tmp`,
+for example with `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` or
+`python -m build --no-isolation -o /tmp/dist`.
 
 The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
 `python scripts/check-plugins.py`, and
@@ -65,8 +68,7 @@ build. Both modes allow generated distribution metadata such as `PKG-INFO`.
 The wheel check installs the built wheel without its dependencies in a clean virtual
 environment and smoke-tests the CLI there: every command but `portula tui` must work
 with the standard library alone, and `portula tui` must say that it needs Textual.
-`portula tui` itself is tested headless through Textual's pilot (`tests/test_tui.py`); the plugin check runs
-the Claude Code and Antigravity validators without installing anything.
+`portula tui` itself is tested headless through Textual's pilot (`tests/test_tui.py`).
 
 ### Windows
 
@@ -91,8 +93,9 @@ been run on Windows:
   Linux or macOS needs real symlinks (`core.symlinks` not set to `false`): the suite of the
   unpacked sdist requires `CLAUDE.md` to have the content of `AGENTS.md`. An sdist built on
   Windows cannot mark `scripts/check` as executable, so build releases on Linux.
-- The plugin check needs native `claude.exe` and `agy.exe` validators. A `.cmd` shim is not
-  used, because `cmd.exe` would interpret characters in the checkout's path.
+- Native plugin validation uses `claude.exe` and `agy.exe` on Windows. The check skips
+  native validation for a `.cmd` shim because `cmd.exe` would interpret characters in
+  the checkout's path.
 
 ## Land
 

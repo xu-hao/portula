@@ -11,6 +11,15 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_COUNT = 2
 HOOK_COUNT = 1
+MANIFESTS = (
+    "plugin.json",
+    ".agents/plugins/marketplace.json",
+    ".claude-plugin/plugin.json",
+    ".claude-plugin/marketplace.json",
+    ".antigravity-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks.json",
+)
 
 
 def native_command(name, *, platform=sys.platform, path=None):
@@ -56,10 +65,38 @@ def validate_agy(path, *, strict=False):
         raise ValueError(f"Expected {HOOK_COUNT} hook manifest in {path}, got {hooks!r}")
 
 
+def validate_static_payload():
+    for name in MANIFESTS:
+        contents = (ROOT / name).read_text(encoding="utf-8")
+        try:
+            manifest = json.loads(contents)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {name}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Expected a JSON object in {name}")
+
+    skills = [path for path in (ROOT / "skills").glob("*/SKILL.md") if path.is_file()]
+    if len(skills) != SKILL_COUNT:
+        raise ValueError(f"Expected {SKILL_COUNT} skills/*/SKILL.md files, got {len(skills)}")
+    print("Verified plugin manifest JSON and skill files")
+
+
 def main():
     # The validators print UTF-8, which a Windows console or pipe may be unable to encode.
     sys.stdout.reconfigure(errors="backslashreplace")
-    run("claude", "plugin", "validate", str(ROOT), "--strict")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    hosts = {"claude": "Claude", "agy": "Antigravity"}
+    missing = [name for name in hosts if shutil.which(name + suffix) is None]
+    if missing:
+        validate_static_payload()
+        for name in missing:
+            print(f"Skipped {hosts[name]} host plugin validation because {name + suffix} is not on PATH. "
+                  "The landing gate runs it on the host.")
+
+    if "claude" not in missing:
+        run("claude", "plugin", "validate", str(ROOT), "--strict")
+    if "agy" in missing:
+        return
     validate_agy(ROOT)
 
     # The checkout includes portable metadata and contributor instructions that
@@ -72,7 +109,8 @@ def main():
         shutil.copytree(ROOT / "skills", payload / "skills")
         shutil.copy2(ROOT / "hooks.json", payload / "hooks.json")
         validate_agy(payload, strict=True)
-    print("Verified Claude manifests and Antigravity checkout/exact payload; no installs")
+    if not missing:
+        print("Verified Claude manifests and Antigravity checkout/exact payload; no installs")
 
 
 if __name__ == "__main__":

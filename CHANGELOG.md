@@ -280,6 +280,10 @@
   overflow check copies. In a Git checkout the verifier compares the artifacts
   with the index (#97).
 
+- `scripts/check` reports when a native plugin validator is absent from `PATH`
+  and still checks the plugin manifests and skill files. The landing gate runs
+  native validation on the host (#97).
+
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
   wrapper shell so same-process `/clear` or `/new` conversations are never mistaken for

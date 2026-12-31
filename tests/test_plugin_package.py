@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from urllib.parse import unquote, urlsplit
 
 from markdown_it import MarkdownIt
@@ -218,7 +219,10 @@ print(json.dumps({"components": {"skills": count, "hooks": hooks_count}, "findin
 
 
 @pytest.fixture
-def native_check(tmp_path):
+def native_check(tmp_path, request):
+    sandbox = tempfile.TemporaryDirectory(dir=tmp_path)
+    request.addfinalizer(sandbox.cleanup)
+    tmp_path = Path(sandbox.name)
     # Use a disposable package with the real instruction symlink and script.
     package = tmp_path / "portula-ticket-test-package"
     package.mkdir()
@@ -229,21 +233,24 @@ def native_check(tmp_path):
     (package / "CLAUDE.md").symlink_to("AGENTS.md")
     binaries = tmp_path / "bin"
     binaries.mkdir()
-    for host in ("claude", "agy"):
-        binary = binaries / host
-        binary.write_text(FAKE_CLIENT)
-        binary.chmod(0o755)
+    (binaries / "python3").symlink_to(sys.executable)
     log = tmp_path / "native-calls.jsonl"
 
-    def run(case, *, without=(), plain_instructions=False):
+    def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False):
         for name in without:
             (package / name).unlink()
+        if malformed is not None:
+            (package / malformed).write_text("{", encoding="utf-8")
         if plain_instructions:  # what Git writes for the link where core.symlinks is false
             (package / "CLAUDE.md").unlink()
             (package / "CLAUDE.md").write_text("AGENTS.md")
+        for host in hosts:
+            binary = binaries / host
+            binary.write_text(FAKE_CLIENT)
+            binary.chmod(0o755)
         env = {
             **os.environ,
-            "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
+            "PATH": str(binaries),
             "TMPDIR": str(tmp_path),
             "PORTULA_TEST_LOG": str(log),
             "PORTULA_TEST_CASE": case,
@@ -252,7 +259,7 @@ def native_check(tmp_path):
             [sys.executable, str(package / "scripts" / "check-plugins.py")],
             cwd=package, env=env, capture_output=True, text=True, timeout=30,
         )
-        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         # Validation must never rewrite the checkout or leave a temporary payload.
         if plain_instructions:
             assert not (package / "CLAUDE.md").is_symlink()
@@ -274,6 +281,35 @@ def test_native_check_runs_all_hosts_and_cleans_payload(native_check, plain_inst
     assert "--strict" not in calls[1]["args"]
     assert "--strict" in calls[2]["args"]
     assert not Path(calls[2]["args"][2]).exists()
+
+
+@pytest.mark.parametrize("hosts, expected_calls", [((), []), (("agy",), ["agy", "agy"])])
+def test_plugin_check_succeeds_without_claude(native_check, hosts, expected_calls):
+    result, calls = native_check("success", hosts=hosts)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Skipped Claude host plugin validation because claude is not on PATH" in result.stdout
+    assert "landing gate runs it on the host" in result.stdout
+    assert [call["host"] for call in calls] == expected_calls
+
+
+def test_plugin_check_runs_strict_claude_without_agy(native_check):
+    result, calls = native_check("success", hosts=("claude",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Skipped Antigravity host plugin validation because agy is not on PATH" in result.stdout
+    assert [call["host"] for call in calls] == ["claude"]
+    assert calls[0]["args"][-1] == "--strict"
+
+
+@pytest.mark.parametrize("without, malformed, path", [
+    (("hooks.json",), None, "hooks.json"),
+    (("skills/coordinator-handoff/SKILL.md",), None, "SKILL.md"),
+    ((), ".claude-plugin/plugin.json", ".claude-plugin/plugin.json"),
+])
+def test_plugin_check_rejects_invalid_static_payload_without_hosts(native_check, without, malformed, path):
+    result, calls = native_check("success", hosts=(), without=without, malformed=malformed)
+    assert result.returncode != 0
+    assert path in result.stderr, result.stdout + result.stderr
+    assert not calls
 
 
 @pytest.mark.parametrize("case,call_count", [
