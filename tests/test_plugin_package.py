@@ -384,23 +384,8 @@ def test_python_build_metadata_contract():
 
 
 @pytest.fixture
-def archive_checkout(tmp_path, private_home):
-    if (ROOT / ".git").exists():
-        return ROOT
-    # The shipped suite has no index. Give its archive fixtures a disposable one.
-    checkout = tmp_path / "archive-index"
-    shutil.copytree(ROOT, checkout, symlinks=True, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "_build", ".pytest_cache"))
-    subprocess.run(["git", "init", "-q", checkout], check=True)
-    subprocess.run(["git", "add", "."], cwd=checkout, check=True)
-    return checkout
-
-
-@pytest.fixture
-def verifier(archive_checkout):
-    module = verifier_module()
-    module.ROOT = archive_checkout
-    return module
+def verifier():
+    return verifier_module()
 
 
 @pytest.mark.parametrize("change", ["python-floor", "test-extra", "docs-extra", "runtime-dependency"])
@@ -588,6 +573,57 @@ def test_committed_build_under_private_umask(tmp_path):
             path = member.filename
             expected = 0o644 if path.startswith(f"portula-{version}.dist-info/") else modes[f"src/{path}"]
             assert stat.S_IMODE(member.external_attr >> 16) == expected, path
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["git-index", "source-copy"])
+@pytest.mark.parametrize("extra_member", [False, True], ids=["valid", "extra-member"])
+def test_wheel_verifier_cli(tmp_path, indexed, extra_member):
+    import tarfile
+    import zipfile
+
+    has_git = (ROOT / ".git").exists()
+    checkout = tmp_path / "checkout"
+    if indexed:
+        if not has_git:
+            pytest.skip("requires a Git checkout to clone")
+        subprocess.run(["git", "clone", "-q", "--no-local", ROOT, checkout], check=True)
+    elif has_git:
+        exported = tmp_path / "source.tar"
+        subprocess.run(["git", "archive", "--output", exported, "HEAD"], cwd=ROOT, check=True)
+        checkout.mkdir()
+        with tarfile.open(exported) as archive:
+            archive.extractall(checkout, filter="data")
+    else:
+        shutil.copytree(ROOT, checkout, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "dist", "_build"))
+    assert (checkout / ".git").exists() == indexed
+    # Exercise the working verifier even before its changes are committed.
+    shutil.copyfile(ROOT / "scripts/verify-wheel.py", checkout / "scripts/verify-wheel.py")
+    # The check runs pytest before building, so the source tree can already contain bytecode.
+    subprocess.run([sys.executable, "-m", "py_compile", "tests/test_plugin_package.py"], cwd=checkout, check=True)
+    subprocess.run([sys.executable, "-m", "build", "--no-isolation"], cwd=checkout, check=True)
+
+    if extra_member:
+        name = "portula/stray.py"
+        if indexed:
+            # A wheel member also present in the checkout is still invalid if it was never staged.
+            (checkout / "src" / name).touch()
+        wheel, = (checkout / "dist").glob("*.whl")
+        with zipfile.ZipFile(wheel, "a") as archive:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, b"")
+
+    # The verifier runs pytest inside the sdist. Select one shipped test to avoid recursion.
+    result = subprocess.run(
+        [sys.executable, "scripts/verify-wheel.py"], cwd=checkout, capture_output=True, text=True,
+        env={**os.environ, "PYTEST_ADDOPTS": "-k test_python_build_metadata_contract"},
+    )
+    output = result.stdout + result.stderr
+    if extra_member:
+        assert result.returncode == 1, output
+        assert f"{name} (0644 regular file, expected absent (untracked))" in output, output
+    else:
+        assert result.returncode == 0, output
 
 
 @pytest.fixture

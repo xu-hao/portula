@@ -66,6 +66,38 @@ def indexed_files() -> dict[str, Entry]:
     return files
 
 
+def has_git_metadata() -> bool:
+    # Linked worktrees use a .git file. Invalid metadata must still fail the Git checks.
+    return os.path.lexists(ROOT / ".git")
+
+
+def source_files() -> dict[str, Entry]:
+    """Inventory the package's source files when the checkout has no Git metadata."""
+    paths = [ROOT / name for name in PACKAGE_FILES if os.path.lexists(ROOT / name)]
+    for directory in PACKAGE_DIRS:
+        for folder, dirs, files in os.walk(ROOT / directory):
+            parent = Path(folder)
+            dirs[:] = [name for name in dirs if name not in {"__pycache__", ".pytest_cache"}
+                       and parent / name != ROOT / "docs" / "_build"]
+            paths.extend(parent / name for name in files if not name.endswith((".pyc", ".pyo")))
+
+    entries = {}
+    for path in paths:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            entry = Entry(0o755, "symlink", os.readlink(path))
+        elif stat.S_ISREG(mode):
+            entry = EXECUTABLE if mode & stat.S_IXUSR else REGULAR
+        else:
+            raise ValueError(f"Unsupported source file type: {path}")
+        entries[path.relative_to(ROOT).as_posix()] = entry
+    return entries
+
+
+def expected_files() -> dict[str, Entry]:
+    return indexed_files() if has_git_metadata() else source_files()
+
+
 def links_are_plain_files() -> bool:
     """Whether Git writes a symlink here as a file naming its target, as Git for Windows usually does."""
     configured = subprocess.run(
@@ -138,7 +170,7 @@ def check_wheel(wheel: Path, expected: str) -> None:
         raise FileNotFoundError(f"Expected built wheel at {wheel}")
     with zipfile.ZipFile(wheel) as archive:
         dist_info = f"portula-{expected}.dist-info"
-        wanted = {path.removeprefix("src/"): entry for path, entry in indexed_files().items()
+        wanted = {path.removeprefix("src/"): entry for path, entry in expected_files().items()
                   if path.startswith("src/portula/")}
         package_files = sorted(wanted)
         members = []
@@ -193,8 +225,8 @@ def check_sdist(sdist: Path, expected: str) -> None:
         raise FileNotFoundError(f"Expected built sdist at {sdist}")
     prefix = f"portula-{expected}"
     with tarfile.open(sdist) as archive:
-        files = indexed_files()
-        plain_links = links_are_plain_files()
+        files = expected_files()
+        plain_links = has_git_metadata() and links_are_plain_files()
         archived = archived_files(files, plain_links=plain_links)
         wanted = {f"{prefix}/{path}": entry for path, entry in archived.items()}
         wanted[f"{prefix}/PKG-INFO"] = REGULAR

@@ -38,20 +38,30 @@ with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-ro
 (for example `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` and
 `python -m build --no-isolation -o /tmp/dist`). The full gate (`[gate]` in
 `agcoord.toml`) remains local (`no_overflow = true`) because `scripts/check-plugins.py`
-invokes the workstation `claude` and `agy` validators and `scripts/verify-wheel.py` reads
-the Git index (omitted from overflow source layers).
+invokes the workstation `claude` and `agy` validators. The wheel and sdist verifier
+also runs on source copies without `.git`, including overflow source layers.
 
 The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
 `python scripts/check-plugins.py`, and
 `python -m sphinx -W --keep-going -b html docs docs/_build/html`. Tests drive the
 `portula` CLI with stub hosts, a stub quota command, and a private tmux server per
 test, and stop everything they start. `tests/conftest.py` gives each test its own `HOME`
-and `XDG_*` folders and fails a test that touches the real ones or runs a real host. Run the release check from the Git checkout used to build both archives.
-It compares members with the Git index. Ordinary files must have mode 0644, executable
-files and directories must have mode 0755, and symlinks must retain the indexed target.
-Every tracked file of the package must be in the wheel.
-Untracked files in the sdist or wheel package (for example, editor backups or bytecode)
-fail the check. Generated distribution metadata is allowed.
+and `XDG_*` folders and fails a test that touches the real ones or runs a real host.
+Run the verifier from the same source tree used to build both archives. For release
+checks, use a Git checkout so the verifier can compare archive members with the index.
+It requires every tracked package file in the wheel and rejects untracked archive
+members. Ordinary files must have mode 0644, executable files and directories must
+have mode 0755, and symlinks must retain the indexed target.
+
+In a copy without `.git`, the verifier inventories the source files under the package's
+own directories and the explicitly shipped top-level paths. It ignores generated caches,
+bytecode, and the Sphinx build directory when forming the expected inventory. It checks
+for missing and unexpected archive members and compares modes and symlink targets with
+what is present in the copy. A file within the packaged directories added to or lost from
+both the copy and the archives is invisible to this comparison unless it is explicitly
+required. The copy also cannot reveal executable bits or link targets changed before the
+build. Both modes allow generated distribution metadata such as `PKG-INFO`.
+
 The wheel check installs the built wheel without its dependencies in a clean virtual
 environment and smoke-tests the CLI there: every command but `portula tui` must work
 with the standard library alone, and `portula tui` must say that it needs Textual.

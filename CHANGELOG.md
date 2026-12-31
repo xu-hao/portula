@@ -276,6 +276,10 @@
 
 ### Fixed
 
+- Verify the wheel and sdist from exported source trees without `.git`, including
+  overflow check copies. In a Git checkout the verifier compares the artifacts
+  with the index (#97).
+
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
   wrapper shell so same-process `/clear` or `/new` conversations are never mistaken for
