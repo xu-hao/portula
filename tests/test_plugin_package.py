@@ -755,20 +755,31 @@ def test_wheel_smoke_test_passes_canonical_roots_under_symlinked_tmpdir(tmp_path
     assert list(symlinked_tmpdir.iterdir()) == []
 
 
-def test_unpacked_sdist_suite_runs_from_canonical_path_under_symlinked_tmpdir(tmp_path, symlinked_tmpdir):
+@pytest.mark.parametrize("separate", [False, True])
+def test_unpacked_sdist_suite_runs_from_canonical_path_under_symlinked_tmpdir(
+    tmp_path, symlinked_tmpdir, monkeypatch, separate
+):
     import io
+    import shlex
     import tarfile
 
+    outer_base = str(tmp_path.parent)
+    base_option = ["--basetemp", outer_base] if separate else [f"--basetemp={outer_base}"]
+    monkeypatch.setenv("PYTEST_ADDOPTS", shlex.join([*base_option, "-W", "error::RuntimeWarning"]))
     verifier = verifier_module()
     version = verifier.read_checkout_version()
     probe = b"""import os
+import warnings
 from pathlib import Path
+import pytest
 
 
 def test_source_root_has_no_symlink_component():
     src = Path(os.environ["PYTHONPATH"])
     linked = [str(path) for path in (src, *src.parents) if path.is_symlink()]
     assert not linked, f"refusing symlink at {linked}"
+    with pytest.raises(RuntimeWarning):
+        warnings.warn("inherited warning policy", RuntimeWarning)
 """
     sdist = tmp_path / "probe.tar.gz"
     with tarfile.open(sdist, "w:gz") as archive:
