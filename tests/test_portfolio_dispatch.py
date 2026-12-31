@@ -548,6 +548,29 @@ def test_diagram_checker_accepts_shipped_report_and_rejects_structural_errors(tm
     assert "legend" in invalid.stdout
 
 
+def test_diagram_checker_rejects_counts_table_ids_not_in_nested_diagram(tmp_path: Path) -> None:
+    document = _REPORT.read_text(encoding="utf-8")
+    document = document.replace(
+        "| N2 | Ticket A3 opens under A |",
+        "| N2 | Ticket A2 opens under A |",
+    ).replace(
+        "| N5 | B's pull request merges | 0 | −1 (short circuit; A3 re-parented to PC) |",
+        "| N5 | B's pull request merges | 0 | −1 (short circuit; A2 re-parented to PC) |",
+    )
+    report = tmp_path / "counts-table-id-mismatch.md"
+    report.write_text(document, encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(_CHECKER), str(report)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stderr + result.stdout
+    assert "N2 table references IDs absent from its diagram: ['A2']" in result.stdout
+    assert "N5 table references IDs absent from its diagram: ['A2']" in result.stdout
+
+
 def test_diagram_checker_rejects_mixed_panels_unclosed_blocks_and_conflicting_ids(tmp_path: Path) -> None:
     legend = """## Legend
 - Solid arrow `-->`: contains. It is the tracker ancestry. It is unlabelled.

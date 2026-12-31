@@ -43,6 +43,77 @@ def check_legend(text, path):
     return errors
 
 
+def stable_ids_in_blocks(blocks):
+    ids_by_line = []
+    for line_no, body in blocks:
+        ids = set()
+        for raw in body:
+            line = raw.strip()
+            node = NODE.match(line)
+            if node:
+                ids.add(node.group(1))
+                continue
+            edge = EDGE.match(line)
+            if edge is None:
+                continue
+            for segment in (edge.group(1), edge.group(4)):
+                segment = segment.strip()
+                node = NODE.match(segment)
+                if node:
+                    ids.add(node.group(1))
+                elif BARE.match(segment):
+                    ids.add(segment)
+        ids_by_line.append((line_no, ids))
+    return ids_by_line
+
+
+def identifiers_in(text):
+    return set(re.findall(r"(?<![A-Za-z0-9_])([A-Z]{1,3}(?:[0-9]+[a-z]?)?)(?![A-Za-z0-9_])", text))
+
+
+def check_counts_table(text, path, blocks):
+    nested = re.search(r"^## Nested example:[^\n]*$", text, re.MULTILINE)
+    counts = re.search(r"^## Coordinator counts\s*$", text, re.MULTILINE)
+    if nested is None and counts is None:
+        return []
+    errors = []
+    if nested is None:
+        return [f"{path}: missing '## Nested example' section for coordinator counts"]
+    if counts is None:
+        return [f"{path}: missing '## Coordinator counts' table"]
+    nested_line = text[:nested.start()].count("\n") + 1
+    counts_line = text[:counts.start()].count("\n") + 1
+    flat_ids = set()
+    nested_ids = set()
+    for line_no, block_ids in stable_ids_in_blocks(blocks):
+        if line_no < nested_line:
+            flat_ids.update(block_ids)
+        elif nested_line < line_no < counts_line:
+            nested_ids.update(block_ids)
+    if not nested_ids:
+        errors.append(f"{path}: nested example has no Mermaid stable IDs")
+
+    table_end = re.search(r"^## ", text[counts.end():], re.MULTILINE)
+    table_text = text[counts.end():counts.end() + table_end.start()] if table_end else text[counts.end():]
+    rows = 0
+    for line_no, raw in enumerate(table_text.splitlines(), start=counts_line + 1):
+        if not raw.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in raw.strip().strip("|").split("|")]
+        if not cells or cells[0] in {"Step", "---", ""}:
+            continue
+        rows += 1
+        step = cells[0]
+        available = nested_ids if step.startswith("N") else flat_ids
+        mentioned = identifiers_in(" ".join(cells[1:]))
+        missing = sorted(mentioned - available)
+        if missing:
+            errors.append(f"{path}:{line_no}: {step} table references IDs absent from its diagram: {missing}")
+    if not rows:
+        errors.append(f"{path}: coordinator counts table has no data rows")
+    return errors
+
+
 def parse_segment(seg, defs, errors, where):
     seg = seg.strip()
     m = NODE.match(seg)
@@ -131,6 +202,7 @@ def check_file(path):
             errors.append(f"{where0}: one panel mixes solid contains and dashed manages edges")
         if not solid and not dashed:
             errors.append(f"{where0}: panel has no edges")
+    errors.extend(check_counts_table(text, path, blocks))
     for ident, labels in sorted(defs.items()):
         if len(labels) > 1:
             errors.append(f"{path}: stable ID {ident} has conflicting labels: {sorted(labels)}")

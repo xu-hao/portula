@@ -139,12 +139,10 @@ Worked example 6 (closing): S completes, so ES is closed and the count goes from
 | 3 | B's pull request merges while A is active | 0 | −1 (short circuit) |
 | N0 | Nested: release has A, A has only S | 0 | none |
 | N1 | Ticket B opens | 1 (EA covers S) | +1 |
-| N2 | Ticket A2 opens under A | 2 (EA, ES) | +1 |
+| N2 | Ticket A3 opens under A | 2 (EA, ES) | +1 |
 | N3 | Session is resumed | 2 | none, same workers |
 | N4 | S completes | 1 (EA) | −1 |
-| N5 | B's pull request merges | 0 | −1 (short circuit; A2 re-parented to PC) |
-
-The owner-provided N2 and N5 count rows name A2, while the nested diagrams and worked expansion/closing examples name A3. This report preserves the table wording and the diagram source wording; the ownership counts are the same in either naming.
+| N5 | B's pull request merges | 0 | −1 (short circuit; A3 re-parented to PC) |
 
 ## Controls (deterministic, and repeated in the trial harness)
 
