@@ -809,7 +809,7 @@ def test_an_unsafe_state_directory_is_refused(
     elif case == "v1-group-writable":  # allowed only for a store named explicitly
         make_v1_store(default_root, None)
     else:
-        default_root.mkdir(mode=0o700)
+        default_root.mkdir(mode=0o777 if sys.platform == "win32" else 0o700)
         if case == "foreign-owner":
             owner = os.geteuid()
             monkeypatch.setattr(state.os, "geteuid", lambda: owner + 1)

@@ -28,7 +28,7 @@ Run the gate on Linux: the test suite uses POSIX modules and a real tmux server.
 do not install the plugin or call a live agent. Run:
 
 ```sh
-bash scripts/check
+agc run --label "portula full check" -- bash scripts/check
 ```
 
 For portable `agc run` overflow checks (such as `python -m pytest -q`),

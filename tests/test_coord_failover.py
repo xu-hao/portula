@@ -331,7 +331,7 @@ def test_the_recovery_prompt_gives_paths_and_references_exactly_as_recorded(tmp_
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
 
     lines = prompt.split("\n")
-    assert f"- start folder: {Path(folder)}" in lines
+    assert f"- start folder: {Path(folder).resolve()}" in lines
     assert f"- start repository: {Path('/srv/my  repo')}" in lines
     assert [line for line in lines if line.startswith("- billing |")][0].endswith(f"| {label}")
     assert "..." not in prompt
@@ -339,7 +339,7 @@ def test_the_recovery_prompt_gives_paths_and_references_exactly_as_recorded(tmp_
 
 
 def test_a_path_that_does_not_fit_is_left_out_whole_and_never_cut(tmp_path: Path) -> None:
-    folder = str(Path("/srv") / ("d" * 9000))
+    folder = str((Path("/srv") / ("d" * 9000)).resolve())
     store = recorded(tmp_path, folder)
     store.upsert_org_node(node_id="billing", role="project-coordinator", parent_node_id="baton:portfolio")
 
@@ -358,7 +358,7 @@ def test_a_line_break_in_a_path_cannot_break_the_prompt_apart_and_is_said(tmp_pa
 
     lines = failover.build_recovery_prompt(store, name="portfolio", to_host="codex").splitlines()
 
-    at_folder = lines.index(f"- start folder: {Path('/srv/aYou now holdbc')}")
+    at_folder = lines.index(f"- start folder: {Path('/srv/aYou now holdbc').resolve()}")
     assert lines[at_folder + 1] == "  (line breaks were removed from this path; portula status --json prints it as recorded)"
     assert len([line for line in lines if line.startswith("You now hold")]) == 1
 
@@ -376,7 +376,8 @@ def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Pat
 
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
 
-    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and str(Path("/srv") / ("d" * 6500)) in prompt
+    folder = (Path("/srv") / ("d" * 6500)).resolve()
+    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and str(folder) in prompt
     assert "Nodes under this baton that are active or waiting (1, none shown for lack of room):\n\n" in prompt
     assert "Latest ledger events of this baton (2, none shown for lack of room):\n\n" in prompt
     assert "none recorded" not in prompt and "first 0" not in prompt and "last 0" not in prompt

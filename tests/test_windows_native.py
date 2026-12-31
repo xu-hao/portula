@@ -1,5 +1,7 @@
 """Native Windows checks for the installed wheel, state APIs and Zellij lifecycle."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import ctypes
@@ -13,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -21,6 +24,9 @@ from portula.config import CoordConfig
 from portula.validation import PortulaError
 from coordinator_pane import write_windows_executable
 from test_coord_handoff import init_git_repo
+
+if TYPE_CHECKING:
+    from winpty import PtyProcess
 
 TEST_ROOT = os.environ.get("PORTULA_WINDOWS_TEST_ROOT")
 pytestmark = [
@@ -128,7 +134,7 @@ def clients(native: dict, session: str) -> list[str]:
     return [line for line in report.stdout.splitlines() if line.split() and line.split()[0].isdigit()]
 
 
-def drain_terminal(attach: object) -> None:
+def drain_terminal(attach: PtyProcess) -> None:
     """Answer terminal status queries and keep the ConPTY output pipe moving."""
     if select.select([attach.fileobj], [], [], 0)[0]:
         try:
@@ -206,7 +212,7 @@ def test_installed_coordinator_detaches_reattaches_hands_off_and_releases(native
                    "released host still runs")
         wait_until(lambda: session not in zellij(native, "list-sessions", "--no-formatting").stdout,
                    "released session still runs")
-        assert not Path(created["mux"]["config_dir"]).exists()
+        assert not process.is_pid_alive(successor["child_pid"])
     finally:
         zellij(native, "kill-session", session)
         zellij(native, "delete-session", "--force", session)
@@ -345,11 +351,17 @@ def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
     (native["bin"] / "agr.exe").unlink()
     (native["bin"] / "agr.cmd").write_text("@win-ci-tool.exe\n", encoding="ascii")
     standin(native["repo"], "win-ci-tool")
-    with pytest.raises(PortulaError) as error:
-        quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
-    if (native["out"] / "unexpected-win-ci-tool").exists():
-        pytest.xfail("portula #88: agr.cmd started a program from the repo")
-    assert "batch" in str(error.value).lower() or "agr" in str(error.value).lower(), str(error.value)
+    benign = native["bin"] / "win-ci-tool"
+    benign.write_text(
+        'print(\'{"format":"agroute-usage-snapshot-v1","agents":{}}\')\n', encoding="ascii",
+    )
+    write_windows_executable(benign)
+    try:
+        snapshot = quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
+    finally:
+        if (native["out"] / "unexpected-win-ci-tool").exists():
+            pytest.xfail("portula #88: agr.cmd started a program from the repo")
+    assert snapshot["format"] == "agroute-usage-snapshot-v1"
 
 
 def test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive(native: dict) -> None:

@@ -12,6 +12,10 @@ The [first Windows CI run](https://github.com/xu-hao/portula/actions/runs/528796
 installed the wheel and Zellij 0.46.2 on x64 Windows Server 2025, build 10.0.26100,
 with Python 3.11 and 3.13. The Windows package verifier passed on a
 [follow-up run](https://github.com/xu-hao/portula/actions/runs/52879935973).
+The [native jobs](https://github.com/xu-hao/portula/actions/runs/52882772705) on
+Python 3.11.9 and 3.13.17 completed the installed-wheel lifecycle with real
+Zellij and synthetic console input. They exercised permissions with two local
+accounts, a real junction, and a lock held by a process that was terminated.
 Linux tests continue to exercise injected Zellij, Windows API and clock responses.
 Earlier Linux integration runs used Zellij 0.44.0, 0.45.1, 0.46.1 and 0.46.2 with
 stand-in hosts. The [Windows checks below](#what-still-needs-a-run-on-windows)
@@ -576,7 +580,7 @@ and derives origin from the live parent chain.
 | Area | Automated check on Windows | Desktop or release check still needed |
 | --- | --- | --- |
 | ConPTY and keys | An attached pseudo-console client detaches twice while the same coordinator stays alive. | Physical `Ctrl+]` delivery in Windows Terminal and in the older console. Screen layout, resizing, colors and the org chart split. |
-| Permissions | Inspect the state folder and an inheriting file for a single user ACE. A temporary second local user can read a control file and is denied access to the private folder and file. The inherited elevated token has a separate regression for [#105](https://github.com/xu-hao/portula/issues/105). | Other file systems, account policies and profile layouts. |
+| Permissions | Inspect the state folder and an inheriting file for a single user ACE. A temporary second local user can read a control file and is denied access to the private folder and file. The inherited elevated token has a separate regression for [#105](https://github.com/xu-hao/portula/issues/105). Suite observations also found a disappearing SQLite WAL race in [#107](https://github.com/xu-hao/portula/issues/107). | Other file systems, account policies and profile layouts. |
 | Reparse points | Create a directory junction and confirm the installed CLI refuses state through it. | Reparse tags used by file-sync providers. |
 | Locks | One process holds a byte-range lock, a second process times out, and the second process acquires it after Windows terminates the first. | Long-running contention workloads. |
 | Ending a host | Switch hosts, check the outgoing host and its child are gone, and verify the successor has a console. A detached-worker regression covers [#92](https://github.com/xu-hao/portula/issues/92). | Real hosts and their helpers. |
