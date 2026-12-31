@@ -300,6 +300,14 @@
 
 ### Fixed
 
+- The POSIX plugin check skips empty `PATH` entries and excludes checkout
+  directories and executable targets by filesystem identity. Explicit relative
+  entries resolve from the checkout root, so external validators remain eligible.
+  With `PATH` empty or unset, plain mode skips both host checks and strict mode
+  fails. Windows resolves relative entries from the checkout root (#124).
+- Remove unresolvable POSIX `PATH` entries before launching host validators so
+  symlink loops do not interrupt their interpreter lookup (#131).
+
 - On Windows, resolve `git.exe` through `PATH` before inspecting a repository. Run
   batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
   directory under the verified `portula-quota` scratch root in Windows Local AppData.
@@ -320,11 +328,10 @@
   verifier compares the artifacts with the index (#97).
 
 - `scripts/check` reports when a native plugin validator is absent from `PATH`
-  and still checks the plugin manifests and skill files. It resolves and runs
-  validators from the checkout directory, including when POSIX `PATH` is
-  explicitly empty. The landing gate passes `--require-host-validators` and fails
-  if either `claude` or `agy` is missing. If the docs directory is read-only, the
-  check builds the docs in temporary storage and cleans up afterward. Validator
+  and still checks the plugin manifests and skill files. It runs validators
+  from the checkout directory. The landing gate passes `--require-host-validators`
+  and fails if either `claude` or `agy` is missing. If the docs directory is read-only,
+  the check builds the docs in temporary storage and cleans up afterward. Validator
   command echoes keep the logical host name on every platform. The gate was
   tested on Linux only and has not been run on macOS or Windows (#97).
 
