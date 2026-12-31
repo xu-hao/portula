@@ -231,7 +231,10 @@ def native_check(tmp_path, request):
     request.addfinalizer(sandbox.cleanup)
     tmp_path = Path(sandbox.name)
     # Use a disposable package with the real instruction symlink and script.
-    package = tmp_path / "portula-ticket-test-package"
+    checkout_parent = getattr(request, "param", None)
+    package_parent = tmp_path if checkout_parent is None else tmp_path / checkout_parent
+    package_parent.mkdir(parents=True, exist_ok=True)
+    package = package_parent / "portula-ticket-test-package"
     package.mkdir()
     for folder in ("skills", "hooks", ".agents", ".claude-plugin", ".antigravity-plugin", "scripts"):
         shutil.copytree(ROOT / folder, package / folder)
@@ -241,7 +244,9 @@ def native_check(tmp_path, request):
     log = tmp_path / "native-calls.jsonl"
 
     def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False,
-            relative_path=None, check_args=None, windows_lookup=False):
+            relative_path=None, check_args=None, windows_lookup=False, path_value=None,
+            script_args=(), checkout_executable=False, alias_case=None,
+            launch_from_binaries=False):
         binaries = tmp_path / "bin" if relative_path is None else package / relative_path
         binaries.mkdir(exist_ok=True)
         (binaries / "python3").symlink_to(sys.executable)
@@ -262,15 +267,28 @@ def native_check(tmp_path, request):
                 write_windows_executable(binary)
             else:
                 binary.chmod(0o755)
+        if checkout_executable:
+            checkout_binary = package / "claude"
+            checkout_binary.write_text("#!/bin/sh\nexit 9\n")
+            checkout_binary.chmod(0o755)
+        if alias_case:
+            alias = tmp_path / "checkout-alias"
+            alias.symlink_to(package, target_is_directory=True)
+            if alias_case == "executable":
+                (binaries / "claude").symlink_to(alias / "claude")
+                path_value = "{host}"
+            else:
+                path_value = str(alias)
         env = {
             **os.environ,
-            "PATH": str(binaries) if relative_path is None else relative_path,
+            "PATH": (str(binaries) if relative_path is None else relative_path)
+                    if path_value is None else path_value.format(checkout=package, host=binaries),
             "TMPDIR": str(tmp_path),
             "PORTULA_TEST_LOG": str(log),
             "PORTULA_TEST_CASE": case,
         }
         if check_args is None:
-            command = [sys.executable, str(package / "scripts" / "check-plugins.py")]
+            command = [sys.executable, str(package / "scripts" / "check-plugins.py"), *script_args]
         else:
             # Stub the other stages while keeping the shell entry point and plugin stage real.
             (package / "docs").mkdir()
@@ -284,15 +302,39 @@ def native_check(tmp_path, request):
             )
             python.chmod(0o755)
             command = [shutil.which("bash"), str(package / "scripts" / "check"), *check_args]
+        if alias_case:
+            # Model a case-insensitive filesystem retaining an alternate spelling in resolve().
+            env["PORTULA_TEST_ALIAS"] = str(alias)
+            env["PORTULA_TEST_PACKAGE"] = str(package)
+            env["PORTULA_TEST_BINARY"] = str(binaries / "claude")
+            command = [sys.executable, "-c", """
+import os, pathlib, runpy, sys
+resolve = pathlib.Path.resolve
+package = pathlib.Path(os.environ['PORTULA_TEST_PACKAGE'])
+alias = pathlib.Path(os.environ['PORTULA_TEST_ALIAS'])
+binary = pathlib.Path(os.environ['PORTULA_TEST_BINARY'])
+def retain_alias(self, *args, **kwargs):
+    result = resolve(self, *args, **kwargs)
+    if self == alias or alias in self.parents or self == binary:
+        try:
+            return alias / result.relative_to(package)
+        except ValueError:
+            pass
+    return result
+pathlib.Path.resolve = retain_alias
+script = sys.argv.pop()
+runpy.run_path(script, run_name='__main__')
+""", str(package / "scripts" / "check-plugins.py")]
         if windows_lookup:
             # Exercise the Windows executable lookup with runnable POSIX stubs.
             command = [sys.executable, "-c",
-                       "import runpy; "
-                       "m = runpy.run_path('scripts/check-plugins.py'); "
+                       "import runpy, sys; "
+                       "m = runpy.run_path(sys.argv.pop()); "
                        "m['native_command'].__kwdefaults__['platform'] = 'win32'; "
-                       "m['main']()"]
+                       "m['main']()", str(package / "scripts" / "check-plugins.py")]
+        caller = package if relative_path is None else tmp_path
         result = subprocess.run(
-            command, cwd=package if relative_path is None else tmp_path,
+            command, cwd=binaries if launch_from_binaries else caller,
             env=env, capture_output=True, text=True, timeout=30,
         )
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -345,8 +387,10 @@ def test_plugin_check_runs_strict_claude_without_agy(native_check):
     assert calls[0]["args"][-1] == "--strict"
 
 
-def test_plugin_check_resolves_relative_path_from_checkout(native_check):
-    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="bin")
+def test_plugin_check_resolves_relative_path_from_checkout_on_windows(native_check):
+    # Run the unmodified script on Windows and simulate its .exe lookup on POSIX.
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="bin",
+                                 windows_lookup=os.name != "nt")
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert [call["host"] for call in calls] == ["claude"], output
@@ -355,14 +399,105 @@ def test_plugin_check_resolves_relative_path_from_checkout(native_check):
     assert skipped_validator("Antigravity", "agy") in output.splitlines()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="empty PATH lookup from the checkout is POSIX-specific")
-def test_plugin_check_resolves_empty_path_from_checkout(native_check):
-    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("path_value", ["bin", "", ".", "{checkout}", "/missing:.:/also-missing"])
+def test_plugin_check_ignores_checkout_path_entries(native_check, path_value):
+    result, calls = native_check("claude-exit", hosts=("claude",),
+                                 relative_path="bin" if path_value == "bin" else ".",
+                                 path_value=path_value)
     output = result.stdout + result.stderr
-    assert result.returncode == 1, output
-    assert [call["host"] for call in calls] == ["claude"], output
-    assert "returned non-zero exit status 9" in output
+    assert result.returncode == 0, output
+    assert calls == [], output
+    assert skipped_validator("Claude", "claude") in output.splitlines()
     assert skipped_validator("Antigravity", "agy") in output.splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("path_value", ["", ".", "{checkout}", "/missing:.:/also-missing"])
+def test_plugin_check_requires_real_host_validators(native_check, path_value):
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path=".",
+                                 path_value=path_value,
+                                 script_args=("--require-host-validators",))
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert calls == [], output
+    assert "Missing required host plugin validators on PATH: claude, agy" in output.splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+def test_plugin_check_uses_host_directory_after_current_directory_entry(native_check):
+    result, calls = native_check("success", path_value=".:{host}", checkout_executable=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("alias_case", ["directory", "executable"])
+def test_plugin_check_ignores_checkout_identity_through_alias(native_check, alias_case):
+    result, calls = native_check("success", hosts=(), checkout_executable=True,
+                                 alias_case=alias_case)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert calls == [], output
+    assert skipped_validator("Claude", "claude") in output.splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("path_value,launch_from_binaries", [
+    ("{host}", True),
+    ("../bin", False),
+], ids=["absolute-caller-directory", "checkout-relative-external-directory"])
+def test_plugin_check_accepts_external_path_entries(native_check, path_value, launch_from_binaries):
+    result, calls = native_check(
+        "success", relative_path="../bin", path_value=path_value,
+        launch_from_binaries=launch_from_binaries,
+        script_args=("--require-host-validators",),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"], output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("native_check", ["colon:case"], indirect=True,
+                         ids=["colon-in-checkout-path"])
+def test_plugin_check_accepts_checkout_relative_external_path_with_colon_checkout(native_check):
+    result, calls = native_check(
+        "success", relative_path="../bin", path_value="../bin",
+        script_args=("--require-host-validators",),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"], output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher PATH lookup")
+def test_plugin_check_removes_path_loop_for_launcher(native_check, tmp_path):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop, target_is_directory=True)
+    result, calls = native_check(
+        "success", path_value=f"{loop}:{{host}}",
+        script_args=("--require-host-validators",),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"], output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+def test_plugin_check_skips_symlink_loop_in_path(native_check, tmp_path):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        host = Path(directory)
+        loop = host / "loop"
+        loop.symlink_to(loop, target_is_directory=True)
+        # The usual /usr/bin/env shebang would search the looping PATH again for Python.
+        claude = host / "claude"
+        claude.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\n')
+        claude.chmod(0o755)
+        result, _ = native_check("success", hosts=(), path_value=f"{loop}:{host}")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (host / "claude.args").read_text().splitlines()[:2] == ["plugin", "validate"]
+        assert skipped_validator("Antigravity", "agy") in result.stdout.splitlines()
 
 
 @pytest.mark.parametrize("hosts, missing", [
