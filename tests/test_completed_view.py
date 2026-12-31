@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import closing
 import io
 import json
 import os
@@ -74,12 +75,12 @@ def done(repo: Path, node_id: str, hour: int, *argv: str) -> None:
 def older_cli(repo: Path, node_id: str, status: str, hour: int) -> None:
     """Change a row's status as a release does that knows nothing of outcomes."""
     finished = None if status in ("active", "waiting") else at(hour)
-    with sqlite3.connect(store_for(repo).db_path) as conn:
+    with closing(sqlite3.connect(store_for(repo).db_path)) as conn:
         conn.execute(
             "UPDATE org_nodes SET status = ?, updated_at = ?, finished_at = ? WHERE node_id = ?",
             (status, at(hour), finished, node_id),
         )
-    conn.close()
+        conn.commit()
 
 
 # Recording an outcome.
@@ -148,9 +149,9 @@ def test_an_outcome_is_refused_where_it_would_contradict_the_row(repo: Path) -> 
 def test_an_outcome_is_refused_on_a_finished_row_without_a_finish_time(repo: Path) -> None:
     register(repo, "pj", 9)
     done(repo, "pj", 10)
-    with sqlite3.connect(store_for(repo).db_path) as conn:
+    with closing(sqlite3.connect(store_for(repo).db_path)) as conn:
         conn.execute("UPDATE org_nodes SET finished_at = NULL WHERE node_id = 'pj'")
-    conn.close()
+        conn.commit()
     code, out, err = run(repo, "org", "update", "pj", "--outcome", "completed")
     assert (code, out) == (1, "") and "'pj' has no finish time" in err and "--status done" in err, err
     assert nodes(repo)["pj"]["outcome"] is None
