@@ -26,7 +26,7 @@ MANIFESTS = (
 
 
 def native_command(name, *, platform=sys.platform, path=None):
-    """Resolve a host validator, using only absolute external PATH entries on POSIX.
+    """Resolve a host validator, excluding the checkout tree on POSIX.
 
     Windows starts only a native ``.exe`` without ``cmd.exe``, which would interpret the
     characters of the checkout's path, so a ``.cmd`` shim does not count there.
@@ -35,26 +35,23 @@ def native_command(name, *, platform=sys.platform, path=None):
     if platform != "win32":
         entries = (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
         checkout = ROOT.resolve()
-        current = Path.cwd().resolve()
         for entry in entries:
-            directory = Path(entry)
-            if not directory.is_absolute():
+            if not entry:
                 continue
+            directory = ROOT / entry
             try:
                 resolved = directory.resolve(strict=True)
-                if (os.path.samefile(resolved, current)
-                        or any(os.path.samefile(parent, checkout)
-                               for parent in (resolved, *resolved.parents))):
+                if any(os.path.samefile(parent, checkout)
+                       for parent in (resolved, *resolved.parents)):
                     continue
-                found = shutil.which(executable, path=entry)
+                found = shutil.which(executable, path=str(directory))
                 if found is None:
                     continue
                 target = Path(found).resolve(strict=True)
-                if (os.path.samefile(target.parent, current)
-                        or any(os.path.samefile(parent, checkout)
-                               for parent in (target, *target.parents))):
+                if any(os.path.samefile(parent, checkout)
+                       for parent in (target, *target.parents)):
                     continue
-                return Path(found).absolute()
+                return Path(found)
             except (OSError, RuntimeError):
                 # Missing, inaccessible, or looping paths cannot be verified as external.
                 continue
@@ -65,11 +62,27 @@ def native_command(name, *, platform=sys.platform, path=None):
         return Path(found).absolute() if found is not None else None
 
 
+def validator_environment():
+    path = os.environ.get("PATH")
+    if sys.platform == "win32" or path is None:
+        return None
+
+    # Launchers with an env shebang search PATH again from the checkout.
+    entries = []
+    for entry in path.split(os.pathsep):
+        try:
+            (ROOT / entry).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        entries.append(entry)
+    return {**os.environ, "PATH": os.pathsep.join(entries)}
+
+
 def run(command, *arguments, host):
     print("$ " + " ".join(map(str, (host, *arguments))), flush=True)
     result = subprocess.run(
         (command, *arguments), cwd=ROOT, capture_output=True, timeout=60,
-        text=True, encoding="utf-8", errors="replace",
+        text=True, encoding="utf-8", errors="replace", env=validator_environment(),
     )
     print(result.stdout, flush=True)
     if result.stderr:

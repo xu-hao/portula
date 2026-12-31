@@ -242,7 +242,8 @@ def native_check(tmp_path, request):
 
     def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False,
             relative_path=None, check_args=None, windows_lookup=False, path_value=None,
-            script_args=(), checkout_executable=False, alias_case=None):
+            script_args=(), checkout_executable=False, alias_case=None,
+            launch_from_binaries=False):
         binaries = tmp_path / "bin" if relative_path is None else package / relative_path
         binaries.mkdir(exist_ok=True)
         (binaries / "python3").symlink_to(sys.executable)
@@ -328,8 +329,9 @@ runpy.run_path(script, run_name='__main__')
                        "m = runpy.run_path(sys.argv.pop()); "
                        "m['native_command'].__kwdefaults__['platform'] = 'win32'; "
                        "m['main']()", str(package / "scripts" / "check-plugins.py")]
+        caller = package if relative_path is None else tmp_path
         result = subprocess.run(
-            command, cwd=package if relative_path is None else tmp_path,
+            command, cwd=binaries if launch_from_binaries else caller,
             env=env, capture_output=True, text=True, timeout=30,
         )
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -435,6 +437,35 @@ def test_plugin_check_ignores_checkout_identity_through_alias(native_check, alia
     assert result.returncode == 0, output
     assert calls == [], output
     assert skipped_validator("Claude", "claude") in output.splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("path_value,launch_from_binaries", [
+    ("{host}", True),
+    ("../bin", False),
+], ids=["absolute-caller-directory", "checkout-relative-external-directory"])
+def test_plugin_check_accepts_external_path_entries(native_check, path_value, launch_from_binaries):
+    result, calls = native_check(
+        "success", relative_path="../bin", path_value=path_value,
+        launch_from_binaries=launch_from_binaries,
+        script_args=("--require-host-validators",),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"], output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher PATH lookup")
+def test_plugin_check_removes_path_loop_for_launcher(native_check, tmp_path):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop, target_is_directory=True)
+    result, calls = native_check(
+        "success", path_value=f"{loop}:{{host}}",
+        script_args=("--require-host-validators",),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"], output
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")

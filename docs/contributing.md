@@ -38,14 +38,16 @@ agc run --label "portula full check" -- bash scripts/check
 with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-root user
 `runner`. The wheel and sdist verifier supports source copies without `.git`.
 
-On POSIX, `scripts/check-plugins.py` searches absolute `PATH` directories in order.
-It skips empty and relative entries, directories it cannot resolve, the caller's
-current directory and the checkout tree, comparing directory identity even when
-the same location has another spelling. It also skips executables that resolve
-into the checkout or directly into the current directory by identity. If a path
-cannot be checked, it is skipped. An empty or unset `PATH` supplies no candidates. On Windows, relative entries such as `bin` resolve
-from the checkout root. On both platforms the check runs validators from the
-checkout root and displays their logical names (`claude` and `agy`).
+On POSIX, `scripts/check-plugins.py` searches nonempty `PATH` entries in order.
+Relative entries resolve from the checkout root. It skips directories it cannot
+resolve and excludes directories and executable targets inside the checkout tree
+by filesystem identity, including alternate spellings. An empty or unset
+`PATH` supplies no candidates. Before running a POSIX validator, the checker
+removes unresolvable entries such as symlink loops from the launcher's `PATH`
+and preserves the order of the remaining entries. On Windows, relative entries
+such as `bin` resolve from the checkout root. On both platforms the check runs
+validators from the checkout root and displays their logical names (`claude`
+and `agy`).
 
 By default, if a validator is missing, the plugin check verifies manifest JSON
 and skill files and reports which host checks it skipped. With an empty or unset
@@ -160,7 +162,7 @@ The Windows suite uses stand-ins for `claude.exe` and `agy.exe`. It launches the
 plugin check from outside the checkout with `PATH=bin` and verifies that the
 checkout's `bin/claude.exe` runs. It also checks that a `.cmd` shim alone does
 not qualify, since `cmd.exe` would interpret characters in the checkout's path.
-The POSIX lookup cases run on Linux and skip Windows. The macOS lookup was
+The POSIX lookup and launcher-environment cases run on Linux and skip Windows. The macOS lookup was
 reviewed by inspection and a Linux alias test; it was not run on macOS.
 
 The Windows jobs leave physical key delivery, desktop rendering and resizing,

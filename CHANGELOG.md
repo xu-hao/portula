@@ -296,12 +296,13 @@
 
 ### Fixed
 
-- The plugin check no longer runs checkout executables when POSIX `PATH` is
-  empty. With `PATH` empty or unset, plain mode skips both host checks and
-  strict mode fails. POSIX lookup continues past relative entries, the
-  current directory, the checkout tree (including alternate spellings) and
-  symlink loops. Windows still
-  resolves relative entries from the checkout root (#124).
+- The POSIX plugin check skips empty `PATH` entries and excludes checkout
+  directories and executable targets by filesystem identity. Explicit relative
+  entries resolve from the checkout root, so external validators remain eligible.
+  With `PATH` empty or unset, plain mode skips both host checks and strict mode
+  fails. Windows resolves relative entries from the checkout root (#124).
+- Remove unresolvable POSIX `PATH` entries before launching host validators so
+  symlink loops do not interrupt their interpreter lookup (#131).
 
 - Verify the wheel and sdist from exported source trees without `.git`, including
   overflow check copies. The source inventory scans `src/portula/` for Python
