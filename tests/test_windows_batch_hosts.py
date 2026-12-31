@@ -10,9 +10,11 @@ from dataclasses import dataclass, field
 import functools
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,7 +24,7 @@ from portula.config import CoordConfig, load_config
 from portula.store import BatonStore
 from portula.validation import PortulaError
 from test_coord_handoff import init_git_repo, make_agent_usage, make_snapshot
-from test_win32_files import FakeWindows
+from test_win32_files import FakeWindows, OTHER, PRIVATE
 from test_zellij_backend import Zellij, cli, zellij  # noqa: F401  (a fixture)
 
 PROMPT = 'go on & echo owned | more ^ %PATH% "quoted" <in >out\nsecond line'
@@ -374,7 +376,9 @@ def test_a_batch_quota_command_runs_only_with_arguments_cmd_exe_leaves_alone(
         quota.resolve_quota_cmd(CoordConfig(quota_cmd=(str(scripts / "R&D.cmd"),)), env=env)
 
 
-def test_the_quota_probe_follows_the_same_rule(windows: Windows, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_quota_probe_follows_the_same_rule(
+    windows: Windows, batch_scratch, monkeypatch: pytest.MonkeyPatch
+) -> None:
     windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
     probes: list[list[str]] = []
     monkeypatch.setattr(quota, "_run_probe", lambda argv, **_options: probes.append(argv))
@@ -392,16 +396,80 @@ def test_the_quota_probe_follows_the_same_rule(windows: Windows, monkeypatch: py
             assert probes == [] and windows.launched == []
 
 
+@pytest.fixture
+def batch_scratch(windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    drive = tmp_path / "drive"
+    local_appdata = drive / "Profile" / "Local"
+    local_appdata.mkdir(parents=True)
+    fake = FakeWindows()
+    fake.folders["LOCALAPPDATA"] = r"C:\Profile\Local"
+    fake.security[drive] = win32.SecurityInfo("S-1-5-32-544", (
+        win32.Ace("S-1-5-18", 0x1F01FF), win32.Ace(OTHER, 0x4), win32.Ace(OTHER, 0x1F01FF, flags=8),
+    ))
+    monkeypatch.setattr(win32, "_ops", SimpleNamespace(**{**vars(fake.ops), "drive_type": lambda _root: 3}))
+
+    class LocalPath:
+        cwd = staticmethod(Path.cwd)
+
+        def __new__(cls, raw):
+            path = PureWindowsPath(raw)
+            if path.drive == "C:":
+                return drive.joinpath(*path.parts[1:])
+            return Path(raw)
+
+    monkeypatch.setattr(quota, "Path", LocalPath)
+    windows.files.remove(f"{NATIVE}\\agr.exe")
+    windows.files.add(f"{SHIMS}\\agr.cmd")
+    windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
+    return drive, local_appdata, fake
+
+
+@pytest.mark.parametrize("unsafe_parent", ["current folder", "foreign writable", "ancestor delete child"])
+def test_batch_quota_refuses_an_unsafe_scratch_parent(
+    windows: Windows, batch_scratch, monkeypatch: pytest.MonkeyPatch, unsafe_parent: str
+) -> None:
+    drive, parent, fake = batch_scratch
+    cwd = drive
+    if unsafe_parent == "current folder":
+        cwd = parent
+        monkeypatch.chdir(cwd)
+    else:
+        candidate, mask = (parent, 0x4) if unsafe_parent == "foreign writable" else (parent.parent, 0x40)
+        fake.security[candidate] = win32.SecurityInfo(PRIVATE.owner, (*PRIVATE.dacl, win32.Ace(OTHER, mask)))
+    monkeypatch.setattr(tempfile, "tempdir", str(parent))
+
+    try:
+        quota.fetch_usage_snapshot(CoordConfig(), cwd=cwd, env={"PATH": "unused"})
+    except PortulaError as exc:
+        assert "cannot prepare a working directory" in str(exc)
+    assert windows.launched == [], f"batch quota launched with an unsafe scratch parent ({unsafe_parent})"
+    assert not list(parent.iterdir())
+
+
+@pytest.mark.parametrize("temp", [r"\\server\share\temp", r"\\?\UNC\server\share\temp"])
+def test_batch_quota_refuses_unc_temp(
+    windows: Windows, batch_scratch, monkeypatch: pytest.MonkeyPatch, temp: str
+) -> None:
+    drive, parent, _fake = batch_scratch
+    # The fake filesystem lets the previous implementation create and verify a directory
+    # even when the simulated Windows TEMP would put it on a share.
+    monkeypatch.setattr(tempfile, "tempdir", str(parent))
+    try:
+        quota.fetch_usage_snapshot(CoordConfig(), cwd=drive, env={"PATH": "unused", "TEMP": temp})
+    except PortulaError as exc:
+        assert "UNC" in str(exc)
+    assert windows.launched == [], "batch quota launched with UNC TEMP"
+
+
 @pytest.mark.parametrize("operation", ["handoff check", "refresh"])
 def test_batch_quota_launches_away_from_the_start_folder(
-    zellij: Zellij, windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+    zellij: Zellij, batch_scratch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
+    _drive, appdata, _fake = batch_scratch
+    zellij.env["TEMP"] = r"C:\Temp"
     _store, _config, repo = baton_on(zellij, tmp_path, "codex")
     (repo / "node.exe").touch()
     agr = f"{SHIMS}\\agr.cmd"
-    windows.files.remove(f"{NATIVE}\\agr.exe")
-    windows.files.add(agr)
-    windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
     commands = []
     directories = []
     empty_at_launch = []
@@ -436,6 +504,7 @@ def test_batch_quota_launches_away_from_the_start_folder(
     inherited = [command for command, cwd in zip(commands, directories) if cwd == repo]
     assert not inherited, "batch quota launches inherited the coordinator's start folder"
     assert all(empty_at_launch)
+    assert all(appdata in directory.parents for directory in directories)
     assert len(set(directories)) == len(commands)
     assert all(not directory.exists() for directory in directories)
 

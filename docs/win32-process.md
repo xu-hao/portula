@@ -176,6 +176,13 @@ and neither `cmd.exe` nor PowerShell quoting is supplied here. `is_batch_file` t
 such files; [the multiplexer report](mux-backend.md#host-programs-and-batch-files) says
 where portula refuses them.
 
+An allowed quota batch file gets an empty working directory inside `portula-quota` in the
+Windows Local AppData known folder. Portula verifies a fixed local drive, the security of the
+scratch root and its ancestors, and that the path sits outside Git checkouts. It refuses UNC
+`TEMP` paths because `cmd.exe` can discard a UNC working directory. The
+[Windows batch launch report](windows-and-mux-backend.md#when-a-batch-file-is-allowed)
+walks through the checks.
+
 ## Limits and safeguards
 
 - Toolhelp and creation-time reads are not atomic together. Before/after identity
@@ -200,6 +207,9 @@ where portula refuses them.
   by the same user can alter its command line or mimic a host; process inspection
   is not an authentication boundary. Different process runtimes do not affect the
   rule: no elapsed-time estimator or probabilistic model is involved.
+- Native Git startup, batch execution in `cmd.exe`, and npm `agr.cmd` locating Node
+  on `PATH` still need a run on real Windows. The tests inject lookup, filesystem
+  security, and process startup on Linux.
 
 ## Reproduce the examples
 

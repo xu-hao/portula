@@ -27,8 +27,9 @@ folder with an unfamiliar permission is refused, even when both are fine. That c
 person 1 manual step. The Windows path also costs 1 extra `zellij --version` call for each
 `coord` or `attach`, and a second one inside the pane when a session starts. A new session has
 15 seconds to show its coordinator. The start command before that and the last listing can add
-up to 30 seconds each. Each Windows batch quota launch needs 1 temporary working directory,
-and batch commands that rely on the project working directory need an explicit file path.
+up to 30 seconds each. Each Windows batch quota launch needs 1 temporary working directory
+under a verified local scratch root. Batch commands that rely on the project working directory
+need an explicit file path.
 
 **Assumptions:**
 
@@ -395,14 +396,47 @@ following characters in its path or arguments.
 | Linux | `agr.cmd usage a&b` | allowed |
 
 The **working directory** is the folder Windows gives to the running command as its
-current directory. A batch file may ask `cmd.exe` to start a program by name. Portula
-gives each allowed batch-file invocation its own initially empty, private temporary
-working directory. With 1 `node.exe` in the start folder and 0 programs in the temporary
-working directory, an npm `agr.cmd` shim can still find Node on the configured `PATH`.
-A refresh that needs a probe uses 3 temporary working directories, one each for show,
-probe, and show again. Portula tries to remove each after its invocation. Custom batch commands
-that need a file from the project can use an absolute path. Native quota executables
+current directory. A batch file may ask `cmd.exe` to start a program by name. The goal
+is 0 implicit launches from the checkout. With 1 `node.exe` in the start folder and 0
+programs in the prepared directory, the configured `PATH` can still supply Node to an
+npm `agr.cmd` shim. Portula trades availability for that guarantee. A batch launch
+requires a verified local directory and can fail on a redirected or shared profile.
+Custom batch commands can use absolute paths to project files. Native quota executables
 keep the caller-selected working directory. [Windows command search](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepatha)
+
+1. Portula checks for a **UNC path**, a Windows network path such as
+   `\\server\share\temp`. `cmd.exe` can discard a UNC working directory and use the Windows
+   directory. A UNC or device path in `TEMP` prevents the batch launch. Portula asks Windows
+   for the Local AppData known folder and requires a drive-letter path on a fixed local drive.
+   `GetDriveTypeW` returns `3` for a fixed drive and `4` for a network drive, even when the
+   network drive has a drive letter. [Windows drive types](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
+2. Portula checks every ancestor from the volume root through Local AppData. The
+   **discretionary access control list** (DACL) describes which Windows identities may
+   access an object. A grant of `0x40` (`FILE_DELETE_CHILD`) can let another user delete
+   a child even if its own DACL is private. The checks therefore require trusted owners
+   and rule out permissions that let other users replace an ancestor. The volume root
+   may grant `0x4` (`FILE_ADD_SUBDIRECTORY`) for creating unrelated siblings. Portula
+   also refuses reparse points (filesystem entries that can redirect a path) and scratch
+   under a Git checkout. The trusted identities for ancestors are the current user, Windows
+   System, and the built-in Administrators group. [Windows file access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+3. On the first invocation, Portula creates `portula-quota` under Local AppData with a
+   user-only DACL. It checks the root on every invocation, then creates and verifies a fresh,
+   initially empty user-only working directory under it. A simple read uses 1 directory. A
+   refresh that needs a probe uses 3 directories, for show, probe, and show again. After each
+   invocation Portula tries to remove the directory. A later launch starts with a fresh one.
+
+| Scenario | Batch launches |
+| --- | --- |
+| Local `TEMP`, verified Local AppData, quota refresh needs a probe | 3, each in its own directory |
+| Local AppData is the current folder, or grants another user permission to create a subdirectory | 0 |
+| An ancestor grants another user `FILE_DELETE_CHILD`, even with a private leaf | 0 |
+| `TEMP` is UNC, even with a local scratch candidate | 0 |
+
+There is no failure counter or history. Correcting the location or permissions lets the
+next invocation check the path again. Portula assumes a trusted Windows installation,
+trusted configured `PATH` entries and batch contents, and stable permissions against
+other accounts. Existing privileged processes and processes of the same user are outside
+the protection offered by the DACL checks.
 
 Linux and macOS have no `cmd.exe`, so there the name of a file means nothing and the first
 `claude` on `PATH` is used as before.
@@ -562,7 +596,7 @@ None of these keeps a history. After a failure, the next command starts from a n
 | Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. Whether it should refuse is open in [#86](https://github.com/xu-hao/portula/issues/86). |
 | A program's name tells what it is | An `.exe` that itself starts a batch file with its arguments passes the check. | Nothing detects it. |
 | A batch file stays in its working directory | A user-installed batch file can change directory or name an executable explicitly. | Portula controls the initial directory. The batch file and the programs on its `PATH` run with the user's permissions. |
-| The temporary folder can be made private | Creating or checking the directory fails. | Portula reports the failure and skips that batch launch. |
+| The scratch path can be verified on a fixed local drive | Local AppData is shared, missing, redirected or in a checkout, or `TEMP` is UNC. | Portula reports the failure and skips that batch launch. |
 | A batch command releases the working directory | Windows can prevent removing a directory still in use. | Cleanup is best effort and every launch uses a fresh directory. |
 | The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. If the loop ends the host, such a child is spared. |
 | One look finds everything below the host | When the loop ends a host on Windows, a process started after that look, or one that cannot be opened, is not ended. | The host itself is ended in any case, or the loop fails after 10 seconds instead of starting a second one. The rest goes on. |
@@ -591,8 +625,8 @@ gives that answer. This list has not been run:
 | Ending a host | That a host that stays is ended with its children, that the next host gets a usable console, and which workers go on |
 | Process inspection | That the PEB of a real `codex.exe` can be read, and which origin an ordinary desktop terminal gets |
 | Zellij | That a real `zellij.exe` behaves like the tested Linux builds: start without pipes, stop from inside the pane, and the width of the org chart |
-| Batch files | Real `cmd.exe` argument handling, refusal of a real `claude.cmd`, and npm `agr.cmd` finding Node from the private working directory |
-| Git discovery | Launching a real `git.exe` from `PATH` with a same-named file in the start folder |
+| Batch files | Native `cmd.exe` batch execution and arguments, refusal of a real `claude.cmd`, and npm `agr.cmd` finding Node from the private working directory |
+| Git discovery | Native Git startup with `git.exe` on `PATH` and a same-named file in the start folder |
 
 ## Checking this report
 
@@ -602,7 +636,9 @@ probes, starts, key presses, attributes, grants, locks, passes, batch files, cha
 lines, origins, and the ends of hosts and processes. Of the table of operations it checks only the names. It does
 not check the running text, the scenarios, or the limits. Handoff and teardown are tested in
 `tests/test_zellij_backend.py`, the loop in `tests/test_coord_supervisor.py`, and what a refused
-batch file leaves unchanged in `tests/test_windows_batch_hosts.py`. The batch tests also record
-working directories for the handoff check and all 3 quota refresh launches.
+batch file leaves unchanged in `tests/test_windows_batch_hosts.py`. Run
+`python -m pytest -q tests/test_windows_batch_hosts.py` to check the batch launch table. The tests
+record working directories for the handoff check and all 3 quota refresh launches and confirm
+that unsafe ancestors and UNC `TEMP` produce 0 launches.
 `tests/test_win32_files.py` checks the two Git discovery calls when `git.exe` is
 on `PATH` and zero calls when only `git.cmd` is available there.

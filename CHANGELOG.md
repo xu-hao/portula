@@ -278,8 +278,10 @@
 
 - On Windows, resolve `git.exe` through `PATH` before inspecting a repository. Run
   batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
-  temporary directory so their commands cannot implicitly pick up programs from
-  the coordinator's start folder (#88).
+  directory under the verified `portula-quota` scratch root in Windows Local AppData.
+  Refuse the batch launch when the scratch path cannot be verified on a fixed local
+  drive outside a checkout or `TEMP` is UNC. Native Git startup, batch execution, and
+  npm shim lookup still need verification on real Windows (#88).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
