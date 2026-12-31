@@ -209,10 +209,13 @@ walks through the checks.
   by the same user can alter its command line or mimic a host; process inspection
   is not an authentication boundary. Different process runtimes do not affect the
   rule: no elapsed-time estimator or probabilistic model is involved.
-- Native Git startup, batch execution in `cmd.exe`, and npm `agr.cmd` locating Node
-  on `PATH`, real ACLs, substituted drives, and junctions on a real volume still need a
-  run on Windows. The tests inject lookup, filesystem
-  security, and process startup on Linux.
+- The Windows workflow has exercised Git lookup with a repository-local `git.exe`
+  sentinel and a real Git launch from `PATH`. It has also exercised a batch `agr.cmd`
+  with a repository-local program sentinel and a private Local AppData scratch
+  directory with its ACL on the runner. npm installer shims, real hosts,
+  additional profile layouts, substituted drives, and junctions on a real volume
+  remain unverified; macOS was not run for this change. Linux tests also inject
+  lookup, filesystem security, and process startup.
 
 ## Reproduce the examples
 
@@ -223,7 +226,8 @@ The existing process/hook tests retain the Linux behavior checks. These tests do
 not replace native Windows integration coverage of the actual DLLs.
 
 `tests/test_win32_files.py` checks Git discovery through the CLI and records what
-would launch. Git lookup and launch were not run on real Windows.
+would launch. The Windows native test also ran the CLI with a repository-local
+`git.exe` sentinel and verified that Git from `PATH` handled the repository.
 
 The API contracts are documented by Microsoft:
 [Toolhelp process entries](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w),

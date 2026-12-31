@@ -306,8 +306,11 @@
   Refuse the batch launch when the scratch path cannot be verified on a fixed local
   drive outside a checkout or `TEMP` is UNC. Preserve the volume root’s trailing backslash during identity checks. Verify that the drive letter names a volume
   root and compare the scratch and current folders by filesystem identity so aliases match.
-  Native Git startup, batch execution, npm shim lookup, real ACLs, substituted drives, and
-  junctions on a real volume still need verification on Windows (#88).
+  Windows workflow checks exercised Git lookup and launch with a repository-local
+  `git.exe` sentinel, and a batch `agr.cmd` with a repository-local program
+  sentinel from a private profile folder with its ACL on the runner. npm
+  installer shims, real hosts, additional profile layouts, substituted drives,
+  and junctions on a real volume remain unverified; macOS was not run (#88).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook

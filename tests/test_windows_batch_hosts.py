@@ -30,6 +30,7 @@ from test_zellij_backend import Zellij, cli, zellij  # noqa: F401  (a fixture)
 
 PROMPT = 'go on & echo owned | more ^ %PATH% "quoted" <in >out\nsecond line'
 SHIMS, NATIVE = "C:\\Shims", "C:\\Native"
+TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 
 
 @dataclass
@@ -475,7 +476,7 @@ def test_batch_quota_refuses_an_unsafe_scratch_parent(
     elif unsafe_parent == "substituted drive":
         monkeypatch.setattr(win32.get_ops(), "volume_root", lambda _root: drive.parent)
     elif unsafe_parent == "trustedinstaller with foreign write":
-        fake.security[drive] = win32.SecurityInfo(win32.TRUSTED_INSTALLER_SID, (win32.Ace(OTHER, 0x40),))
+        fake.security[drive] = win32.SecurityInfo(TRUSTED_INSTALLER_SID, (win32.Ace(OTHER, 0x40),))
     else:
         candidate, mask = (parent, 0x4) if unsafe_parent == "foreign writable" else (parent.parent, 0x40)
         fake.security[candidate] = win32.SecurityInfo(PRIVATE.owner, (*PRIVATE.dacl, win32.Ace(OTHER, mask)))
@@ -495,7 +496,7 @@ def test_batch_quota_accepts_protected_trustedinstaller_volume_root(
     # The system volume root has this owner and permits read/traverse and
     # creation of unrelated root-level directories on the Windows runner.
     fake.security[drive] = win32.SecurityInfo(
-        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        TRUSTED_INSTALLER_SID,
         (win32.Ace("S-1-5-11", 4), win32.Ace("S-1-5-32-545", 0x1200A9),
          win32.Ace("S-1-5-18", 0x1F01FF)),
     )

@@ -390,12 +390,16 @@ the restrictions on ACL grants.
 
 ## Limits
 
-Native Git startup, batch execution, npm shim lookup, real ACLs, substituted drives, and
-junctions on a real Windows volume still need native testing.
+The Windows workflow verified Git lookup and launch with a repository-local
+`git.exe` sentinel, a batch quota sentinel, and a private profile folder with
+its ACL on the runner. Native `cmd.exe` behavior with npm installer shims, real
+hosts, additional profile layouts, substituted drives, and junctions on a real
+Windows volume remain unverified. macOS was not run for this change.
 
-The batch file rule was derived from how Windows starts batch files. Neither the
-problem nor the refusal has been run on a Windows host: the tests inject the Windows
-lookup and record what would have been started. Only the file name is judged, so a
+The batch file rule was derived from how Windows starts batch files. The Windows
+workflow exercised the repository-local batch program sentinel and private
+scratch launch; other cases inject lookup and record what would have been started.
+Only the file name is judged, so a
 native `.exe` that itself starts a batch file with its arguments (as some shim
 generators produce) is not detected, and nothing bounds that case. A handoff judges the
 `PATH` of the terminal that runs it; if the pane has another `PATH`, the check in the
