@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -242,10 +243,9 @@ def test_the_first_write_upgrades_the_store_in_place(legacy: Legacy, tmp_path: P
     fresh = tmp_path / "fresh"
     run_json(["coord", "--host", "codex", "--no-attach", "--state-dir", str(fresh)], cwd=legacy.repo)
     assert legacy.schema() == schema_of(fresh / "portula.sqlite3")
-    conn = sqlite3.connect(legacy.database)
-    assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-    released = conn.execute("SELECT baton_released_at FROM sessions WHERE session_id = 'first'").fetchone()
-    conn.close()
+    with closing(sqlite3.connect(legacy.database)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        released = conn.execute("SELECT baton_released_at FROM sessions WHERE session_id = 'first'").fetchone()
     assert released == (T1,)
 
     batons = {b["name"]: b for b in legacy.json("status")["coordinator_batons"]}

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-python -m pytest -q
-python -m build
-python scripts/verify-wheel.py
-python scripts/check-plugins.py
-python -m sphinx -W --keep-going -b html docs docs/_build/html
+if command -v python >/dev/null 2>&1; then
+    python_cmd=python
+else
+    python_cmd=python3
+fi
+"$python_cmd" -m pytest -q
+"$python_cmd" -m build
+"$python_cmd" scripts/verify-wheel.py
+"$python_cmd" scripts/check-plugins.py
+"$python_cmd" -m sphinx -W --keep-going -b html docs docs/_build/html

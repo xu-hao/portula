@@ -275,7 +275,11 @@ def test_a_signal_that_stops_the_loop_stops_the_host_and_its_children_too(hosts:
     hosts.write("agy", "spawn('child.pid', SLEEPER)\n" + STAY)
     hosts.start()
     # No pipes: a host that outlives the loop would keep them open, and hide that it did.
-    loop = _start_loop(hosts, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    previous = signal.signal(signum, signal.SIG_DFL)
+    try:
+        loop = _start_loop(hosts, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        signal.signal(signum, previous)
     try:
         wait_until(lambda: hosts.has("agy.staying"))
         loop.send_signal(signum)

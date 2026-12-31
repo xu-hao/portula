@@ -27,7 +27,7 @@ from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixt
     tmux_calls,
     user_config,
 )
-from test_coord_supervisor import HANDOFF, STAY, Hosts, alive, ends
+from test_coord_supervisor import HANDOFF, STAY, Hosts, alive, ends, wait_until
 from test_quota_refresh import FAKE_AGR, NOW, FakeAgr, agent, at, raw_snapshot
 
 # What the fake `agr` does before it answers as the one of the quota tests does: it can be slow,
@@ -780,6 +780,7 @@ def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_fa
         def get_baton(self, name: str):  # type: ignore[no-untyped-def]
             if self.failing:
                 self.failing = False
+                wait_until(lambda: hosts.has("agy.left") and not alive(hosts.note("agy.pid")))
                 raise sqlite3.OperationalError("database is locked")
             return super().get_baton(name)
 
