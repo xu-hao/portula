@@ -975,10 +975,11 @@ Without Textual the pane prints `portula org` and closes when you press Enter.
 
 **Known limits:**
 
-- None of this has been run on a Windows machine. The tests simulate the Windows calls and
-  the Zellij commands on Linux, and the Zellij part was tested on Linux builds of Zellij
-  0.44.0, 0.45.1, 0.46.1, and 0.46.2 with stand-in hosts.
-- A Zellij release newer than those is accepted without having been tried.
+- Windows CI exercises the wheel, synthetic console detach and reattach, handoff, and
+  release on Windows Server 2025 with Zellij 0.46.2 and stand-in hosts. The
+  [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows) lists the
+  remaining desktop and real-host checks.
+- Zellij releases newer than 0.46.2 are accepted without having been tried.
 - If Zellij refuses to resize the new pane, the org chart keeps half the width. Pressing
   `Ctrl+] o` several times within a moment can leave no chart or a very narrow one.
 - After `Ctrl+]`, a key that portula does not bind, such as a capital letter or punctuation,
@@ -1048,11 +1049,11 @@ parts of it as commands, so portula never starts a host that way:
 - Automatic host selection skips such a host, also with `--force`, and gives the
   reason under `hosts` or in the error.
 
-`agr` may be a batch file, because its arguments are fixed; what such a file can run from
-the current folder is tracked in [#88](https://github.com/xu-hao/portula/issues/88). `[coord].quota_cmd` may be
-one unless its path or an argument holds a character that `cmd.exe` acts on. This has
-been tested with an injected Windows lookup, not on a Windows host. See
-[host programs and batch files](mux-backend.md#host-programs-and-batch-files).
+Windows allows a batch `agr` or custom `[coord].quota_cmd` when its path and
+arguments pass the checks for characters interpreted by `cmd.exe`. Each invocation
+runs in a fresh, initially empty, user-only directory under `portula-quota` in
+Local AppData. If portula cannot prepare and verify that directory, the command
+does not run. See the [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows).
 
 ### Conversations
 
@@ -1111,7 +1112,9 @@ or implicit host selection runs, `portula` invokes `[coord].quota_cmd` (or
 `agroute-usage-snapshot-v1`. For `--auto` and `--check` the command runs in the
 baton's start folder, so the answer does not depend on where you run portula; if that
 folder is gone, and when `portula coord` chooses a host for a new baton, it runs in the
-current folder:
+current folder. On Windows, a batch quota command always uses the private scratch
+directory described under [hosts on Windows](#hosts-on-windows). Use absolute
+paths for project files because relative paths resolve inside that empty directory.
 
 - **agroute's host limit decides** when the snapshot has agroute's `quota_limits`. The host
   limit is the cutoff minus the host reserve, for example 95% - 5% = 90% used, or less when

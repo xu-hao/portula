@@ -44,7 +44,9 @@ def rows(header: str):
 def zellij(tmp_path: Path) -> Zellij:
     fake = FakeZellij()
     backend = mux.ZellijBackend(
-        runner=fake, resolver=lambda env: EXE, python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
+        platform="win32", runner=fake, resolver=lambda env: EXE,
+        named_pipe_exists=fake.named_pipes.__contains__,
+        python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
     )
     return Zellij(fake, backend, tmp_path / "state", {})
 
@@ -146,6 +148,7 @@ def test_version_gate(zellij: Zellij, row: list[str]) -> None:
 
 
 @rows("Baton")
+@pytest.mark.skipif(sys.platform == "win32", reason="the report hashes canonical POSIX paths in this table")
 def test_session_names(row: list[str]) -> None:
     assert mux.zellij_session_name(Path(row[1]), row[0]) == row[2]
 

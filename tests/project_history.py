@@ -9,6 +9,7 @@ only the labels tell the projects apart until :func:`correct` tags them through 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
@@ -93,7 +94,7 @@ def write_history(store: BatonStore, start_dir: Path) -> None:
         add(f"codex:stray-review-{index}", "baton:portfolio", "reviewer", "one-off review", "done",
             START + timedelta(days=40, hours=index), START + timedelta(days=40, hours=index + 1))
 
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         conn.executemany(
             "INSERT INTO org_nodes (node_id, parent_node_id, baton, role, host, label, status, "
             "source, created_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -101,7 +102,7 @@ def write_history(store: BatonStore, start_dir: Path) -> None:
         )
         # The previous release has no such table.
         conn.execute("DROP TABLE IF EXISTS org_outcomes")
-    conn.close()
+        conn.commit()
 
 
 def correct(org: Callable[[Sequence[str]], object]) -> None:

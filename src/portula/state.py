@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ from typing import TypeVar
 
 from . import win32
 from .files import atomic_write, refuse_symlink
+from .process import find_executable
 from .validation import PortulaError
 
 if not win32.is_windows():
@@ -122,15 +124,21 @@ def git_path(root: Path, option: str, *, env: Mapping[str, str] | None = None) -
 
     Raise ``PortulaError`` if Git cannot be run or refuses the repository.
     """
+    git_env = {**(os.environ if env is None else env), "LC_ALL": "C"}
+    git = "git"
+    if win32.is_windows():
+        found = find_executable("git.exe", path=git_env.get("PATH", ""), platform="win32")
+        if found is None:
+            raise PortulaError("state: git.exe was not found on PATH")
+        git = ntpath.abspath(found)
     try:
-        # Windows completes a bare name with .exe only, so *root* never reaches a git.cmd shim.
         result = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(root), "rev-parse", option],
+            [git, "--no-optional-locks", "-C", str(root), "rev-parse", option],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
-            env={**(os.environ if env is None else env), "LC_ALL": "C"},
+            env=git_env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PortulaError(f"state: cannot run git in {root}: {exc}") from exc

@@ -1093,6 +1093,7 @@ def main(
                 )
                 if tmux_target.session != args.mux_session:
                     raise PortulaError("_coord-run: zellij session does not match the state root")
+                mux.ZELLIJ_BACKEND.record_pane_identity(tmux_target, env_map)
             elif args.tmux_socket is not None and args.tmux_session is not None:
                 tmux_target = TMUX_BACKEND.resolve_target(
                     state_root=config.roots.state_root,

@@ -6,6 +6,7 @@ command runner, and clock are injected, and Win32 locking goes through ``Win32Op
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from contextlib import closing
 import functools
 import io
 import json
@@ -64,6 +65,8 @@ class FakeZellij:
     never_ready: bool = False
     kill_leaves_exited: bool = False
     kill_ignored: bool = False
+    hidden_sessions: set[str] = field(default_factory=set)
+    named_pipes: set[str] = field(default_factory=set)
     attach_status: int = 0
     portula_status: dict[str, int] = field(default_factory=lambda: {"tui": 0, "org": 0})
     now: float = 0.0
@@ -109,12 +112,11 @@ class FakeZellij:
         if command == ["--version"]:
             return done(out=self.version + "\n")
         if command[0] == "list-sessions":
-            if not self.sessions:
-                return done(1, err="No active zellij sessions found.\n")
-            return done(out="".join(
+            listing = "".join(
                 f"{name} [Created 1s ago]{' (EXITED - attach to resurrect)' if row['exited'] else ''}\n"
-                for name, row in self.sessions.items()
-            ))
+                for name, row in self.sessions.items() if name not in self.hidden_sessions
+            )
+            return done(out=listing) if listing else done(1, err="No active zellij sessions found.\n")
         if command[0] == "attach" and "--create-background" in command:
             layout = Path(call.option("--layout")).read_text(encoding="utf-8")
             config = Path(call.option("--config")).read_text(encoding="utf-8")
@@ -221,6 +223,7 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
         platform="win32", runner=fake, resolver=lambda env: EXE,
         python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
     )
+    backend._named_pipe_exists = fake.named_pipes.__contains__
     bin_dir = tmp_path / "zellij-bin"
     for command in ("agr", "howhard", "codex", "claude", "agy"):
         write_executable(bin_dir / command, "")
@@ -232,12 +235,21 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
         "ZELLIJ": "0", "ZELLIJ_SESSION_NAME": "someone-elses", "ZELLIJ_PANE_ID": "7",
         "ZELLIJ_SOCKET_DIR": "/elsewhere", "ZELLIJ_CONFIG_DIR": "/their/config",
     }
+    if sys.platform == "win32":
+        env.update({key: os.environ[key] for key in ("APPDATA", "LOCALAPPDATA", "SYSTEMROOT")})
     # Every coordinator and CLI path in this test now runs as it does on native Windows.
     monkeypatch.setattr(mux, "ZELLIJ_BACKEND", backend)
     monkeypatch.setattr(mux, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(coord, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(tui, "select_mux_backend", lambda platform=None: backend)
     return Zellij(fake, backend, tmp_path / "state", env)
+
+
+@pytest.fixture(autouse=True)
+def windows_mux(request: pytest.FixtureRequest) -> None:
+    """Use the fake native multiplexer in CLI tests that only need a live baton."""
+    if sys.platform == "win32":
+        request.getfixturevalue("zellij")
 
 
 def cli(zellij: Zellij, *argv: str, cwd: Path, stdin: str = "") -> tuple[int, str, str]:
@@ -258,17 +270,40 @@ def test_native_windows_selects_zellij_and_every_other_platform_tmux() -> None:
     assert isinstance(select_mux_backend("win32"), ZellijBackend)
     for platform in ("linux", "darwin", "cygwin", "msys"):
         assert isinstance(select_mux_backend(platform), TmuxBackend)
-    assert isinstance(select_mux_backend(), TmuxBackend)  # these tests run on POSIX
+    expected = ZellijBackend if sys.platform == "win32" else TmuxBackend
+    assert isinstance(select_mux_backend(), expected)
     backend: MuxBackend[ZellijTarget] = ZellijBackend()
     assert (backend.name, TmuxBackend().name) == ("zellij", "tmux")
     assert TmuxBackend.list is TmuxBackend.list_states
 
 
+def test_explicit_windows_selection_formats_powershell_attach_on_linux(tmp_path: Path) -> None:
+    backend = select_mux_backend("win32")
+    target = ZellijTarget("ops", EXE, tmp_path / "state", "portula-ops")
+    command = backend.attach_command(target)
+    assert command.startswith("$env:ZELLIJ = $null; ")
+    assert f"& '{EXE}'" in command and command.endswith("'attach' 'portula-ops'")
+
+
+def test_explicit_windows_selection_looks_up_native_exe_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = select_mux_backend("win32")
+    monkeypatch.setattr(backend, "_runner", FakeZellij())
+    files = {r"C:\Shims\zellij.cmd", EXE}
+    monkeypatch.setattr(process.os.path, "isfile", files.__contains__)
+    target = backend.resolve_target(
+        state_root=tmp_path / "state", name="ops", env={"PATH": r"C:\Shims;C:\Tools"}, action="coord"
+    )
+    assert target.executable == EXE
+
+
 def test_windows_never_falls_back_to_a_tmux_or_a_script_on_path(tmp_path: Path) -> None:
     """A real PATH lookup: tmux, a .cmd shim, and a POSIX script are not ``zellij.exe``."""
     bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
     for name in ("tmux", "zellij", "zellij.cmd"):
-        write_executable(bin_dir / name, "")
+        (bin_dir / name).write_text("#!/bin/sh\n", encoding="ascii")
     backend = ZellijBackend(platform="win32", runner=FakeZellij())
     with pytest.raises(PortulaError, match=r"coord: zellij\.exe >= 0\.44\.0 is required but was not found on PATH"):
         backend.resolve_target(
@@ -357,7 +392,12 @@ def test_the_start_command_gets_no_pipes_and_returns_while_its_server_lives(tmp_
     assert elapsed < 20
     assert proc.returncode == 3 and proc.stdout == ""
     assert "to stdout" in proc.stderr and "server said no" in proc.stderr
-    assert list(output_dir.iterdir()) == []  # the output file is removed
+    if sys.platform == "win32":
+        # Windows can keep the file while the background server holds the handle.
+        # Its eventual removal by ZellijBackend.stop() has its own test below.
+        assert all(path.match(".start.*.log") for path in output_dir.iterdir())
+    else:
+        assert list(output_dir.iterdir()) == []
 
 
 def test_the_start_command_is_given_the_null_device_and_one_file(
@@ -436,9 +476,9 @@ def test_windows_never_runs_a_host_or_agr_from_the_repository(tmp_path: Path, mo
         )
     assert not (tmp_path / "state").exists()
 
-    # POSIX keeps its own lookup, which never searched the current folder.
-    assert process.find_executable("claude.cmd", path=str(tmp_path / "none"), platform="linux") is None
-    assert process.find_executable("sh", path=os.environ["PATH"]) == __import__("shutil").which("sh")
+    if sys.platform != "win32":
+        assert process.find_executable("claude.cmd", path=str(tmp_path / "none"), platform="linux") is None
+        assert process.find_executable("sh", path=os.environ["PATH"]) == __import__("shutil").which("sh")
 
 
 # ---------------------------------------------------------------------------
@@ -506,7 +546,7 @@ def test_layout_runs_the_coordinator_under_a_tab_bar_with_windows_paths_escaped(
     assert 'plugin location="zellij:tab-bar"' in layout
     assert (
         f'pane command="C:\\\\Python\\\\python.exe" name="portula-coord:{target.session}" '
-        'cwd="/work dir" focus=true close_on_exit=true {'
+        + f'cwd={mux._kdl(str(Path("/work dir")))} focus=true close_on_exit=true {{'
     ) in layout
     assert 'args "-m" "portula" "say \\"hi\\"" "C:\\\\Users\\\\A B\\\\repo"' in layout
     assert "floating" not in layout
@@ -703,7 +743,7 @@ def test_the_printed_attach_command_is_one_powershell_line(zellij: Zellij) -> No
     command = zellij.backend.attach_command(target)
     assert command == (
         "$env:ZELLIJ = $null; $env:ZELLIJ_SESSION_NAME = $null; $env:ZELLIJ_PANE_ID = $null; "
-        "$env:ZELLIJ_CONFIG_DIR = $null; $env:ZELLIJ_CONFIG_FILE = $null; "
+        "$env:ZELLIJ_CONFIG_DIR = $null; $env:ZELLIJ_CONFIG_FILE = $null; $env:ZELLIJ_SESSION_ID = $null; "
         f"$env:ZELLIJ_SOCKET_DIR = '{target.socket_dir}'; "
         r"& 'C:\Program Files\It''s\zellij.exe' "
         f"'--config-dir' '{target.config_dir}' '--config' '{target.config_path}' "
@@ -772,14 +812,14 @@ def test_stop_confirms_the_exit_and_deletes_a_saved_entry(zellij: Zellij) -> Non
     assert target.launch_path.is_file()  # still its session: the files stay
 
 
-def test_a_stop_from_inside_the_pane_removes_its_files_before_the_kill_ends_it(zellij: Zellij) -> None:
+def test_a_stop_from_inside_the_pane_retains_ownership_until_confirmed(zellij: Zellij) -> None:
     """``kill-session`` ends the process that asked, so nothing after it would run."""
     target = zellij.start()
     inside = {**zellij.env, "ZELLIJ_SESSION_NAME": target.session}
     seen: list[bool] = []
     zellij.fake.on_kill = lambda: seen.append(target.config_dir.exists())
     assert zellij.backend.stop(target, env=inside) is True
-    assert seen == [False] and zellij.fake.sessions == {}
+    assert seen == [True] and zellij.fake.sessions == {}
 
     # From outside, the files go only after the session is confirmed gone.
     target = zellij.start()
@@ -832,6 +872,7 @@ def test_a_prompt_or_path_that_names_the_org_pane_leaves_a_healthy_session_alive
     assert zellij.fake.commands("kill-session") == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the literal colon in this repository name is invalid on Windows")
 def test_coord_starts_in_a_repository_whose_path_names_the_org_pane(zellij: Zellij, tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "_org-pane" / "portula-org:repo")
     prompt = f"portula-org:{zellij.target().session} _org-pane"
@@ -1130,6 +1171,7 @@ class FakeLocks:
             security=lambda path: win32.SecurityInfo(sid, (win32.Ace(sid, 0x1F01FF),)),
             mkdir=lambda path: path.mkdir(), create_file=lambda path: path.open("x+b"),
             open_lock=self.open_lock, close=self.close, lock=self.lock, unlock=self.unlock,
+            named_pipe_exists=lambda name: False,
             monotonic=lambda: self.now, sleep=self.sleep,
         )
 
@@ -1191,6 +1233,7 @@ def test_the_session_start_lock_is_an_exclusive_lockfileex_on_windows(tmp_path: 
             raise AssertionError("a junction was locked")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX tmux backend or its flock lock")
 def test_the_session_start_lock_stays_flock_on_posix(tmp_path: Path) -> None:
     with coord._session_start_lock(tmp_path, "ops"):
         with pytest.raises(PortulaError, match="timed out after 0.1s waiting for the session-start lock"):
@@ -1222,7 +1265,7 @@ def test_a_store_from_before_zellij_gains_the_launch_mode_without_losing_a_row(t
         return conn.execute("SELECT sql FROM sqlite_master WHERE name = 'coordinator_baton'").fetchone()[0]
 
     # Put the table back as the release before this one created it, with a damaged row in it.
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         current = baton_sql(conn)
         assert "'tmux', 'zellij', 'agy-ls', 'codex-queue'" in current
         conn.execute("ALTER TABLE coordinator_baton RENAME TO moved")
@@ -1245,10 +1288,10 @@ def test_a_store_from_before_zellij_gains_the_launch_mode_without_losing_a_row(t
 
     # Reading changes nothing; the first write widens the constraint and keeps every row.
     assert store.get_baton("ops")["launch_mode"] == "tmux"
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert old_check in baton_sql(conn) and tables(conn) == before
     store.start_baton(name="win", host="codex", start_dir=repo, launch_mode="zellij")
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert baton_sql(conn) == current
         after = tables(conn)
         assert "moved" not in after and "coordinator_baton_modes" not in after
@@ -1270,7 +1313,7 @@ def test_a_failed_first_write_leaves_the_older_table_as_it_was(tmp_path: Path) -
     repo = init_git_repo(tmp_path / "repo")
     store = BatonStore(load_config(start_dir=repo, state_dir=tmp_path / "state").roots)
     store.start_baton(name="ops", host="codex", start_dir=repo)
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         current = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'coordinator_baton'").fetchone()[0]
         conn.execute("ALTER TABLE coordinator_baton RENAME TO moved")
         conn.execute(current.replace("'tmux', 'zellij', ", "'tmux', "))
@@ -1282,7 +1325,7 @@ def test_a_failed_first_write_leaves_the_older_table_as_it_was(tmp_path: Path) -
         store.start_baton(name="bad", host="codex", start_dir=repo, launch_mode="screen")
     with pytest.raises(PortulaError):
         store.handoff_baton(name="none", to_host="codex", launch_mode="zellij", trigger="manual")
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall() == before
 
 
@@ -1344,8 +1387,230 @@ async def test_the_batons_table_shows_zellij_sessions(zellij: Zellij, tmp_path: 
         assert test_tui.column(app, "batons", "ZELLIJ") == ["—", "—", "—"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX tmux backend or its flock lock")
 def test_posix_views_and_results_keep_their_tmux_names() -> None:
     assert [label for label, _, _ in tui._baton_columns()][6] == "TMUX"
     assert tui._baton_columns() is tui._BATON_COLUMNS
     assert coord.pane_owned_env("tmux") == coord.pane_owned_env(None) == coord._PANE_OWNED_ENV
     assert sys.platform != "win32" and select_mux_backend().name == "tmux"
+
+
+def test_exit_serializes_replacement(zellij: Zellij, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(coord, "SESSION_START_LOCK_TIMEOUT", 0)
+    replacement = ["coord", "--force-new", "--name", "ops", "--host", "codex", "--no-attach"]
+    attempts = []
+
+    def replace_before_kill():
+        zellij.fake.on_kill = None
+        attempts.append(cli(zellij, *replacement, cwd=repo))
+
+    zellij.fake.on_kill = replace_before_kill
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=repo)
+    assert code == 0, err
+    assert attempts[0][0] == 1 and "session-start lock" in attempts[0][2]
+    assert cli(zellij, *replacement, cwd=repo)[0] == 0
+    assert target.session in zellij.fake.sessions
+
+
+def test_exit_stops_a_session_released_after_handoff(
+    zellij: Zellij, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    repo = tmp_path / "repo"
+    zellij.keep_open = True
+    assert zellij.press_org_key(target)[0] == 0
+    assert len(zellij.org_panes(target)) == 1
+
+    def release_after_handoff(*args, **kwargs):
+        code, out, err = cli(zellij, "handoff", "--name", "ops", "--to", "claude", "--force", "--json", cwd=repo)
+        assert code == 0, err
+        assert json.loads(out)["baton"]["generation"] == 2
+        code, out, err = cli(zellij, "handoff", "--name", "ops", "--release", "--json", cwd=repo)
+        assert code == 0, err
+        assert json.loads(out)["baton"]["status"] == "released"
+        return SELF_EXIT, 60.0
+
+    monkeypatch.setattr(coord, "_run_host", release_after_handoff)
+    code, out, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, "--json", cwd=repo)
+    assert code == 0, err
+    assert json.loads(out)["exited_reason"] == "released"
+    assert len(zellij.fake.commands("kill-session")) == 1
+    assert target.session not in zellij.fake.sessions
+    assert not target.launch_path.exists()
+
+
+def test_failed_listing_keeps_launch_record(zellij: Zellij, tmp_path: Path) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = lambda: zellij.fake.failing.add("list-sessions")
+    code, _, err = cli(zellij, "coord", "--force-new", "--name", "ops", "--host", "codex",
+                       "--no-attach", cwd=tmp_path / "repo")
+    assert code == 1 and "list-sessions refused" in err
+    assert target.session in zellij.fake.sessions and target.launch_path.is_file()
+
+
+@pytest.mark.parametrize("hide_after_kill", [False, True], ids=["initial-probe", "confirmation"])
+def test_omitted_session_with_a_marker_blocks_replacement(
+    zellij: Zellij, tmp_path: Path, hide_after_kill: bool
+) -> None:
+    store, _, target = coordinator(zellij, tmp_path)
+    marker = target.socket_dir / "contract_version_1" / target.session
+    marker.parent.mkdir()
+    marker.write_text("1234", encoding="ascii")
+    record = target.launch_path.read_bytes()
+
+    def hide_session():
+        zellij.fake.hidden_sessions.add(target.session)
+
+    if hide_after_kill:
+        zellij.fake.kill_ignored = True
+        zellij.fake.on_kill = hide_session
+    else:
+        hide_session()
+
+    args = ("coord", "--force-new", "--name", "ops", "--host", "claude", "--no-attach")
+    repo = tmp_path / "repo"
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 1, err
+    assert "not listed" in err and str(marker) in err
+    assert len(zellij.fake.commands("kill-session")) == int(hide_after_kill)
+    assert len(zellij.fake.commands("attach", "--create-background")) == 1
+    assert store.get_baton("ops")["generation"] == 1
+    assert target.session in zellij.fake.sessions and target.launch_path.read_bytes() == record
+
+    zellij.fake.hidden_sessions.clear()
+    zellij.fake.kill_ignored = False
+    zellij.fake.on_kill = marker.unlink
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 0, err
+    assert store.get_baton("ops")["generation"] == 2
+
+
+def test_host_exit_reports_failed_zellij_stop(zellij: Zellij, tmp_path: Path) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    repo = tmp_path / "repo"
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = lambda: zellij.fake.failing.add("list-sessions")
+
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=repo)
+    assert code == 1, err
+    assert "portula: zellij list-sessions failed (exit 1): list-sessions refused\n" in err
+    assert target.session in zellij.fake.sessions and target.launch_path.is_file()
+
+    zellij.fake.failing.clear()
+    zellij.fake.kill_ignored = False
+    zellij.fake.on_kill = None
+    code, _, err = cli(zellij, "coord", "--force-new", "--name", "ops", "--host", "codex",
+                       "--no-attach", cwd=repo)
+    assert code == 0, err
+
+
+def test_host_exit_keeps_record_when_listing_removes_marker_of_live_pipe(zellij: Zellij, tmp_path: Path) -> None:
+    store, _, target = coordinator(zellij, tmp_path)
+    marker = target.socket_path
+    marker.parent.mkdir()
+    marker.write_text("1234", encoding="ascii")
+    record = target.launch_path.read_bytes()
+    pipe_name = "\\\\.\\pipe\\" + str(marker)
+    zellij.fake.named_pipes.add(pipe_name)
+
+    def hide_session():
+        marker.unlink()
+        zellij.fake.hidden_sessions.add(target.session)
+
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = hide_session
+    repo = tmp_path / "repo"
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=repo)
+    probe = zellij.backend.probe(target, env=zellij.env)
+    assert (code, probe.state, target.launch_path.exists()) == (1, "unknown", True), err
+    assert "named pipe" in err and not marker.exists()
+
+    args = ("coord", "--force-new", "--name", "ops", "--host", "claude", "--no-attach")
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 1 and "named pipe" in err
+    assert len(zellij.fake.commands("attach", "--create-background")) == 1
+    assert store.get_baton("ops")["generation"] == 1
+    assert target.session in zellij.fake.sessions and target.launch_path.read_bytes() == record
+
+    zellij.fake.named_pipes.remove(pipe_name)
+    del zellij.fake.sessions[target.session]
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 0, err
+    assert store.get_baton("ops")["generation"] == 2
+
+
+def test_long_linux_socket_fails_before_launch(zellij: Zellij, tmp_path: Path) -> None:
+    zellij.backend.platform = "linux"
+    zellij.state_root = tmp_path / ("é" * 60)
+    repo = init_git_repo(tmp_path / "repo")
+    code, _, err = cli(zellij, "coord", "--name", "ops", "--host", "codex", "--no-attach", cwd=repo)
+    assert code == 1 and "107 bytes" in err
+    assert not zellij.fake.commands("attach") and not zellij.fake.sleeps
+
+
+@pytest.mark.parametrize("length", [104, 107, 108, 120])
+def test_linux_socket_boundary(zellij: Zellij, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, length: int) -> None:
+    # Use a relative directory so the number of bytes is independent of the test runner's path.
+    monkeypatch.chdir(tmp_path)
+    zellij.backend.platform = "linux"
+    zellij.state_root = Path("a")
+    target = zellij.target(action="probe")
+    base = len(os.fsencode(target.socket_dir / "contract_version_1" / target.session))
+    zellij.state_root = Path("a" * (1 + length - base))
+    if length <= 107:
+        target = zellij.start()
+        assert zellij.backend.stop(target, env=zellij.env)
+    else:
+        with pytest.raises(PortulaError, match=f"socket path is {length} bytes"):
+            zellij.start()
+        assert not zellij.fake.commands("attach")
+
+
+@pytest.mark.parametrize("suffix", ["", "-reply"])
+def test_id_named_pipe_retains_launch_after_marker_loss(zellij: Zellij, tmp_path: Path, suffix: str) -> None:
+    zellij.fake.version = "zellij 0.46.2"
+    _, _, target = coordinator(zellij, tmp_path)
+    ipc_id = "abc123def456"
+    zellij.env.update(ZELLIJ_SESSION_NAME=target.session, ZELLIJ_SESSION_ID=ipc_id)
+    marker = target.socket_dir / "contract_version_1" / ipc_id
+    marker.parent.mkdir()
+    marker.write_text("1234", encoding="ascii")
+    zellij.fake.named_pipes.add("\\\\.\\pipe\\" + str(marker) + suffix)
+
+    def lose_marker():
+        marker.unlink()
+        zellij.fake.hidden_sessions.add(target.session)
+
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = lose_marker
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=tmp_path / "repo")
+    probe = zellij.backend.probe(target, env=zellij.env)
+    assert (code, probe.state, target.launch_path.exists()) == (1, "unknown", True), err
+    assert json.loads(target.launch_path.read_text())["ipc_name"] == ipc_id
+    assert ipc_id in err
+    zellij.fake.named_pipes.clear()
+    assert zellij.backend.probe(target, env=zellij.env).state == "absent"
+
+
+def test_id_socket_length_uses_detected_version(zellij: Zellij, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    zellij.backend.platform = "linux"
+    zellij.fake.version = "zellij 0.46.2"
+    zellij.state_root = Path("a")
+    suffix = zellij.target(action="probe").socket_dir / "contract_version_1" / "abc123def456"
+    for length in (104, 108):
+        zellij.state_root = Path("a" * (1 + length - len(os.fsencode(suffix))))
+        if length == 104:
+            zellij.start()
+        else:
+            with pytest.raises(PortulaError, match="socket path is 108 bytes"):
+                zellij.start()

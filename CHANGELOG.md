@@ -16,6 +16,31 @@
   says when a configured percentage is not used, and points out a host limit of 100%. Not run
   on Windows (#111).
 
+
+- Windows batch quota commands accept a protected scratch path whose ancestor is
+  owned by the Windows TrustedInstaller service. Other users' ACL grants remain
+  restricted as before (#88).
+
+- Zellij host-exit cleanup shares the start lock with replacements and closes
+  the session after a handoff followed by release. Managed panes report stop
+  failures. A failed listing or an unlisted session with a remaining socket,
+  marker, or Windows named pipe preserves the launch record for retry. On Linux,
+  Zellij starts measure the display-name path for 0.44–0.45 and the 12-byte ID
+  path for supported 0.46 releases against the 107-byte limit. Stops check the
+  recorded IPC name, including the Windows reply pipe, and retain the record
+  when the identity is unknown. Explicit Windows
+  backend selection uses native `.exe` lookup and PowerShell attach commands (#85).
+
+- Add a GitHub-hosted Windows workflow for Python 3.11 and 3.15. It installs the
+  built wheel and checksum-verified Zellij 0.46.2 on Windows Server 2025. The
+  portable suite includes coordinator parser and preflight cases, isolated
+  wheel subprocesses for conversation resume and org audit, and sdist checks
+  for both checkout forms of `CLAUDE.md`. It also checks supervisor self-exit
+  statuses and tmux name and status formatting. Native checks verify the Zellij
+  session disappears after release and exercise state and
+  coordinator behavior with stand-ins. Strict expected failures identify open
+  Windows issues and flag unexpected passes (#100).
+
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned
   `agr exec`, or the host's headless CLI without agroute), so it keeps running when the
@@ -106,8 +131,8 @@
   before the store, baton, or pending prompt changes, and automatic host selection skips
   that host with the reason. A `[coord].quota_cmd` batch file is refused when its path or
   arguments hold characters that `cmd.exe` acts on, and so is a batch-file `agr` with such a
-  path. `portula attach --help` names Zellij too. Tested through an injected Windows
-  lookup, not on a Windows host. Linux and macOS are unchanged (#78).
+  path. `portula attach --help` names Zellij too. Windows CI now exercises the
+  batch host and `agr` refusal cases. Linux and macOS are unchanged (#78).
 
 - Switch hosts automatically on `portula handoff`: the coordinator pane now supervises
   the host as a child process, polls the baton every 0.5 seconds, and once the baton
@@ -125,7 +150,7 @@
   quickstart, CLI reference, and contributor guide: the accepted Zellij versions (0.44.0 or
   newer except 0.46.0), the absence of any tmux, WSL, or foreground fallback, the
   `%LOCALAPPDATA%\portula` and `%APPDATA%\portula\portula.toml` paths, the right-hand
-  org chart, and the known limits. Nothing has been run on a Windows machine yet.
+  org chart, and the known limits.
   `scripts/verify-wheel.py` and `scripts/check-plugins.py` handle the Windows virtual
   environment layout, user folders, native validators, and a `CLAUDE.md` that Git wrote as a
   plain file, and the wheel check now requires every tracked file of the package instead of
@@ -287,6 +312,34 @@
   unchanged.
 
 ### Fixed
+
+- On Windows, resolve `git.exe` through `PATH` before inspecting a repository. Run
+  batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
+  directory under the verified `portula-quota` scratch root in Windows Local AppData.
+  Refuse the batch launch when the scratch path cannot be verified on a fixed local
+  drive outside a checkout or `TEMP` is UNC. Preserve the volume root’s trailing backslash during identity checks. Verify that the drive letter names a volume
+  root and compare the scratch and current folders by filesystem identity so aliases match.
+  Windows workflow checks exercised Git lookup and launch with a repository-local
+  `git.exe` sentinel, and a batch `agr.cmd` with a repository-local program
+  sentinel from a private profile folder with its ACL on the runner. npm
+  installer shims, real hosts, additional profile layouts, substituted drives,
+  and junctions on a real volume remain unverified; macOS was not run (#88).
+
+- Verify the wheel and sdist from exported source trees without `.git`, including
+  overflow check copies. The source inventory scans `src/portula/` for Python
+  package files, records directory symlinks without following them, and reports
+  directory traversal errors. It rejects symlinked package source components
+  before reading package files. In a Git checkout the
+  verifier compares the artifacts with the index (#97).
+
+- `scripts/check` reports when a native plugin validator is absent from `PATH`
+  and still checks the plugin manifests and skill files. It resolves and runs
+  validators from the checkout directory, including when POSIX `PATH` is
+  explicitly empty. The landing gate passes `--require-host-validators` and fails
+  if either `claude` or `agy` is missing. If the docs directory is read-only, the
+  check builds the docs in temporary storage and cleans up afterward. Validator
+  command echoes keep the logical host name on every platform. The gate was
+  tested on Linux only and has not been run on macOS or Windows (#97).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook

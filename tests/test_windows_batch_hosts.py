@@ -10,22 +10,27 @@ from dataclasses import dataclass, field
 import functools
 import io
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 
 import pytest
 
-from portula import coord, process, quota
+from portula import coord, process, quota, state, win32
 from portula.cli import main
 from portula.config import CoordConfig, load_config
 from portula.store import BatonStore
 from portula.validation import PortulaError
 from test_coord_handoff import init_git_repo, make_agent_usage, make_snapshot
+from test_win32_files import FakeWindows, OTHER, PRIVATE
 from test_zellij_backend import Zellij, cli, zellij  # noqa: F401  (a fixture)
 
 PROMPT = 'go on & echo owned | more ^ %PATH% "quoted" <in >out\nsecond line'
 SHIMS, NATIVE = "C:\\Shims", "C:\\Native"
+TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 
 
 @dataclass
@@ -54,14 +59,16 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
     fake = Windows({f"{NATIVE}\\agr.exe", f"{NATIVE}\\howhard.exe", f"{SHIMS}\\claude.cmd", f"{NATIVE}\\codex.exe"})
     real_run, real_popen = subprocess.run, subprocess.Popen
 
+    fixture_dirs = {PureWindowsPath(SHIMS), PureWindowsPath(NATIVE)}
+
     def run(argv, **options):
-        if not str(argv[0]).startswith("C:\\"):
+        if PureWindowsPath(argv[0]).parent not in fixture_dirs:
             return real_run(argv, **options)  # git
         fake.launched.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, json.dumps(fake.usage) if "usage" in argv else "", "")
 
     def popen(argv, *args, **options):  # how the supervisor starts a host
-        if not str(argv[0]).startswith("C:\\"):
+        if PureWindowsPath(argv[0]).parent not in fixture_dirs:
             return real_popen(argv, *args, **options)
         fake.launched.append(list(argv))
         proc = real_popen([sys.executable, "-c", fake.host_code], *args, **options)
@@ -71,11 +78,37 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(win32, "_ops", FakeWindows().ops)
     batch = functools.partial(process.is_batch_file, platform="win32")
     for module in (coord, quota):
         monkeypatch.setattr(module, "find_executable", fake.find)
         monkeypatch.setattr(module, "is_batch_file", batch)
     return fake
+
+
+def test_absolute_git_outside_fixture_reaches_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    git = r"C:\Git\bin\git.exe"
+    forwarded = []
+
+    def git_run(argv, **options):
+        forwarded.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0, ".git\n", "")
+
+    # Install the downstream launcher first so the fixture can forward to it on any OS.
+    monkeypatch.setattr(subprocess, "run", git_run)
+    windows = request.getfixturevalue("windows")
+    monkeypatch.setattr(win32, "is_windows", lambda: True)
+    resolve = process.resolve_win_executable
+    def resolve_git(command, **options):
+        return resolve(command, **{**options, "is_file": {git}.__contains__})
+
+    monkeypatch.setattr(process, "resolve_win_executable", resolve_git)
+    result = state.git_path(tmp_path, "--git-common-dir", env={"PATH": r"C:\Git\bin"})
+    assert forwarded == [git]
+    assert result == tmp_path / ".git"
+    assert windows.launched == []
 
 
 def tree(root: Path) -> dict[str, bytes]:
@@ -372,7 +405,9 @@ def test_a_batch_quota_command_runs_only_with_arguments_cmd_exe_leaves_alone(
         quota.resolve_quota_cmd(CoordConfig(quota_cmd=(str(scripts / "R&D.cmd"),)), env=env)
 
 
-def test_the_quota_probe_follows_the_same_rule(windows: Windows, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_quota_probe_follows_the_same_rule(
+    windows: Windows, batch_scratch, monkeypatch: pytest.MonkeyPatch
+) -> None:
     windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
     probes: list[list[str]] = []
     monkeypatch.setattr(quota, "_run_probe", lambda argv, **_options: probes.append(argv))
@@ -388,6 +423,151 @@ def test_the_quota_probe_follows_the_same_rule(windows: Windows, monkeypatch: py
             assert result["snapshot"] is None and "cmd.exe" in result["refresh"]["detail"]
             assert result["refresh"]["reason"] == "agr_refused"  # found, so not `agr_not_found`
             assert probes == [] and windows.launched == []
+
+
+@pytest.fixture
+def batch_scratch(windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    drive = tmp_path / "drive"
+    local_appdata = drive / "Profile" / "Local"
+    local_appdata.mkdir(parents=True)
+    fake = FakeWindows()
+    fake.folders["LOCALAPPDATA"] = r"C:\Profile\Local"
+    fake.security[drive] = win32.SecurityInfo("S-1-5-32-544", (
+        win32.Ace("S-1-5-18", 0x1F01FF), win32.Ace(OTHER, 0x4), win32.Ace(OTHER, 0x1F01FF, flags=8),
+    ))
+    ops = SimpleNamespace(**vars(fake.ops))
+    ops.drive_type = lambda _root: 3
+    ops.volume_root = lambda _root: str(drive) + os.sep
+    monkeypatch.setattr(win32, "_ops", ops)
+
+    class LocalPath:
+        cwd = staticmethod(Path.cwd)
+
+        def __new__(cls, raw):
+            path = PureWindowsPath(raw)
+            if path.drive == "C:":
+                return drive.joinpath(*path.parts[1:])
+            return Path(raw)
+
+    monkeypatch.setattr(quota, "Path", LocalPath)
+    windows.files.remove(f"{NATIVE}\\agr.exe")
+    windows.files.add(f"{SHIMS}\\agr.cmd")
+    windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
+    return drive, local_appdata, fake
+
+
+@pytest.mark.parametrize("unsafe_parent", [
+    "current folder", "short name", "substituted drive", "foreign writable", "ancestor delete child",
+    "trustedinstaller with foreign write",
+])
+def test_batch_quota_refuses_an_unsafe_scratch_parent(
+    zellij: Zellij, windows: Windows, batch_scratch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsafe_parent: str
+) -> None:
+    drive, parent, fake = batch_scratch
+    _, _, repo = baton_on(zellij, tmp_path, "codex")
+    if unsafe_parent == "current folder":
+        monkeypatch.chdir(parent)
+    elif unsafe_parent == "short name":
+        class ShortName(type(parent)):
+            def __fspath__(self):
+                return os.fspath(parent)
+
+        monkeypatch.setattr(quota.Path, "cwd", staticmethod(lambda: ShortName(drive / "LOCAL~1")))
+    elif unsafe_parent == "substituted drive":
+        monkeypatch.setattr(win32.get_ops(), "volume_root", lambda _root: drive.parent)
+    elif unsafe_parent == "trustedinstaller with foreign write":
+        fake.security[drive] = win32.SecurityInfo(TRUSTED_INSTALLER_SID, (win32.Ace(OTHER, 0x40),))
+    else:
+        candidate, mask = (parent, 0x4) if unsafe_parent == "foreign writable" else (parent.parent, 0x40)
+        fake.security[candidate] = win32.SecurityInfo(PRIVATE.owner, (*PRIVATE.dacl, win32.Ace(OTHER, mask)))
+    monkeypatch.setattr(tempfile, "tempdir", str(parent))
+
+    code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", cwd=repo)
+    assert code == 1, f"handoff accepted {unsafe_parent}"
+    assert "cannot prepare a working directory" in err
+    assert windows.launched == []
+    assert not list(parent.iterdir())
+
+
+def test_batch_quota_accepts_protected_trustedinstaller_volume_root(
+    zellij: Zellij, windows: Windows, batch_scratch, tmp_path: Path
+) -> None:
+    drive, _, fake = batch_scratch
+    # The system volume root has this owner and permits read/traverse and
+    # creation of unrelated root-level directories on the Windows runner.
+    fake.security[drive] = win32.SecurityInfo(
+        TRUSTED_INSTALLER_SID,
+        (win32.Ace("S-1-5-11", 4), win32.Ace("S-1-5-32-545", 0x1200A9),
+         win32.Ace("S-1-5-18", 0x1F01FF)),
+    )
+    _, _, repo = baton_on(zellij, tmp_path, "codex")
+    code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", cwd=repo)
+    assert code == 0, err
+    assert any("usage" in argv for argv in windows.launched)
+
+
+@pytest.mark.parametrize("temp", [r"\\server\share\temp", r"\\?\UNC\server\share\temp"])
+def test_batch_quota_refuses_unc_temp(
+    zellij: Zellij, windows: Windows, batch_scratch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, temp: str
+) -> None:
+    _drive, parent, _fake = batch_scratch
+    # The fake filesystem lets the previous implementation create and verify a directory
+    # even when the simulated Windows TEMP would put it on a share.
+    monkeypatch.setattr(tempfile, "tempdir", str(parent))
+    _, _, repo = baton_on(zellij, tmp_path, "codex")
+    zellij.env["TEMP"] = temp
+    code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", cwd=repo)
+    assert code == 1, "handoff accepted UNC TEMP"
+    assert "UNC" in err
+    assert windows.launched == [], "batch quota launched with UNC TEMP"
+
+
+@pytest.mark.parametrize("operation", ["handoff check", "refresh"])
+def test_batch_quota_launches_away_from_the_start_folder(
+    zellij: Zellij, batch_scratch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    _drive, appdata, _fake = batch_scratch
+    zellij.env["TEMP"] = r"C:\Temp"
+    _store, _config, repo = baton_on(zellij, tmp_path, "codex")
+    (repo / "node.exe").touch()
+    agr = f"{SHIMS}\\agr.cmd"
+    commands = []
+    directories = []
+    empty_at_launch = []
+    real_run, real_popen = subprocess.run, subprocess.Popen
+
+    def observe(argv, cwd):
+        commands.append(argv[2])
+        directories.append(cwd)
+        empty_at_launch.append(cwd.is_dir() and not list(cwd.iterdir()))
+
+    def run(argv, **options):
+        if argv[0] == agr:
+            observe(argv, options["cwd"])
+        return real_run(argv, **options)
+
+    def popen(argv, **options):
+        if argv[0] != agr:
+            return real_popen(argv, **options)
+        observe(argv, options["cwd"])
+        return real_popen([sys.executable, "-c", "pass"], **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    if operation == "handoff check":
+        code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", "--json", cwd=repo)
+        assert code == 0, err
+        assert commands == ["show"]
+    else:
+        result = quota.refresh_usage_snapshot(CoordConfig(), cwd=repo, env=zellij.env)
+        assert result["refresh"]["outcome"] == "refreshed"
+        assert commands == ["show", "probe", "show"]
+    inherited = [command for command, cwd in zip(commands, directories) if cwd == repo]
+    assert not inherited, "batch quota launches inherited the coordinator's start folder"
+    assert all(empty_at_launch)
+    assert all(appdata in directory.parents for directory in directories)
+    assert len(set(directories)) == len(commands)
+    assert all(not directory.exists() for directory in directories)
 
 
 def test_a_host_that_cannot_start_never_takes_over_from_an_exhausted_one() -> None:
@@ -413,7 +593,9 @@ def test_the_documented_prompt_puts_its_ampersand_outside_quotes_for_cmd_exe() -
     assert not outside("fix it & del notes.txt")
 
 
-def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(tmp_path: Path) -> None:
+def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     files = {f"{SHIMS}\\claude.cmd", f"{SHIMS}\\agr.bat", f"{NATIVE}\\claude.exe"}
     find = functools.partial(process.find_executable, platform="win32", is_file=files.__contains__)
     path = f"{SHIMS};{NATIVE}"
@@ -431,4 +613,5 @@ def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(tmp_path: Path
     script = tmp_path / "usage.cmd"
     script.touch()
     command = (str(script), "a&b")
+    monkeypatch.setattr(quota, "is_batch_file", functools.partial(process.is_batch_file, platform="linux"))
     assert quota.resolve_quota_cmd(CoordConfig(quota_cmd=command), env={}) == list(command)

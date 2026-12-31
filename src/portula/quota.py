@@ -1,16 +1,20 @@
 """Refresh and evaluate quota snapshots from agroute or a configured command."""
 
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 import json
 import math
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import shutil
 import signal
 import subprocess
 import tempfile
+import uuid
 
+from . import win32
 from .config import CoordConfig
 from .process import cmd_exe_would_alter, find_executable, is_batch_file
 from .validation import (
@@ -369,6 +373,82 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
     }
 
 
+def _refuse_scratch_checkout(directory: Path, ops: win32.Win32Ops) -> None:
+    try:
+        ops.lstat(directory / ".git")
+    except FileNotFoundError:
+        return
+    raise PortulaError(f"quota: batch scratch cannot use a Git checkout at {directory}")
+
+
+def _directory_identity(directory: str | Path) -> tuple[int, int]:
+    info = os.stat(directory)
+    if not info.st_ino:
+        raise PortulaError(f"quota: cannot verify the filesystem identity of {directory}")
+    return info.st_dev, info.st_ino
+
+
+def _batch_scratch_root(cwd: Path | None, env: Mapping[str, str], ops: win32.Win32Ops) -> Path:
+    # cmd.exe can discard a UNC current directory and start in the Windows directory.
+    if any(key.upper() == "TEMP" and ntpath.normcase(value).startswith("\\\\") for key, value in env.items()):
+        raise PortulaError("quota: TEMP uses a UNC or device path; use a local TEMP for batch commands")
+    raw = ops.known_folder("LOCALAPPDATA") or ""
+    windows_path = PureWindowsPath(raw)
+    if (
+        len(windows_path.drive) != 2 or not windows_path.is_absolute() or len(windows_path.parts) < 2
+        or ".." in windows_path.parts or "\0" in raw
+        or ops.drive_type(windows_path.anchor) != win32.DRIVE_FIXED
+    ):
+        raise PortulaError("quota: Windows Local AppData must be on a fixed local drive for batch commands")
+
+    ancestors = [Path(str(directory)) for directory in (*reversed(windows_path.parents), windows_path)]
+    if ops.volume_root is None or _directory_identity(ancestors[0]) != _directory_identity(
+        ops.volume_root(windows_path.anchor)
+    ):
+        raise PortulaError("quota: the Local AppData drive letter must identify a volume root")
+    parent = ancestors[-1]
+    root = parent / "portula-quota"
+    start_dirs = (Path.cwd(),) if cwd is None else (cwd, Path.cwd())
+    start_ids = {_directory_identity(start) for start in start_dirs}
+    if _directory_identity(parent) in start_ids:
+        raise PortulaError("quota: batch scratch cannot use the current directory")
+    win32.check_scratch_ancestors(ancestors, ops=ops)
+    for directory in ancestors:
+        _refuse_scratch_checkout(directory, ops)
+    try:
+        ops.mkdir(root)
+    except FileExistsError:
+        pass  # Concurrent launches can share a verified root.
+    win32.check_private(root, ops=ops)
+    if _directory_identity(root) in start_ids:
+        raise PortulaError("quota: batch scratch cannot use the current directory")
+    _refuse_scratch_checkout(root, ops)
+    return root
+
+
+@contextmanager
+def _quota_launch(
+    argv: list[str], cwd: Path | None, env: Mapping[str, str]
+) -> Iterator[tuple[list[str], Path | None]]:
+    """Give each Windows batch command an initially empty private working directory."""
+    if not is_batch_file(argv[0]):
+        yield argv, cwd
+        return
+
+    command = _refuse_altered_arguments([ntpath.abspath(argv[0]), *argv[1:]])
+    with ExitStack() as stack:
+        try:
+            ops = win32.get_ops()
+            root = _batch_scratch_root(cwd, env, ops)
+            working_dir = root / uuid.uuid4().hex
+            ops.mkdir(working_dir)
+            stack.callback(shutil.rmtree, working_dir, ignore_errors=True)
+            win32.check_private(working_dir, ops=ops)
+        except (OSError, PortulaError) as exc:
+            raise PortulaError(f"quota: cannot prepare a working directory for {argv[0]!r}: {exc}") from exc
+        yield command, working_dir
+
+
 def fetch_usage_snapshot(
     coord: CoordConfig,
     *,
@@ -381,17 +461,18 @@ def fetch_usage_snapshot(
     argv = resolve_quota_cmd(coord, config_dir=config_dir, cwd=cwd, env=env)
     run_env = dict(os.environ if env is None else env)
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            env=run_env,
-            # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        with _quota_launch(argv, cwd, run_env) as (command, working_dir):
+            proc = subprocess.run(
+                command,
+                cwd=working_dir,
+                env=run_env,
+                # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired as exc:
         raise PortulaError(f"quota: command {argv[0]!r} timed out after {timeout:g}s") from exc
     except OSError as exc:
@@ -688,14 +769,13 @@ def refresh_usage_snapshot(
             f"quota: already probed within the last {stale_after:g}s",
         )
 
-    # A batch-file agr is as safe here as for a read: resolve_quota_cmd has checked its path,
-    # and these arguments are fixed words too.
-    failure = _run_probe(
-        [agr, *DEFAULT_PROBE_CMD[1:]],
-        cwd=cwd,
-        env=env_map,
-        timeout=float(coord.quota_probe_timeout_seconds),
-    )
+    try:
+        with _quota_launch([agr, *DEFAULT_PROBE_CMD[1:]], cwd, env_map) as (command, working_dir):
+            failure = _run_probe(
+                command, cwd=working_dir, env=env_map, timeout=float(coord.quota_probe_timeout_seconds),
+            )
+    except PortulaError as exc:
+        failure = ("probe_failed", str(exc))
     # Read again even after a failure: agroute keeps what the probe reached before it.
     try:
         snapshot = read(snapshot)
