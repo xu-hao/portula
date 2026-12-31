@@ -1,7 +1,6 @@
 """Behavioral tests for the supervised coordinator loop: fake hosts on PATH, real processes and signals."""
 
 from collections.abc import Iterator
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -10,10 +9,13 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import termios
 import time
 
 import pytest
+
+if sys.platform != "win32":
+    import fcntl
+    import termios
 
 from coordinator_pane import SRC
 from portula import coord, supervise
@@ -117,6 +119,8 @@ class Hosts:
 
 @pytest.fixture
 def hosts(tmp_path: Path) -> Iterator[Hosts]:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX host scripts, signals and process groups in a tmux pane")
     found = Hosts(tmp_path)
     user_config().write_text(
         "[coord]\nhandoff_grace_seconds = 0.2\nhandoff_terminate_seconds = 1\n", encoding="utf-8"
@@ -270,7 +274,7 @@ def _start_loop(hosts: Hosts, **kwargs: object) -> subprocess.Popen[str]:
     )
 
 
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, getattr(signal, "SIGHUP", None)])
 def test_a_signal_that_stops_the_loop_stops_the_host_and_its_children_too(hosts: Hosts, signum: int) -> None:
     hosts.write("agy", "spawn('child.pid', SLEEPER)\n" + STAY)
     hosts.start()
@@ -413,6 +417,7 @@ def test_the_bounds_are_validated_coord_settings(tmp_path: Path) -> None:
             load_config(start_dir=repo, config_path=bad)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX SIGTTIN and SIGCONT")
 def test_a_host_stopped_for_reading_a_keyboard_it_does_not_own_is_not_resumed_in_a_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

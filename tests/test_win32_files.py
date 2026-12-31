@@ -757,6 +757,7 @@ def test_windows_tilde_uses_injected_profile(windows, tmp_path):
     assert state.expand_home(r"~\state", {"USERPROFILE": str(tmp_path)}) == tmp_path / "state"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX O_NOFOLLOW and modes")
 def test_posix_dispatch_never_loads_windows_dlls(tmp_path, monkeypatch):
     monkeypatch.setattr(win32, "is_windows", lambda: False)
     def forbidden():
