@@ -189,7 +189,9 @@ _OLD_COLUMNS = {
 
 def write_store(state_root: Path, version: str, rows: Mapping[str, Iterable[Mapping[str, object]]]) -> Path:
     """Create *state_root* as *version* did, holding *rows* by table name; return its database."""
-    state_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # Inherit the private test DACL on Windows. Python 3.13's mkdir(0o700)
+    # grants Administrators access, which the Windows store refuses.
+    state_root.mkdir(parents=True, mode=0o777 if os.name == "nt" else 0o700, exist_ok=True)
     marker = (
         {"format": "portula-store-v1", "project": "a" * 32} if version == "0.1.0"
         else {"format": "portula-store-v2"}

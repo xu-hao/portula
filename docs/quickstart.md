@@ -42,9 +42,10 @@ creating any state. They never fall back to tmux, WSL, or a foreground coordinat
 is no `--no-mux` option. State is in `%LOCALAPPDATA%\portula`, and your optional
 configuration file is `%APPDATA%\portula\portula.toml`.
 
-The commands and `Ctrl+]` keys below are the same as on Linux. Windows support has not yet
-been run on a Windows machine; see [native Windows](cli.md#native-windows) for what differs
-and the known limits.
+The commands and `Ctrl+]` keys below are the same as on Linux. Windows CI exercises the
+installed wheel and coordinator lifecycle with Zellij 0.46.2 and stand-in hosts.
+See the [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows) for
+the verified scope and remaining checks.
 
 ### Install the plugin
 

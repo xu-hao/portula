@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from coordinator_pane import write_windows_executable
 from portula import quota
 from portula.cli import main as cli_main
 from portula.config import CoordConfig, load_config
@@ -112,7 +113,8 @@ def as_agr_shows(text):
 here = Path(__file__).parent
 args = sys.argv[1:]
 with open(here / "calls.jsonl", "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"argv": args, "cwd": os.getcwd(), "session": os.getsid(0) == os.getpid()}) + "\\n")
+    session = hasattr(os, "getsid") and os.getsid(0) == os.getpid()
+    fh.write(json.dumps({"argv": args, "cwd": os.getcwd(), "session": session}) + "\\n")
 mode = (here / "mode").read_text() if (here / "mode").exists() else "ok"
 if args == ["usage", "show", "--json"]:
     after = here / "show_after_probe.json"
@@ -144,7 +146,10 @@ class FakeAgr:
         folder.mkdir()
         path = folder / "agr"
         path.write_text(f"#!{sys.executable}\n{FAKE_AGR}", encoding="utf-8")
-        path.chmod(0o755)
+        if sys.platform == "win32":
+            write_windows_executable(path)
+        else:
+            path.chmod(0o755)
         self.show(raw_snapshot())
 
     def show(self, payload: object, *, after_probe: object = None) -> None:
@@ -176,8 +181,6 @@ class FakeAgr:
 
 @pytest.fixture
 def agr(tmp_path: Path):
-    if os.name != "posix":
-        pytest.skip("the fake agr is a #! script, and these tests end its process group")
     fake = FakeAgr(tmp_path / "bin")
     try:
         yield fake
@@ -220,7 +223,8 @@ def test_stale_evidence_is_probed_and_the_snapshot_is_read_again(agr: FakeAgr, t
 
     assert agr.commands() == ["show", "probe", "show"]
     assert [call["cwd"] for call in agr.calls()] == [str(start.resolve())] * 3
-    assert agr.calls()[1]["session"] is True  # away from the coordinator's terminal
+    if sys.platform != "win32":
+        assert agr.calls()[1]["session"] is True  # away from the coordinator's terminal
     assert result["refresh"] == {
         "outcome": "refreshed",
         "reason": None,
@@ -331,6 +335,7 @@ def test_a_snapshot_that_cannot_be_reread_leaves_the_one_read_before(agr: FakeAg
 
 
 @pytest.mark.parametrize("mode", ["hang", "stubborn"])
+@pytest.mark.skipif(sys.platform == "win32", reason="tests POSIX process-group cleanup and SIGTERM inheritance")
 def test_a_hanging_probe_and_what_it_started_are_ended_at_the_timeout(agr: FakeAgr, mode: str) -> None:
     agr.mode(mode)
     agr.show(raw_snapshot(claude=agent(age=900)))
@@ -371,7 +376,7 @@ def test_the_probe_runs_the_program_that_the_shared_lookup_finds(
     agr: FakeAgr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # On Windows that lookup never searches the current folder; the probe must not search by itself.
-    found = str(agr.folder / "agr")
+    found = str(agr.folder / ("agr.exe" if sys.platform == "win32" else "agr"))
     monkeypatch.setattr(quota, "find_executable", lambda command, **_: found)
     agr.show(raw_snapshot(claude=agent(age=900)))
 
@@ -385,7 +390,10 @@ def test_a_custom_quota_cmd_is_never_probed(agr: FakeAgr, tmp_path: Path) -> Non
     custom = tmp_path / "custom-quota"
     payload = json.dumps(raw_snapshot(claude=agent(age=900)))
     custom.write_text(f"#!{sys.executable}\nprint({payload!r})\n", encoding="utf-8")
-    custom.chmod(0o755)
+    if sys.platform == "win32":
+        custom = write_windows_executable(custom)
+    else:
+        custom.chmod(0o755)
 
     result = refresh(agr, CoordConfig(quota_cmd=(str(custom),)))
 
@@ -422,6 +430,7 @@ def test_a_snapshot_command_that_fails_is_still_an_error(agr: FakeAgr) -> None:
         refresh(agr)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="redirects stdin to a POSIX pseudo-terminal with openpty")
 def test_the_snapshot_command_never_gets_the_terminal_of_its_caller(agr: FakeAgr, tmp_path: Path) -> None:
     """A supervisor runs it while a host owns the keyboard of the pane, where a read would stop it."""
     seen = tmp_path / "stdin"
@@ -630,7 +639,10 @@ def test_a_custom_quota_cmd_may_still_print_a_passed_reset(agr: FakeAgr, tmp_pat
     custom = tmp_path / "custom-quota"
     payload = json.dumps(raw_snapshot(claude=agent(session_5h=window(100.0, reset_in=-1))))
     custom.write_text(f"#!{sys.executable}\nprint({payload!r})\n", encoding="utf-8")
-    custom.chmod(0o755)
+    if sys.platform == "win32":
+        custom = write_windows_executable(custom)
+    else:
+        custom.chmod(0o755)
 
     result = refresh(agr, CoordConfig(quota_cmd=(str(custom),)))
 
