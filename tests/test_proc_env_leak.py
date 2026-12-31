@@ -517,7 +517,7 @@ def test_shared_pid_native_helper_and_dead_or_done_ancestors_do_not_break_leak_d
     monkeypatch.setattr(process, "_PROC", fake.root)
 
     store = store_for(repo)
-    store.start_baton(
+    baton, _ = store.start_baton(
         name="portfolio",
         host="claude",
         start_dir=repo,
@@ -527,6 +527,7 @@ def test_shared_pid_native_helper_and_dead_or_done_ancestors_do_not_break_leak_d
     )
 
     proj_env = {
+        **build_baton_env_vars(baton, state_root=store.roots.state_root),
         "PORTULA_ROLE": "project-coordinator",
         "PORTULA_PARENT_NODE": "baton:portfolio",
         "PORTULA_PROJECT": "portula",
@@ -1941,7 +1942,7 @@ def test_waiting_ancestor_preserves_leak_repair_after_cli_reconcile(
     monkeypatch.setattr(process, "_PROC", fake.root)
 
     store = store_for(repo)
-    store.start_baton(
+    baton, _ = store.start_baton(
         name="portfolio",
         host="claude",
         start_dir=repo,
@@ -1950,6 +1951,7 @@ def test_waiting_ancestor_preserves_leak_repair_after_cli_reconcile(
         now="2026-12-29T13:10:00Z",
     )
     proj_env = {
+        **build_baton_env_vars(baton, state_root=store.roots.state_root),
         "PORTULA_ROLE": "project-coordinator",
         "PORTULA_PARENT_NODE": "baton:portfolio",
         "PORTULA_PROJECT": "portula",

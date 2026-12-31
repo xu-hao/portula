@@ -276,6 +276,10 @@
 
 ### Fixed
 
+- A detached project coordinator's launch assignment registers one conversation. A helper
+  that inherits the same assignment leaves the project's running or completed status alone.
+  Resumes keep the existing row, and successors get a fresh launch ID (#98).
+
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
   wrapper shell so same-process `/clear` or `/new` conversations are never mistaken for

@@ -13,7 +13,8 @@ Python code starts and supervises nothing here; it records the org chart.
 
 **Objective:** make the number of running project coordinators that stop because the portfolio's
 TUI exited, or because the baton moved, equal to 0, while 0 of them becomes a holder of the
-portfolio's baton. A **TUI** (terminal user interface) is the full-screen chat program of a host:
+portfolio's baton. Each detached launch should also add 0 duplicate coordinator rows when a
+helper copies its environment. A **TUI** (terminal user interface) is the full-screen chat program of a host:
 Codex, Claude Code, or Antigravity. A **project coordinator** is the agent that runs one project
 for the portfolio chat.
 
@@ -30,10 +31,11 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 | A launch that starts nothing is reported only after a wait | About 5 s (50 checks, 0.1 s apart) |
 | Nothing stops a coordinator automatically | 1 explicit command per coordinator |
 | The coordinator is **headless**: no person can answer its prompts | A permission prompt goes unanswered |
+| Registration remembers which conversation first used a launch assignment | A start and a later resume through `detach` retain 2 claims for 1 coordinator row |
 
 **Assumptions:**
 
-1. Linux with util-linux `setsid` and `flock`.
+1. Linux with util-linux `setsid` and `flock`, and a kernel UUID source at `/proc/sys/kernel/random/uuid`.
 2. A TUI ends by exiting, by a terminal hangup, or by signals to its process group or its
    descendants, not by killing everything in its control group.
 3. The launch command runs outside any sandbox that ends its children with the command or cuts off
@@ -41,6 +43,8 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 4. The portfolio and its coordinators run as one user, on one machine, with one portula store.
 5. The host CLI can finish its work headless, with the permissions the owner configured.
 6. Whatever adopts an orphaned process collects it when it exits, as PID 1 normally does.
+7. The launcher passes its environment to the host, and the coordinator's session-start hook
+   runs before a helper opens a separate conversation using the same launch assignment.
 
 ## From one background command to a detached launch
 
@@ -82,7 +86,11 @@ The test that recomputes these 12 outcomes puts a shell in the TUI's place.
 The template's `detach` function starts the host like this:
 
 ```sh
-as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
+as_project setsid -f sh -c '
+  read -r PORTULA_PROJECT_LAUNCH_ID </proc/sys/kernel/random/uuid &&
+  export PORTULA_PROJECT_LAUNCH_ID &&
+  echo "$$" >"$1" && shift && exec "$@"
+' sh "$dir/pid" "$@" \
   </dev/null >>"$dir/launch.log" 2>&1 9>&-
 ```
 
@@ -91,6 +99,7 @@ failure:
 
 | Part | Why it is there | What goes wrong without it |
 | --- | --- | --- |
+| `PORTULA_PROJECT_LAUNCH_ID` | A fresh **UUID**, the launch identifier, lets 2 launches use the same project assignment | The older 4-variable environment gives both launches the same assignment |
 | `sh -c 'echo "$$" >"$1" && shift && exec "$@"'` | The child writes its own PID, then `exec` turns that same process into the host | With `setsid -f` the shell never learns the PID, so there is nothing to watch or stop |
 | `</dev/null` | The coordinator has no one to read from | It keeps the launching command's input and can wait on it |
 | `>>"$dir/launch.log" 2>&1` | Output goes to a file | A host that reads the command's output through a pipe waits for the coordinator to exit: a child that runs 3 s holds the call for 3 s |
@@ -126,6 +135,7 @@ the four registration variables. For a portfolio on Antigravity with baton `ops`
 | `PORTULA_PARENT_NODE` | no | set to `baton:ops` | Places it under the portfolio in the org chart |
 | `PORTULA_PROJECT` | no | set to `retry-headers` | Its project |
 | `PORTULA_LABEL` | no | set to `retry-headers: Keep Retry-After on 429 retries` | What a person reads in the org chart |
+| `PORTULA_PROJECT_LAUNCH_ID` | no | set to a fresh UUID by `detach` | Separates successive launches with the same assignment |
 | `CLAUDE_SESSION_ID` | no | removed | Another conversation's ID |
 | `CODEX_THREAD_ID` | no | removed | The same |
 | `AGY_CONVERSATION_ID` | no | removed | The same |
@@ -146,10 +156,43 @@ refuses a caller whose `PORTULA_ROLE` differs from the baton's role (see
 
 ## Registration, liveness, and replies
 
-The coordinator's `session-start` hook reads the four variables and records
-`<host>:<its session ID>` with role `project-coordinator` under `baton:ops`. The baton still names
-conversation `front-door`, so it still has 1 holder. If no hook runs, the template's
+The coordinator's `session-start` hook reads the four registration variables and the launch ID.
+It records `<host>:<its session ID>` with role `project-coordinator` under `baton:ops`. The baton
+still names conversation `front-door`, so it still has 1 holder. If no hook runs, the template's
 `register_detached` adds the row `project:retry-headers` with the recorded PID.
+
+For an unmanaged `project-coordinator` with an explicit parent, project, and label, the
+**launch key** is the combination of those 3 assignment values and the launch ID. The store
+keeps a **claim**, which maps that key to the first host and conversation to register it.
+SQLite checks and records the claim in the same write transaction as the session and org row.
+With 2 hooks carrying the same key, the first write records 1 claim and 1 coordinator row.
+When the second hook presents a different conversation, it creates 0 rows. The store retains
+the claim after completion and after edits to the org row. A failed registration rolls its
+claim back with the row so a retry can use the key.
+
+Changing the role, parent, or label supplies new delegation information. A full assignment
+with a launch ID keeps those overrides even if the new process descends from a coordinator.
+The hook can still use process lineage to repair a worker row explicitly registered by
+`portula org register` before that worker's host starts.
+
+Resuming the same conversation keeps its recorded org state and binds a fresh launch key to
+it when `detach` is used. A successor with a fresh UUID can register with exactly the same
+assignment as its predecessor. A manual launcher can do the same by setting
+`PORTULA_PROJECT_LAUNCH_ID` to a fresh UUID for each launch and passing it to the host along with
+the four assignment variables.
+
+With the older four-variable environment, the key uses an empty launch ID. When no claim
+exists yet, a stored coordinator conversation with the same parent, project, and label
+supplies the claim. This also works for completed rows. A fresh conversation with the same
+legacy assignment is indistinguishable from a helper carrying its copy, so a manual
+successor needs its own launch ID.
+
+| Hook sequence | Coordinator rows for the project | Active coordinator rows |
+| --- | --- | --- |
+| First launch, then a helper with its launch assignment | 1 | 1 |
+| Coordinator marked completed, then a helper with its launch assignment | 1 | 0 |
+| A second launch resumes the first conversation, then a helper copies the second launch's assignment | 1 | 1 |
+| The first coordinator is completed and a successor starts with a fresh launch ID | 2 | 1 |
 
 Nothing tells the portfolio that a detached process finished. `watch_detached` checks the PID every
 30 s and returns when it is gone; the host runs it as a background task, whose end wakes the chat.
@@ -163,7 +206,8 @@ round choice, not a derived one: a shorter interval notices an exit sooner and c
 process's number to a new one, so it first compares two ages: if the process that has the number
 started more than 5 s after the PID file was written, it is another one and is left alone.
 
-Only the PID says whether a coordinator runs, because an org row stays `active` after a crash. To
+Use the run folder's `pid` file for these liveness checks. The org row stays `active` after a crash,
+and the hook's `pid` may identify the caller or a wrapper that has already exited. To
 send a reply, the portfolio uses `agr send` when the optional agroute is installed, which reaches a
 running worker or resumes a finished one. Otherwise it waits for the process to exit and resumes the
 conversation with the host's own resume option, again through `detach`.
@@ -211,8 +255,9 @@ There is no noise or flake rate to settle: no decision here rests on a measured 
 
 How each assumption can fail:
 
-1. **Not Linux, or no `setsid` or `flock`:** `detach` names the missing program and starts nothing.
-   The skill then uses a native subagent.
+1. **Missing launch prerequisites:** `detach` names a missing program. If the kernel UUID source
+   cannot be read, the launch stops before writing its PID and the launcher reports that nothing started.
+   The skill uses a native subagent on platforms without the Linux launch tools.
 2. **The whole control group is killed:** `setsid` does not leave the **control group**, the set of
    processes that a service manager tracks together, so stopping that service takes the coordinator
    along. A TUI that registers itself as a **subreaper** also gets its orphans back, so a walk of its
@@ -229,6 +274,10 @@ How each assumption can fail:
    coordinator stays a **zombie**, a process that has exited but is still listed. `kill -0` counts it
    as running, so `detach` refuses and `watch_detached` never returns. `ps` shows its state as `Z`;
    remove `$dir/pid` after that look.
+7. **A helper hooks first:** the claim goes to the first registering conversation. It cannot
+   establish which process the launcher intended. A host that drops the launch ID falls back to
+   legacy matching. For pre-upgrade rows that were edited before a claim existed, the old
+   assignment may be unavailable. Existing duplicate rows must be closed explicitly.
 
 Other limits:
 
@@ -247,14 +296,15 @@ Other limits:
 - **Other inherited markers.** The template removes the session variables that portula reads. Hosts
   set further markers in their tool shells, `CLAUDECODE` for one, and how each host treats an
   inherited marker is not tested here.
-- **Stand-in hosts.** The tests run the template with stand-in programs. No real host CLI or agroute
-  launch is part of them.
+- **Stand-in hosts.** The tests run the template with stand-in programs on Linux. The
+  registration checks were run on Linux. Windows and macOS, real host CLIs, and live agroute
+  launches were outside this verification.
 
 ## Checking this report
 
 ```sh
-python -m pytest -q tests/test_detached_launch.py
+python -m pytest -q tests/test_detached_launch.py tests/test_hooks.py
 ```
 
-It runs the skill's template against real processes and recomputes the launch, variable, and org-row
-tables above. It needs Linux.
+These tests run the skill's template against real processes and check the registration outcomes
+through the CLI. The launch tests need Linux.

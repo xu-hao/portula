@@ -161,6 +161,11 @@ CREATE INDEX IF NOT EXISTS idx_org_nodes_project
 CREATE INDEX IF NOT EXISTS idx_org_nodes_fiber_id
     ON org_nodes (fiber_id);
 
+CREATE TABLE IF NOT EXISTS project_coordinator_launches (
+    launch_key TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS org_outcomes (
     node_id     TEXT PRIMARY KEY,
     outcome     TEXT NOT NULL CHECK (outcome IN ('completed', 'stopped', 'paused', 'handed-over')),
@@ -319,6 +324,49 @@ class BatonSnapshot:
             if row["host"] == host and row["session_id"] == session_id:
                 return row
         return None
+
+
+@dataclass(frozen=True)
+class ProjectCoordinatorLaunch:
+    """The assignment passed to one detached launch, including its ID when available."""
+
+    parent_node_id: str
+    project: str
+    label: str
+    launch_id: str | None
+
+
+def _claim_project_launch_in_tx(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str, *, is_coordinator: bool = True
+) -> bool:
+    key = json.dumps([launch.launch_id, launch.parent_node_id, launch.project, launch.label])
+    claimed = conn.execute(
+        "SELECT node_id FROM project_coordinator_launches WHERE launch_key = ?", (key,)
+    ).fetchone()
+    if claimed is not None:
+        return claimed["node_id"] == node_id
+
+    owner = node_id if is_coordinator else None
+    if launch.launch_id is None:
+        # An older portula may already have registered this assignment without a claim.
+        previous = conn.execute(
+            """
+            SELECT node_id FROM org_nodes
+            WHERE project = ? AND parent_node_id = ? AND label = ?
+                AND role = 'project-coordinator' AND session_id IS NOT NULL AND agent_id IS NULL
+            ORDER BY created_at, node_id LIMIT 1
+            """,
+            (launch.project, launch.parent_node_id, launch.label),
+        ).fetchone()
+        if previous is not None:
+            owner = str(previous["node_id"])
+
+    if owner is None:
+        return True  # Process-lineage repair has classified this as a worker.
+    conn.execute(
+        "INSERT INTO project_coordinator_launches (launch_key, node_id) VALUES (?, ?)", (key, owner)
+    )
+    return owner == node_id
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -2138,6 +2186,11 @@ class BatonStore:
                 timestamp=timestamp,
             )
 
+    def claim_resumed_project_launch(self, launch: ProjectCoordinatorLaunch, *, node_id: str) -> None:
+        """Bind a fresh launch of a known conversation without altering its org row."""
+        with self.write_transaction() as conn:
+            _claim_project_launch_in_tx(conn, launch, node_id)
+
     def register_delegated_session(
         self,
         *,
@@ -2166,9 +2219,10 @@ class BatonStore:
         actor_host: str | None = None,
         actor_session_id: str | None = None,
         launch_origin: str | None = None,
+        project_launch: ProjectCoordinatorLaunch | None = None,
         now: str | None = None,
-    ) -> tuple[dict[str, object], dict[str, object]]:
-        """Atomically record a delegated session and its ``org_nodes`` row in one transaction."""
+    ) -> tuple[dict[str, object], dict[str, object]] | None:
+        """Record the session and org row together, unless another session claimed the launch."""
         if clear_label and label is not None:
             raise PortulaError("org: cannot combine label and clear_label")
         norm_host = normalize_host(host)
@@ -2195,6 +2249,10 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
+            if project_launch is not None and not _claim_project_launch_in_tx(
+                conn, project_launch, norm_id, is_coordinator=norm_role == "project-coordinator"
+            ):
+                return None
             session = self._register_session_in_tx(
                 conn,
                 host=norm_host,

@@ -228,6 +228,7 @@ from two calls at once.
 as_project() {
   env -u PORTULA_COORD_MANAGED -u PORTULA_BATON_NAME -u PORTULA_BATON_ROLE \
       -u PORTULA_BATON_GENERATION -u PORTULA_HOST -u PORTULA_SESSION_ID \
+      -u PORTULA_PROJECT_LAUNCH_ID \
       -u CLAUDE_SESSION_ID -u CODEX_THREAD_ID \
       -u AGY_CONVERSATION_ID -u ANTIGRAVITY_CONVERSATION_ID \
       PORTULA_ROLE=project-coordinator \
@@ -253,7 +254,11 @@ detach() (
   fi
   rm -f "$dir/pid" || exit 1
   # 9>&- keeps the lock with this launch: the coordinator does not inherit it.
-  as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
+  as_project setsid -f sh -c '
+    read -r PORTULA_PROJECT_LAUNCH_ID </proc/sys/kernel/random/uuid &&
+    export PORTULA_PROJECT_LAUNCH_ID &&
+    echo "$$" >"$1" && shift && exec "$@"
+  ' sh "$dir/pid" "$@" \
     </dev/null >>"$dir/launch.log" 2>&1 9>&-
   for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done
   echo "detach: nothing started; see $dir/launch.log" >&2

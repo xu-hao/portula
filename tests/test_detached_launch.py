@@ -16,13 +16,14 @@ import stat
 import subprocess
 import sys
 import time
+from uuid import UUID
 
 from markdown_it import MarkdownIt
 import pytest
 
 from portula import process
 from portula.coord import build_baton_env_vars
-from test_hooks import clean_env, repo, start_baton, store_for  # noqa: F401 (repo is a fixture)
+from test_hooks import clean_env, hook, repo, run, start_baton, store_for  # noqa: F401 (repo is a fixture)
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux" or shutil.which("setsid") is None,
@@ -52,7 +53,10 @@ record = {{
 if os.environ.get("FAKE_HOOK"):
     hook = subprocess.run(
         [sys.executable, "-m", "portula", "hook", "session-start", "--host", "claude"],
-        input=json.dumps({{"session_id": "child-1", "cwd": os.getcwd()}}),
+        input=json.dumps({{
+            "session_id": os.environ.get("FAKE_SESSION_ID", "child-1"), "cwd": os.getcwd(),
+            "source": os.environ.get("FAKE_SOURCE", "startup"),
+        }}),
         capture_output=True, text=True, check=True,
     )
     record["hook"] = json.loads(hook.stdout)
@@ -144,7 +148,10 @@ class Portfolio:
 
     def env(self, **extra: str) -> dict[str, str]:
         hosts = {name: f"portfolio-{name.lower()}" for name in HOST_SESSION_VARS}
-        stale = {"PORTULA_PARENT_NODE": "stale", "PORTULA_PROJECT": "stale", "PORTULA_LABEL": "stale"}
+        stale = {
+            "PORTULA_PARENT_NODE": "stale", "PORTULA_PROJECT": "stale", "PORTULA_LABEL": "stale",
+            "PORTULA_PROJECT_LAUNCH_ID": "b119b6c1-5465-40f2-a91e-97756bf01d29",
+        }
         return clean_env(
             **{**hosts, **stale, **self.pane,
                "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC),
@@ -241,6 +248,43 @@ def test_the_session_start_hook_registers_the_detached_coordinator(tmp_path: Pat
     }
     # The portfolio's own conversation is still the only holder of the baton.
     assert store_for(repo).get_baton("ops")["session_id"] == "front-door"
+
+
+def test_a_detached_launch_can_resume_a_coordinator_or_start_a_successor(
+    tmp_path: Path, repo: Path  # noqa: F811
+) -> None:
+    portfolio = Portfolio(tmp_path, repo)
+    first = portfolio.launch(FAKE_HOOK="1")
+
+    assert portfolio.run("stop_detached").returncode == 0
+    wait_gone(first["pid"])
+    portfolio.record_path.unlink()
+    resumed = portfolio.launch(FAKE_HOOK="1", FAKE_SOURCE="resume")
+    assert "role=project-coordinator" in json.dumps(resumed["hook"])
+    for session, record in (("helper-first", first), ("helper-resume", resumed)):
+        assert hook(
+            "session-start", {"thread_id": session, "source": "startup"},
+            cwd=repo, host="codex",
+            **{k: v for k, v in record["env"].items() if k.startswith("PORTULA_")},
+        ) == {}
+
+    assert portfolio.run("stop_detached").returncode == 0
+    wait_gone(resumed["pid"])
+    portfolio.record_path.unlink()
+    state = {"PORTULA_STATE_DIR": portfolio.pane["PORTULA_STATE_DIR"]}
+    code, _, err = run(["org", "done", "claude:child-1", "--outcome", "completed"], cwd=repo, **state)
+    assert code == 0, err
+    successor = portfolio.launch(FAKE_HOOK="1", FAKE_SESSION_ID="child-2")
+    assert "role=project-coordinator" in json.dumps(successor["hook"])
+    assert len({record["env"]["PORTULA_PROJECT_LAUNCH_ID"] for record in (first, resumed, successor)}) == 3
+
+    code, out, err = run(["org", "--all", "--json"], cwd=repo, **state)
+    assert code == 0, err
+    rows = [row for row in json.loads(out)["nodes"] if row["project"] == PROJECT]
+    assert [(row["node_id"], row["role"], row["status"]) for row in rows] == [
+        ("claude:child-1", "project-coordinator", "done"),
+        ("claude:child-2", "project-coordinator", "active"),
+    ]
 
 
 def test_register_detached_adds_the_row_when_no_hook_did(tmp_path: Path, repo: Path) -> None:  # noqa: F811
@@ -533,6 +577,9 @@ def test_report_what_each_variable_of_the_pane_becomes(tmp_path: Path, repo: Pat
             assert name not in env, name
         elif outcome == "kept":
             assert env[name] == pane[name], name
+        elif name == "PORTULA_PROJECT_LAUNCH_ID":
+            assert UUID(env[name]).version == 4
+            assert env[name] != portfolio.env()[name]
         else:
             assert outcome == f"set to {env[name]}", name
 

@@ -129,7 +129,8 @@ another host. On Windows, a host that is still there after the grace window is e
 with every live process below it; the detached process then survives only if the process that
 started it has already ended. When the host leaves by itself, the loop ends nothing below it
 (see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
-`PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
+`PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT`, `PORTULA_LABEL` and a fresh
+`PORTULA_PROJECT_LAUNCH_ID`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
 session.
@@ -1188,6 +1189,10 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     when inherited from an open baton, with `PORTULA_LABEL` as its label and
     `PORTULA_PROJECT` as its project, otherwise inheriting the parent's project). Invalid
     project environment values are ignored so the hook can still record the node.
+    A detached project launch claims its assignment for one conversation. A new conversation
+    carrying an already claimed launch assignment creates no org row, even after the first
+    conversation completes. The launch ID distinguishes a successor with the same assignment.
+    See [registration and the PID caveat](detached-coordinators.md#registration-liveness-and-replies).
     Before registering the session, the hook also walks `/proc/<pid>/stat` parent PIDs
     via `ancestor_pids()` strictly above the current host CLI process (unwrapping any
     hook wrapper shell so a same-process `/clear` or `/new` conversation is never

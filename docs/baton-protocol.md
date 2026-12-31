@@ -126,6 +126,10 @@ exports. The table is for helpers of type `reviewer` below a `project-coordinato
 | `epic-coordinator` | — | `epic-coordinator` |
 | `project-coordinator` | `Epic 3` | `project-coordinator` |
 
+The [detached project launch](detached-coordinators.md#registration-liveness-and-replies)
+records a claim for its assignment. If another CLI session copies that assignment, it adds
+0 coordinator rows even when the first coordinator is already completed.
+
 ## Native helpers of delegated sessions
 
 The goal is to keep every worker reachable from its project during recursive

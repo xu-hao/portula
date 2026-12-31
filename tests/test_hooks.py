@@ -607,9 +607,54 @@ def test_pre_invocation_tells_a_delegated_coordinator_only_its_role(
     assert fire() == {}  # once per change
 
 
-def test_session_start_demotes_passively_inherited_delegated_coordinator_under_proc_ancestor(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def detached_project_env(repo: Path) -> dict[str, str]:
+    state = {"PORTULA_STATE_DIR": str(repo.parent / "state")}
+    code, _, err = run(
+        ["org", "register", "--id", "pf:x", "--role", "portfolio-coordinator", "--host", "claude"],
+        cwd=repo, **state,
+    )
+    assert code == 0, err
+    return {
+        **state,
+        "PORTULA_ROLE": "project-coordinator",
+        "PORTULA_PARENT_NODE": "pf:x",
+        "PORTULA_PROJECT": "alpha",
+        "PORTULA_LABEL": "alpha:goal",
+    }
+
+
+@pytest.mark.parametrize("finish_first", [False, True], ids=["running", "completed"])
+@pytest.mark.parametrize("marked", [False, True], ids=["legacy", "launch-id"])
+def test_inherited_project_launch_does_not_register_second_coordinator(
+    repo: Path, detached_project_env: dict[str, str], finish_first: bool, marked: bool
 ) -> None:
+    launch = detached_project_env
+    if marked:
+        launch = {**launch, "PORTULA_PROJECT_LAUNCH_ID": "b119b6c1-5465-40f2-a91e-97756bf01d29"}
+    state = {"PORTULA_STATE_DIR": launch["PORTULA_STATE_DIR"]}
+    first = "11111111-1111-4111-8111-111111111111"
+    second = "22222222-2222-4222-8222-222222222222"
+    payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(repo)}
+    hook("session-start", {**payload, "session_id": first}, cwd=repo, host="claude", **launch)
+    if finish_first:
+        code, _, err = run(["org", "done", f"claude:{first}", "--outcome", "completed"], cwd=repo, **state)
+        assert code == 0, err
+    hook("session-start", {**payload, "session_id": second}, cwd=repo, host="claude", **launch)
+
+    code, out, err = run(["org", "--all", "--json"], cwd=repo, **state)
+    assert code == 0, err
+    project_nodes = [n for n in json.loads(out)["nodes"] if n["project"] == "alpha"]
+    assert [(n["node_id"], n["role"], n["status"], n["outcome"]) for n in project_nodes] == [
+        (
+            f"claude:{first}", "project-coordinator", "done" if finish_first else "active",
+            "completed" if finish_first else None,
+        ),
+    ]
+
+
+@pytest.fixture
+def delegation_process_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proc = tmp_path / "proc"
     for pid, ppid in ((1, 0), (100, 1), (200, 100), (300, 200)):
         entry = proc / str(pid)
@@ -617,8 +662,39 @@ def test_session_start_demotes_passively_inherited_delegated_coordinator_under_p
         (entry / "stat").write_text(f"{pid} (agent) S {ppid} {pid} {pid} 0\n", encoding="utf-8")
     monkeypatch.setattr(process, "_PROC", proc)
 
-    start_baton(repo, name="portfolio", session_id="holder")
+
+@pytest.mark.usefixtures("delegation_process_tree")
+@pytest.mark.parametrize(
+    ("variable", "value", "field"),
+    [
+        ("PORTULA_ROLE", "leaf-worker", "role"),
+        ("PORTULA_PARENT_NODE", "claude:coordinator", "parent_node_id"),
+        ("PORTULA_LABEL", "alpha: independent task", "label"),
+    ],
+)
+def test_explicit_assignment_can_register_below_a_detached_launch(
+    repo: Path, detached_project_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    variable: str, value: str, field: str,
+) -> None:
+    launch = {**detached_project_env, "PORTULA_PROJECT_LAUNCH_ID": "b119b6c1-5465-40f2-a91e-97756bf01d29"}
+    monkeypatch.setattr(os, "getppid", lambda: 200)
+    hook("session-start", {"session_id": "coordinator", "source": "startup"}, cwd=repo, host="claude", **launch)
+    child = {**launch, variable: value}
+    monkeypatch.setattr(os, "getppid", lambda: 300)
+    hook("session-start", {"thread_id": "worker", "source": "startup"}, cwd=repo, host="codex", **child)
+    code, out, err = run(["org", "--json"], cwd=repo, PORTULA_STATE_DIR=launch["PORTULA_STATE_DIR"])
+    assert code == 0, err
+    nodes = {n["node_id"]: n for n in json.loads(out)["nodes"]}
+    assert nodes["claude:coordinator"]["role"] == "project-coordinator"
+    assert nodes["codex:worker"][field] == value
+
+
+@pytest.mark.usefixtures("delegation_process_tree")
+def test_session_start_demotes_passively_inherited_delegated_coordinator_under_proc_ancestor(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     delegated_env = {
+        **start_baton(repo, name="portfolio", session_id="holder"),
         "PORTULA_ROLE": "project-coordinator",
         "PORTULA_PARENT_NODE": "baton:portfolio",
         "PORTULA_PROJECT": "portula",
