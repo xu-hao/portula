@@ -90,14 +90,16 @@ def wait_gone(pid: int) -> None:
             os.waitpid(pid, os.WNOHANG)
         try:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):  # collected before the open, or before the read
             return True
         return stat.rpartition(")")[2].split()[0] == "Z"
 
     wait_for(gone, f"process {pid} to be gone")
 
 
-def test_wait_gone_accepts_an_unreaped_zombie() -> None:
+@contextlib.contextmanager
+def unreaped_child() -> Iterator[tuple[int, subprocess.Popen]]:
+    """A child that has exited and stays a zombie until its parent, also yielded, reads end of input."""
     parent = subprocess.Popen(
         [sys.executable, "-c", "import subprocess, sys; "
          "child = subprocess.Popen([sys.executable, '-c', 'pass']); "
@@ -110,14 +112,35 @@ def test_wait_gone_accepts_an_unreaped_zombie() -> None:
         stat_path = Path(f"/proc/{pid}/stat")
         wait_for(lambda: stat_path.read_text().rpartition(")")[2].split()[0] == "Z",
                  "child to become a zombie")
-        print(f"child {pid} state Z (unreaped)")
-        wait_gone(pid)
+        yield pid, parent
     finally:
         assert parent.stdin is not None
         parent.stdin.close()
         parent.wait(timeout=10)
         if parent.stdout is not None:
             parent.stdout.close()
+
+
+def test_wait_gone_accepts_an_unreaped_zombie() -> None:
+    with unreaped_child() as (pid, _):
+        print(f"child {pid} state Z (unreaped)")
+        wait_gone(pid)
+
+
+def test_wait_gone_accepts_a_child_reaped_while_it_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    open_path = Path.open
+    with unreaped_child() as (pid, parent):
+        def open_then_reap(path: Path, *args, **kwargs):
+            handle = open_path(path, *args, **kwargs)
+            if path == Path(f"/proc/{pid}/stat") and parent.returncode is None:
+                assert parent.stdin is not None
+                parent.stdin.close()
+                parent.wait(timeout=10)  # collects the child between the open and the read
+            return handle
+
+        monkeypatch.setattr(Path, "open", open_then_reap)
+        wait_gone(pid)
+        assert parent.returncode == 0, "the child was not reaped during the read"
 
 
 def processes_mentioning(text: str) -> list[int]:
