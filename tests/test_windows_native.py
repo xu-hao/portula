@@ -405,3 +405,17 @@ def test_windows_starts_with_a_socket_path_longer_than_the_unix_limit(native: di
     finally:
         zellij(native, "kill-session", session)
         zellij(native, "delete-session", "--force", session)
+
+
+class UnexpectedStateOwner(AssertionError):
+    """The elevated token assigned a fresh SQLite file to a group."""
+
+
+@pytest.mark.xfail(raises=UnexpectedStateOwner, reason="portula #105: SQLite file gets the elevated token's group owner")
+def test_state_write_with_inherited_token_owner(native: dict) -> None:
+    result = cli(native, "org", "register", "--role", "leaf-worker", "--id", "worker:owner",
+                 "--label", "Windows state owner", "--json", check=False)
+    if result.returncode == 1 and "portula.sqlite3 belongs to another user" in result.stderr:
+        raise UnexpectedStateOwner(result.stderr)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["node"]["node_id"] == "worker:owner"

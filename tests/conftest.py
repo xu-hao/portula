@@ -131,6 +131,15 @@ def path_without_companions(
     )
 
 
+@pytest.fixture
+def tmp_path(tmp_path: Path) -> Path:
+    """Make fixture files inherit a private DACL when the store checks them on Windows."""
+    if sys.platform == "win32":
+        tmp_path.rmdir()
+        win32.make_private_directory(tmp_path)
+    return tmp_path
+
+
 @pytest.fixture(autouse=True)
 def private_home(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch

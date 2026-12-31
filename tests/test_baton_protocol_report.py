@@ -147,10 +147,12 @@ HOSTS = {
 
 def test_every_host_of_the_report_is_checked() -> None:
     assert [row[0] for row in table("Host")] == list(HOSTS)
-    assert (signal.SIGTERM, signal.SIGKILL) == (15, 9)
+    if os.name != "nt":
+        assert (signal.SIGTERM, signal.SIGKILL) == (15, 9)
 
 
 @pytest.mark.parametrize("row", table("Host"), ids=lambda row: row[0])
+@pytest.mark.skipif(os.name == "nt", reason="the documented negative exit statuses are POSIX signals")
 def test_endings(tmp_path: Path, row: list[str]) -> None:
     host, baton, ended, status = row
     run = supervise.run_host(
@@ -162,6 +164,7 @@ def test_endings(tmp_path: Path, row: list[str]) -> None:
     assert [run.ended, str(run.returncode)] == [ended, status]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX signal-group kill path")
 def test_a_host_that_cannot_be_killed_fails_the_loop_after_one_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The limits table gives 10 more seconds: one wait after the kill, never a second round."""
     waits: list[float] = []

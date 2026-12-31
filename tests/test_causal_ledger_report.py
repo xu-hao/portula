@@ -334,6 +334,7 @@ def _parse_anc_pid_desc(desc: str) -> tuple[int, str, bool]:
 
 
 @pytest.mark.parametrize("row", table("Case"), ids=lambda r: r[0])
+@pytest.mark.skipif(os.name == "nt", reason="checks the Linux /proc lineage model")
 def test_proc_lineage_and_env_leak_table(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: list[str]
 ) -> None:

@@ -13,6 +13,8 @@ from markdown_it import MarkdownIt
 import pytest
 import yaml
 
+from coordinator_pane import write_windows_executable
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = {"coordinator-handoff", "portfolio-coordinator"}
@@ -232,7 +234,10 @@ def native_check(tmp_path):
     for host in ("claude", "agy"):
         binary = binaries / host
         binary.write_text(FAKE_CLIENT)
-        binary.chmod(0o755)
+        if sys.platform == "win32":
+            write_windows_executable(binary)
+        else:
+            binary.chmod(0o755)
     log = tmp_path / "native-calls.jsonl"
 
     def run(case, *, without=(), plain_instructions=False):
@@ -553,6 +558,7 @@ def test_sdist_verifier_rejects_any_missing_package_file(tmp_path, missing, veri
 
 
 @pytest.mark.skipif(not (ROOT / ".git").exists(), reason="requires the committed source checkout")
+@pytest.mark.skipif(os.name == "nt", reason="checks POSIX umask and executable modes")
 def test_committed_build_under_private_umask(tmp_path):
     import stat
     import tarfile
@@ -657,10 +663,11 @@ def test_verifier_isolates_the_installed_command_from_the_real_user(tmp_path, mo
     # PureWindowsPath.is_absolute needs a drive, so the Windows branch gets one.
     monkeypatch.setattr(win32, "is_windows", lambda: platform == "win32")
     if platform == "win32":
-        drive = {**env, **{name: "C:" + env[name].replace("/", "\\") for name in ("LOCALAPPDATA", "APPDATA")}}
-        wanted_state = "C:" + str(state_root).replace("/", "\\")
+        prefix = "" if sys.platform == "win32" else "C:"
+        drive = {**env, **{name: prefix + env[name].replace("/", "\\") for name in ("LOCALAPPDATA", "APPDATA")}}
+        wanted_state = prefix + str(state_root).replace("/", "\\")
         assert str(user_directory(drive, "XDG_STATE_HOME", ".local/state")) == wanted_state
-        assert str(user_config_path(drive)).startswith("C:" + str(tmp_path).replace("/", "\\"))
+        assert str(user_config_path(drive)).startswith(prefix + str(tmp_path).replace("/", "\\"))
     else:
         assert user_directory(env, "XDG_STATE_HOME", ".local/state") == state_root
         assert user_config_path(env).is_relative_to(tmp_path)
@@ -756,6 +763,7 @@ def test_source_root_has_no_symlink_component():
     assert list(symlinked_tmpdir.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX shell gate")
 def test_check_executes_every_required_stage(tmp_path):
     python = tmp_path / "python"
     python.write_text(f"#!{sys.executable}\nimport json, os, sys\nwith open(os.environ['CHECK_CALLS'], 'a') as log:\n    log.write(json.dumps(sys.argv[1:]) + '\\n')\n")

@@ -257,6 +257,7 @@ def test_a_codex_that_cannot_be_asked_is_not_launched_and_keeps_the_prompt(codex
     ("case", "expected"),
     [("system", "outside"), ("container", "outside"), ("sandbox", "unknown"), ("unreadable", "unknown")],
 )
+@pytest.mark.skipif(os.name == "nt", reason="requires Linux /proc and its PID namespace")
 def test_no_pane_above_is_certain_only_if_nothing_is_hidden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: str
 ) -> None:
