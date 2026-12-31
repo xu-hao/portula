@@ -19,8 +19,6 @@ jobs:
         python: ['3.11', '3.13']
     env:
       PYTHONUTF8: '1'
-      PORTULA_STATE_DIR: ${{ runner.temp }}\portula-win\state
-      PORTULA_WINDOWS_TEST_ROOT: ${{ runner.temp }}\portula-win
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -30,7 +28,12 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install the wheel and verified Zellij
         id: install
-        run: ./scripts/setup-windows-tests.ps1 -TestRoot $env:PORTULA_WINDOWS_TEST_ROOT
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'portula-win'
+          $env:PORTULA_STATE_DIR = Join-Path $root 'state'
+          ./scripts/setup-windows-tests.ps1 -TestRoot $root
+          "PORTULA_WINDOWS_TEST_ROOT=$root" >> $env:GITHUB_ENV
+          "PORTULA_STATE_DIR=$env:PORTULA_STATE_DIR" >> $env:GITHUB_ENV
       - name: Run the test suite
         run: |
           $root = $env:PORTULA_WINDOWS_TEST_ROOT
