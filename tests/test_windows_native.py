@@ -212,13 +212,13 @@ def test_installed_coordinator_detaches_reattaches_hands_off_and_releases(native
         assert successor["console"]
         assert not process.is_pid_alive(first["exe_pid"])
         assert not process.is_pid_alive(first["child_pid"])
-        assert session in zellij(native, "list-sessions", "--no-formatting").stdout
+        assert session in live_sessions(native)
 
         released = json.loads(cli(native, "handoff", "--name", NAME, "--release", "--json").stdout)
         assert released["baton"]["status"] == "released"
         wait_until(lambda: not process.is_pid_alive(successor["exe_pid"]),
                    "released host still runs")
-        wait_until(lambda: session not in zellij(native, "list-sessions", "--no-formatting").stdout,
+        wait_until(lambda: session not in live_sessions(native),
                    "released session still runs")
         assert not process.is_pid_alive(successor["child_pid"])
     finally:

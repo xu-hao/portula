@@ -152,9 +152,10 @@ def test_every_host_of_the_report_is_checked() -> None:
 
 
 @pytest.mark.parametrize("row", table("Host"), ids=lambda row: row[0])
-@pytest.mark.skipif(os.name == "nt", reason="the documented negative exit statuses are POSIX signals")
 def test_endings(tmp_path: Path, row: list[str]) -> None:
     host, baton, ended, status = row
+    if os.name == "nt" and int(status) < 0:
+        pytest.skip("negative child exit statuses identify POSIX signals")
     run = supervise.run_host(
         [sys.executable, "-c", HOSTS[host]], cwd=tmp_path, env=dict(os.environ),
         should_stop=lambda: {"has left": True, "unchanged": False}[baton],

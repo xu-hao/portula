@@ -8,7 +8,9 @@
   built wheel and checksum-verified Zellij 0.46.2 on Windows Server 2025. The
   portable suite includes coordinator parser and preflight cases, isolated
   wheel subprocesses for conversation resume and org audit, and sdist checks
-  for both checkout forms of `CLAUDE.md`. Native checks exercise state and
+  for both checkout forms of `CLAUDE.md`. It also checks supervisor self-exit
+  statuses and tmux name and status formatting. Native checks verify the Zellij
+  session disappears after release and exercise state and
   coordinator behavior with stand-ins. Strict expected failures identify open
   Windows issues and flag unexpected passes (#100).
 

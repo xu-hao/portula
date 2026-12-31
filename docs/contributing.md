@@ -69,6 +69,11 @@ the pinned Zellij release (0.46.2). In **Run the test suite**, look for
 `test_the_old_workstream_option_is_gone[coord]`, the companion and quota
 preflight cases, and the no-state assertions for read-only commands. Only
 the coordinator cases that need the POSIX tmux fixture carry its skip marker.
+The suite checks tmux session names, socket names and status formatting on Windows.
+It checks all three ordinary supervisor exits and skips the two rows that expect
+negative POSIX signal statuses. In the native lifecycle check, the Zellij listing
+must contain the exact session name before release and omit it after release.
+An unexpected listing error fails the check.
 The managed session-start hooks, conversation-resume loops, and standard-library
 `org events` and `org audit` checks use the wheel venv's isolated interpreter
 (`python -I`). The resume loop uses `-X utf8` so the test can read its status
@@ -119,6 +124,7 @@ is false. In that checkout the sdist must store a regular file containing exactl
 `AGENTS.md`. The suite verifies the expected archive type and rejects wrong
 link targets. Build release archives on Linux to retain executable mode bits.
 
+This change exercised Linux and Windows. macOS verification remains open.
 The Windows jobs leave physical key delivery, desktop rendering and resizing,
 real interactive hosts, file-sync reparse points, live Claude Code and Antigravity
 plugin validators, and the Linux landing gate to separate checks.
