@@ -25,6 +25,8 @@ For bugs, reproduce with a failing behavioral test before changing production co
 
 Run the gate on Linux: the test suite uses POSIX modules and a real tmux server.
 The gate was tested on Linux only and has not been run on macOS or Windows.
+Put Python 3.11 or newer on `PATH`. The gate uses `python` when available and
+falls back to `python3` for every gate step when `python` is absent.
 `tmux` must be on `PATH`. The landing host also needs `claude` and `agy` on `PATH`
 for native plugin validation. The checks validate local files without installing
 the plugin or calling a live agent. Run:
@@ -56,11 +58,12 @@ POSIX `PATH`, it skips both host checks. The local gate configured in `[gate]` i
 and `agc land`. In this mode the plugin check fails and names every missing validator.
 
 For standalone Sphinx and build runs on an overflow pool, put output under `/tmp`,
-for example with `python -m sphinx -E -W --keep-going -b html docs /tmp/docs-html` or
-`python -m build --no-isolation -o /tmp/dist`.
+for example with `python3 -m sphinx -E -W --keep-going -b html docs /tmp/docs-html` or
+`python3 -m build --no-isolation -o /tmp/dist`. Use `python` in these examples if that
+is how your interpreter is installed.
 
-The check runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
-`python scripts/check-plugins.py`, and Sphinx with `-E -W --keep-going -b html`. Sphinx writes
+The check runs pytest with `-q`, builds the distributions, runs `scripts/verify-wheel.py`
+and `scripts/check-plugins.py`, and runs Sphinx with `-E -W --keep-going -b html`. Sphinx writes
 to `docs/_build/html` when the docs directory is writable. With read-only docs on an
 overflow pool, the gate builds in a temporary directory and removes it afterward. Tests drive the
 `portula` CLI with stub hosts, a stub quota command, and a private tmux server per

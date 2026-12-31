@@ -10,6 +10,10 @@
   tracker ancestry and in-flight worker identities; add the work-tree report and CLI
   checks for the nested counts and counterexamples (#132).
 
+- The contributor gate uses `python` when available and falls back to
+  `python3` on hosts that only provide that command. The Bash gate runs on Linux
+  and was tested there only; it has not been run on macOS or Windows (#115).
+
 - Windows batch quota commands accept a protected scratch path whose ancestor is
   owned by the Windows TrustedInstaller service. Other users' ACL grants remain
   restricted as before (#88).
