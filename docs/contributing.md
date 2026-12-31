@@ -38,15 +38,24 @@ agc run --label "portula full check" -- bash scripts/check
 `agc run --label "Check portula" -- bash scripts/check` can run on an overflow pool.
 `.agcoord/overflow.json` and `.agcoord/Dockerfile` declare a Python 3.12 toolchain image
 with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-root user
-`runner`. The wheel and sdist verifier supports source copies without `.git`. The
-plugin check verifies manifest JSON and skill files when a native validator is absent
-and reports which host checks it skipped. It resolves relative `PATH` entries from the
-checkout directory and treats an explicitly empty POSIX `PATH` as the checkout
-directory. It runs the resolved validators from that directory and displays their
-logical host names (`claude` and `agy`), including for Windows executables. The local gate
-configured in `[gate]` in `agcoord.toml` passes `--require-host-validators` to
-`scripts/check` for `agc full` and `agc land`. The flag makes the plugin check fail
-and name any missing validator when `claude` or `agy` is absent.
+`runner`. The wheel and sdist verifier supports source copies without `.git`.
+
+On POSIX, `scripts/check-plugins.py` searches nonempty `PATH` entries in order.
+Relative entries resolve from the checkout root. It skips directories it cannot
+resolve and excludes directories and executable targets inside the checkout tree
+by filesystem identity, including alternate spellings. An empty or unset
+`PATH` supplies no candidates. Before running a POSIX validator, the checker
+removes unresolvable entries such as symlink loops from the launcher's `PATH`
+and preserves the order of the remaining entries. On Windows, relative entries
+such as `bin` resolve from the checkout root. On both platforms the check runs
+validators from the checkout root and displays their logical names (`claude`
+and `agy`).
+
+By default, if a validator is missing, the plugin check verifies manifest JSON
+and skill files and reports which host checks it skipped. With an empty or unset
+POSIX `PATH`, it skips both host checks. The local gate configured in `[gate]` in
+`agcoord.toml` passes `--require-host-validators` to `scripts/check` for `agc full`
+and `agc land`. In this mode the plugin check fails and names every missing validator.
 
 For standalone Sphinx and build runs on an overflow pool, put output under `/tmp`,
 for example with `python3 -m sphinx -E -W --keep-going -b html docs /tmp/docs-html` or
@@ -152,11 +161,13 @@ link targets. The Linux sdist suite requires symlink support and a real `CLAUDE.
 symlink. With `core.symlinks=false`, it exits 1 at `scripts/verify-wheel.py:336`.
 Build release archives on Linux to retain executable mode bits.
 
-Native plugin validation uses `claude.exe` and `agy.exe` on Windows. The check skips
-native validation for a `.cmd` shim because `cmd.exe` would interpret characters in
-the checkout's path.
+The Windows suite uses stand-ins for `claude.exe` and `agy.exe`. It launches the
+plugin check from outside the checkout with `PATH=bin` and verifies that the
+checkout's `bin/claude.exe` runs. It also checks that a `.cmd` shim alone does
+not qualify, since `cmd.exe` would interpret characters in the checkout's path.
+The POSIX lookup and launcher-environment cases run on Linux and skip Windows. The macOS lookup was
+reviewed by inspection and a Linux alias test; it was not run on macOS.
 
-This change exercised Linux and Windows. macOS verification remains open.
 The Windows jobs leave physical key delivery, desktop rendering and resizing,
 real interactive hosts, file-sync reparse points, live Claude Code and Antigravity
 plugin validators, and the Linux landing gate to separate checks.
