@@ -241,7 +241,8 @@ def native_check(tmp_path, request):
     log = tmp_path / "native-calls.jsonl"
 
     def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False,
-            relative_path=None, check_args=None, windows_lookup=False):
+            relative_path=None, check_args=None, windows_lookup=False, path_value=None,
+            script_args=(), checkout_executable=False):
         binaries = tmp_path / "bin" if relative_path is None else package / relative_path
         binaries.mkdir(exist_ok=True)
         (binaries / "python3").symlink_to(sys.executable)
@@ -262,15 +263,20 @@ def native_check(tmp_path, request):
                 write_windows_executable(binary)
             else:
                 binary.chmod(0o755)
+        if checkout_executable:
+            checkout_binary = package / "claude"
+            checkout_binary.write_text("#!/bin/sh\nexit 9\n")
+            checkout_binary.chmod(0o755)
         env = {
             **os.environ,
-            "PATH": str(binaries) if relative_path is None else relative_path,
+            "PATH": (str(binaries) if relative_path is None else relative_path)
+                    if path_value is None else path_value.format(checkout=package, host=binaries),
             "TMPDIR": str(tmp_path),
             "PORTULA_TEST_LOG": str(log),
             "PORTULA_TEST_CASE": case,
         }
         if check_args is None:
-            command = [sys.executable, str(package / "scripts" / "check-plugins.py")]
+            command = [sys.executable, str(package / "scripts" / "check-plugins.py"), *script_args]
         else:
             # Stub the other stages while keeping the shell entry point and plugin stage real.
             (package / "docs").mkdir()
@@ -345,24 +351,36 @@ def test_plugin_check_runs_strict_claude_without_agy(native_check):
     assert calls[0]["args"][-1] == "--strict"
 
 
-def test_plugin_check_resolves_relative_path_from_checkout(native_check):
-    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="bin")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("path_value", ["bin", "", ".", "{checkout}", "/missing:.:/also-missing"])
+def test_plugin_check_ignores_checkout_path_entries(native_check, path_value):
+    result, calls = native_check("claude-exit", hosts=("claude",),
+                                 relative_path="bin" if path_value == "bin" else ".",
+                                 path_value=path_value)
     output = result.stdout + result.stderr
-    assert result.returncode == 1, output
-    assert [call["host"] for call in calls] == ["claude"], output
-    assert "returned non-zero exit status 9" in output
-    assert "Skipped Claude host plugin validation" not in output
+    assert result.returncode == 0, output
+    assert calls == [], output
+    assert skipped_validator("Claude", "claude") in output.splitlines()
     assert skipped_validator("Antigravity", "agy") in output.splitlines()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="empty PATH lookup from the checkout is POSIX-specific")
-def test_plugin_check_resolves_empty_path_from_checkout(native_check):
-    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+@pytest.mark.parametrize("path_value", ["", ".", "{checkout}", "/missing:.:/also-missing"])
+def test_plugin_check_requires_real_host_validators(native_check, path_value):
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path=".",
+                                 path_value=path_value,
+                                 script_args=("--require-host-validators",))
     output = result.stdout + result.stderr
-    assert result.returncode == 1, output
-    assert [call["host"] for call in calls] == ["claude"], output
-    assert "returned non-zero exit status 9" in output
-    assert skipped_validator("Antigravity", "agy") in output.splitlines()
+    assert result.returncode != 0, output
+    assert calls == [], output
+    assert "Missing required host plugin validators on PATH: claude, agy" in output.splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH lookup")
+def test_plugin_check_uses_host_directory_after_current_directory_entry(native_check):
+    result, calls = native_check("success", path_value=".:{host}", checkout_executable=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"]
 
 
 @pytest.mark.parametrize("hosts, missing", [

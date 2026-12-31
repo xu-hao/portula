@@ -1,7 +1,6 @@
 """Read-only native validation of the checkout and an exact disposable payload."""
 
 import argparse
-from contextlib import chdir
 import json
 import os
 from pathlib import Path
@@ -26,15 +25,31 @@ MANIFESTS = (
 
 
 def native_command(name, *, platform=sys.platform, path=None):
-    """Resolve the validator from the current directory and PATH.
+    """Resolve a host validator from absolute PATH directories outside the checkout.
 
     Windows starts only a native ``.exe`` without ``cmd.exe``, which would interpret the
     characters of the checkout's path, so a ``.cmd`` shim does not count there.
     """
     executable = f"{name}.exe" if platform == "win32" else name
-    if platform != "win32" and (os.environ.get("PATH") if path is None else path) == "":
-        # POSIX subprocess lookup treats an empty PATH as a current-directory entry.
-        path = os.curdir
+    if platform != "win32":
+        entries = (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
+        checkout = ROOT.resolve()
+        current = Path.cwd().resolve()
+        for entry in entries:
+            directory = Path(entry)
+            if not directory.is_absolute():
+                continue
+            resolved = directory.resolve()
+            if resolved == current or resolved == checkout or checkout in resolved.parents:
+                continue
+            found = shutil.which(executable, path=entry)
+            if found is None:
+                continue
+            target = Path(found).resolve()
+            if target == checkout or checkout in target.parents or target.parent == current:
+                continue
+            return Path(found).absolute()
+        return None
     found = shutil.which(executable, path=path)
     return Path(found).absolute() if found is not None else None
 
@@ -94,10 +109,8 @@ def main():
     sys.stdout.reconfigure(errors="backslashreplace")
     suffix = ".exe" if sys.platform == "win32" else ""
     hosts = {"claude": "Claude", "agy": "Antigravity"}
-    # Resolve relative PATH entries from the same directory the validators run in.
-    with chdir(ROOT):
-        claude = native_command("claude")
-        agy = native_command("agy")
+    claude = native_command("claude")
+    agy = native_command("agy")
     missing = [name for name, command in (("claude", claude), ("agy", agy)) if command is None]
     if missing:
         if args.require_host_validators:
