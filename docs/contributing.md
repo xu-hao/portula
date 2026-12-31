@@ -71,8 +71,9 @@ preflight cases, and the no-state assertions for read-only commands. Only
 the coordinator cases that need the POSIX tmux fixture carry its skip marker.
 The managed session-start hooks, conversation-resume loops, and standard-library
 `org events` and `org audit` checks use the wheel venv's isolated interpreter
-(`python -I`). Pytest prints a reason for each skip and an issue number
-for each expected failure. A known failure passing is an error because its
+(`python -I`). The resume loop uses `-X utf8` so the test can read its status
+messages over a pipe in isolated mode. Pytest prints a reason for each skip and
+an issue number for each expected failure. A known failure passing is an error because its
 marker is strict. Investigate either kind of unexpected result before independent review.
 `agc land` remains the landing gate and the only way to merge.
 

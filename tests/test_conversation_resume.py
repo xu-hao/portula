@@ -265,11 +265,16 @@ def stub_hosts(tmp_path: Path) -> SimpleNamespace:
 def run_loop(repo: Path, world: SimpleNamespace, *, steps: tuple = (), gone: tuple = (), fail: bool = False) -> subprocess.CompletedProcess:
     """Run one pane loop (portula _coord-run) in a real process, and wait for it."""
     env = {**os.environ, **world.env, "STUB_GONE": json.dumps(list(gone)), "STUB_FAIL": "1" if fail else "0"}
-    python = [sys.executable, "-I"] if sys.platform == "win32" else [sys.executable]
+    python = [sys.executable]
+    encoding = None
+    if sys.platform == "win32":
+        # Isolated mode ignores PYTHONUTF8, so set UTF-8 for the two ends of the pipe.
+        python.extend(("-I", "-X", "utf8"))
+        encoding = "utf-8"
     proc = subprocess.run(
         [*python, "-m", "portula", "_coord-run", "--name", "ops"],
         cwd=repo, env=env, input=json.dumps({"steps": list(steps)}),
-        capture_output=True, text=True, timeout=120, check=False,
+        capture_output=True, text=True, encoding=encoding, timeout=120, check=False,
     )
     assert proc.returncode == 0, proc.stderr
     return proc

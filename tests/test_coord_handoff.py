@@ -62,15 +62,17 @@ def run_cli(
         # A process of its own, as in the tmux pane: portula looks for it above the host's commands.
         if "--name" not in argv:
             argv = [*argv, "--name", "portfolio"]
+        encoding = None
         if sys.platform == "win32":
-            python_flag = "-I"
+            python_flags = ["-I", "-X", "utf8"]
+            encoding = "utf-8"
         else:
-            python_flag = "-P"
+            python_flags = ["-P"]
             clean_env.update(PYTHONPATH=str(SRC), PWD=str(cwd))
         proc = subprocess.run(
-            [sys.executable, python_flag, "-m", "portula", *argv],
+            [sys.executable, *python_flags, "-m", "portula", *argv],
             cwd=cwd, env=clean_env,
-            input=stdin_text, capture_output=True, text=True, timeout=60, check=False,
+            input=stdin_text, capture_output=True, text=True, encoding=encoding, timeout=60, check=False,
         )
         return proc.returncode, proc.stdout, proc.stderr
     code = cli_main(
