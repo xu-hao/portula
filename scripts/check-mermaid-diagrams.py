@@ -9,6 +9,8 @@ It is not a renderer. It enforces the rules the docs depend on:
 - quotes and brackets balance per line.
 Usage: python3 scripts/check-mermaid-diagrams.py FILE.md [FILE.md ...]   (exit 0 when clean)
 """
+import argparse
+from pathlib import Path
 import re
 import sys
 
@@ -215,7 +217,17 @@ def check_file(path):
     return len(blocks), errors, defs
 
 
-def main(paths):
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paths", nargs="+", metavar="REPORT")
+    parser.add_argument("--step", help="Verify a coordinator-count row using both JSON exports.")
+    parser.add_argument("--tracker", type=Path)
+    parser.add_argument("--events", type=Path)
+    args = parser.parse_args(argv)
+    inputs = (args.step, args.tracker, args.events)
+    if any(inputs) and not (all(inputs) and len(args.paths) == 1):
+        parser.error("--step, --tracker and --events require each other and one report")
+    paths = args.paths
     total_blocks, all_errors, all_defs = 0, [], {}
     for path in paths:
         n, errors, defs = check_file(path)
@@ -226,6 +238,23 @@ def main(paths):
     for ident, labels in sorted(all_defs.items()):
         if len(labels) > 1:
             all_errors.append(f"stable ID {ident} conflicts across files: {sorted(labels)}")
+    if args.step:
+        from portula.work_tree import PortulaError, check_ownership
+
+        try:
+            result = check_ownership(args.tracker, args.events)
+        except PortulaError as exc:
+            all_errors.append(str(exc))
+        else:
+            count = len(result["epics"])
+            report = Path(paths[0]).read_text(encoding="utf-8")
+            table = re.search(r"^## Coordinator counts\s*$(.*?)(?=^## |\Z)", report, re.M | re.S)
+            pattern = rf"^\|\s*{re.escape(args.step)}\s*\|[^|]*\|\s*(\d+)\b"
+            counts = re.findall(pattern, table[1], re.M) if table else []
+            if counts != [str(count)]:
+                all_errors.append(f"{args.step}: report counts {counts}, ownership check found {count}")
+            else:
+                print(f"{args.step}: {count} epic coordinators verified")
     print(f"blocks checked: {total_blocks}; stable IDs: {len(all_defs)}; errors: {len(all_errors)}")
     for e in all_errors:
         print("ERROR", e)

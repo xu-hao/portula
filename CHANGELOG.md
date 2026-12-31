@@ -8,7 +8,9 @@
   registration or re-parenting of a leaf-worker or reviewer under an active portfolio.
   Replace the old proportional epic rule with immediate-child ownership that preserves
   tracker ancestry and in-flight worker identities; add the work-tree report and CLI
-  checks for the nested counts and counterexamples (#132).
+  checks for the nested counts and counterexamples. `portula org check-ownership`
+  compares tracker ancestry with an org event export and identifies incorrect
+  dispatch, changed ancestry and lost or relaunched work during a handoff (#132).
 
 - The contributor gate uses `python` when available and falls back to
   `python3` on hosts that only provide that command. The Bash gate runs on Linux

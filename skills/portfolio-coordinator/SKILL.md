@@ -61,8 +61,10 @@ arrives:
 - A standalone ticket (a direct child of the project) never gets an
   `epic-coordinator`. If N has only ticket children, dispatch each directly and
   give each an independent reviewer.
-- A ticket or scope amendment inside an epic goes to that epic's current owner;
-  it is not an independent work unit and does not change the parent's count.
+- Count each separately tracked ticket or epic once under its immediate parent. A
+  scope amendment to an existing ticket stays with its owner and adds zero children.
+  At N2, epic S and ticket A3 give A two children. Start ES for S under EA,
+  and have EA dispatch A3.
 
 The counts are deterministic: one flat epic alone has 0 epic coordinators; that
 epic plus an independent standalone ticket has 1, for the epic only; a second

@@ -350,6 +350,13 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   `raw_agent_type`, `launch_origin`), and `step_wall_seconds`. See
   [How the causal ledger tracks lineage, conformance, and audit residuals](causal-ledger.md)
   for the transition relation, anomaly precedence, and residual formulas.
+- `portula org check-ownership --tracker TRACKER.json --events EVENTS.json [--json]` —
+  check a portfolio's tracker snapshot against a complete `org events --json` export
+  without opening a store. Exit 0 reports the checked ownership, including a visible
+  pending transfer. Exit 1 identifies an inconsistent input or ownership violation.
+  JSON output maps dedicated epic scopes to coordinator IDs in `epics`, active
+  scopes to managing node IDs in `owners`, and blocked workers to destination
+  scopes in `pending`. See the [input format and worked examples](coordinator-work-tree.md#verification-and-limits).
 - `portula org audit [--baton NAME] [--project PROJECT] [--generation N] [--json]` —
   run a strictly read-only supervisory sensory audit without creating a missing store
   or mutating any row (even when detecting dead PIDs). Scope filters `--baton`,

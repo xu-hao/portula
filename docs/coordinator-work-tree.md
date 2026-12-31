@@ -10,6 +10,8 @@ A work unit is a ticket or an epic. Tracker ancestry is preserved: every parent 
 
 **Terms and assumptions.** An *active immediate child* is a ticket or epic whose tracker parent is exactly the current node and whose work is active; descendants do not add to the parent's count. For example, if project P has active child epic A and A has tickets A1 and A2, P has 1 immediate child, not 3. *Ancestry* is the tracker parent/child tree. *Ownership* is the runtime manager relation in the org rows. A *short circuit* assigns a sole epic to its parent coordinator while preserving its tracker parent and in-flight session identities. The rule assumes that the tracker reports the correct type, parent and active status, and that live org rows report the current runtime parent and status. The tracker tree and org event log are separate inputs.
 
+A separately tracked ticket or epic counts once under its immediate parent, while a scope amendment to an existing ticket adds zero work units.
+
 At a parent N, let $C_N$ be its active immediate children and $G_N$ the epic children in $C_N$. If $C_N$ is empty, no epic coordinator is needed. If $C_N$ has one epic child, the existing coordinator carries it and $E_N=0$. If there are two or more children and $G_N$ is nonempty, each epic child gets one epic coordinator, so $E_N=|G_N|$; ticket children stay directly under N's coordinator. If all children are tickets, $E_N=0$. Apply the same count recursively at each parent. For the nested example below, P's children A and B give $E_P=1$, while A's sole child S gives $E_A=0$ until A3 becomes active; then $E_A=1$.
 
 The portfolio boundary is unconditional: a portfolio sends each distinct project to that project's project coordinator. It never sends work straight to a leaf worker or reviewer, and repository identity alone never makes two goals one project.
@@ -173,12 +175,57 @@ The portfolio coordinator hands project work to the project coordinator only. It
 
 ## Verification and limits
 
-The coordinator counts above follow the immediate-child rule and are checked against CLI-produced org rows and the separate tracker ancestry fixture in `tests/test_portfolio_dispatch.py`. The test reads the append-only org event log with `portula org events`; it does not reconstruct tracker ancestry from runtime parentage. Re-parenting checks preserve worker fiber IDs and show one `fiber.fork` per worker before and after the move.
+Export the complete ledger with `portula org events --json > events.json`.
+Run `portula org check-ownership --tracker tracker.json --events events.json --json` at a
+settled dispatch or a documented routing stop. The checker derives the required
+epic owners from the tracker, then replays org events in sequence to recover actual
+parents, roles, statuses and fiber IDs. Explicit bindings connect org node IDs to
+tracker units. This lets two projects in one checkout retain separate owners.
 
-The `portula` runtime records org state; it does not read a project tracker or autonomously choose and launch portfolio coordinators. The portfolio skill is the routing contract. A tracker outage, unavailable route, or exhausted quota must therefore stop the portfolio dispatch and show the error to the owner. The deterministic tests cover the visible pending-move/no-new-row state, but do not start a real host session, run a paid route, or exercise a live quota service. They also do not claim to measure coordination load, latency or throughput.
+The tracker input below describes a project P with a single queued ticket B and one
+project coordinator PC. Its matching ledger needs a live PC under the named portfolio.
+The verdict contains zero epic coordinators and gives PC as the owner for P and B.
 
-The structural checker verifies fenced block syntax, edge labels and separation, the legend, the stable IDs from the supplied diagram source, and consistent labels for IDs across panels. It is not a Mermaid renderer. These diagrams were not rendered in a browser, and no browser rendering is claimed. Windows checks were not run.
+```json
+{
+  "portfolio": "baton:portfolio",
+  "parents": {"P": null, "B": "P"},
+  "kinds": {"P": "project", "B": "ticket"},
+  "active": ["P", "B"],
+  "bindings": {"PC": "P"},
+  "previous_parents": {},
+  "previous_bindings": {},
+  "checkpoint": 0
+}
+```
 
-Run the public CLI checks with `python -m pytest -q tests/test_portfolio_dispatch.py`, and run the document checker with `python scripts/check-mermaid-diagrams.py docs/coordinator-work-tree.md`.
+Include all active project roots and their active ancestors. Bind each dispatched
+worker and independent reviewer to the same ticket. Queued tickets can have no
+sessions yet. For a handoff, save the tracker parent map, org-to-tracker bindings and the ledger's
+`head_seq` before the move. Supply them as `previous_parents`, `previous_bindings` and `checkpoint`
+alongside the current tracker. At N2, the checker compares the pre-move WS1,
+WS2 and WS3 identities with the final rows and checks for replacement forks
+during the move. A transfer blocked by quota keeps the original worker under
+its live coordinator. Its row label records `transfer pending to S (quota exhausted)`,
+where S is the destination tracker scope. Use `(routing unavailable)` for a route
+failure. The verdict lists each pending worker and destination.
 
-The owner has flagged one unresolved policy question: rule b counts ticket children inside one epic as immediate work units. If the owner decides they are part of the epic instead of independent units, the threshold rule needs a new ruling. This report does not decide that question.
+The checker trusts the supplied tracker identities, bindings and checkpoint. A
+missing historical snapshot limits what it can establish about earlier ancestry
+and dispatch. It checks the exported state at the chosen boundary. It cannot
+certify a tracker's accuracy, inspect a running host or launch a replacement.
+A tracker outage, unavailable route or exhausted quota requires the coordinator
+to stop and show the owner the error.
+
+Run `python -m pytest -q tests/test_work_tree.py tests/test_portfolio_dispatch.py`
+to exercise C1–C8, N0–N5 and X1–X8. The fixtures export real org events, with
+modified exports for forbidden parent links that a current writer can refuse.
+The report checker verifies Mermaid structure and stable IDs. To compare a
+count row with a particular export, run
+`python scripts/check-mermaid-diagrams.py docs/coordinator-work-tree.md --step N2 --tracker tracker.json --events events.json`
+with the N2 snapshots. The ten rows are checked against their corresponding
+exports in the test suite.
+
+Windows native and suite jobs passed on Python 3.11 and 3.15 with Zellij 0.46.2
+at the reviewed revision. macOS was not run. Coverage excludes visual browser
+rendering of the Mermaid diagrams and real host or live quota sessions.
