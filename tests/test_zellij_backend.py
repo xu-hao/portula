@@ -220,9 +220,9 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
     fake = FakeZellij()
     backend = ZellijBackend(
         platform="win32", runner=fake, resolver=lambda env: EXE,
-        named_pipe_exists=fake.named_pipes.__contains__,
         python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
     )
+    backend._named_pipe_exists = fake.named_pipes.__contains__
     bin_dir = tmp_path / "zellij-bin"
     for command in ("agr", "howhard", "codex", "claude", "agy"):
         write_executable(bin_dir / command, "")
@@ -726,7 +726,7 @@ def test_the_printed_attach_command_is_one_powershell_line(zellij: Zellij) -> No
     command = zellij.backend.attach_command(target)
     assert command == (
         "$env:ZELLIJ = $null; $env:ZELLIJ_SESSION_NAME = $null; $env:ZELLIJ_PANE_ID = $null; "
-        "$env:ZELLIJ_CONFIG_DIR = $null; $env:ZELLIJ_CONFIG_FILE = $null; "
+        "$env:ZELLIJ_CONFIG_DIR = $null; $env:ZELLIJ_CONFIG_FILE = $null; $env:ZELLIJ_SESSION_ID = $null; "
         f"$env:ZELLIJ_SOCKET_DIR = '{target.socket_dir}'; "
         r"& 'C:\Program Files\It''s\zellij.exe' "
         f"'--config-dir' '{target.config_dir}' '--config' '{target.config_path}' "
@@ -1551,3 +1551,46 @@ def test_linux_socket_boundary(zellij: Zellij, tmp_path: Path, monkeypatch: pyte
         with pytest.raises(PortulaError, match=f"socket path is {length} bytes"):
             zellij.start()
         assert not zellij.fake.commands("attach")
+
+
+@pytest.mark.parametrize("suffix", ["", "-reply"])
+def test_id_named_pipe_retains_launch_after_marker_loss(zellij: Zellij, tmp_path: Path, suffix: str) -> None:
+    zellij.fake.version = "zellij 0.46.2"
+    _, _, target = coordinator(zellij, tmp_path)
+    ipc_id = "abc123def456"
+    zellij.env.update(ZELLIJ_SESSION_NAME=target.session, ZELLIJ_SESSION_ID=ipc_id)
+    marker = target.socket_dir / "contract_version_1" / ipc_id
+    marker.parent.mkdir()
+    marker.write_text("1234", encoding="ascii")
+    zellij.fake.named_pipes.add("\\\\.\\pipe\\" + str(marker) + suffix)
+
+    def lose_marker():
+        marker.unlink()
+        zellij.fake.hidden_sessions.add(target.session)
+
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = lose_marker
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=tmp_path / "repo")
+    probe = zellij.backend.probe(target, env=zellij.env)
+    assert (code, probe.state, target.launch_path.exists()) == (1, "unknown", True), err
+    assert json.loads(target.launch_path.read_text())["ipc_name"] == ipc_id
+    assert ipc_id in err
+    zellij.fake.named_pipes.clear()
+    assert zellij.backend.probe(target, env=zellij.env).state == "absent"
+
+
+def test_id_socket_length_uses_detected_version(zellij: Zellij, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    zellij.backend.platform = "linux"
+    zellij.fake.version = "zellij 0.46.2"
+    zellij.state_root = Path("a")
+    suffix = zellij.target(action="probe").socket_dir / "contract_version_1" / "abc123def456"
+    for length in (104, 108):
+        zellij.state_root = Path("a" * (1 + length - len(os.fsencode(suffix))))
+        if length == 104:
+            zellij.start()
+        else:
+            with pytest.raises(PortulaError, match="socket path is 108 bytes"):
+                zellij.start()

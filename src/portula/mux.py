@@ -622,7 +622,7 @@ _ZELLIJ_LAUNCH_MAX_BYTES = 4096
 # What Zellij sets in a pane or reads to choose a session, a socket folder, or a configuration.
 ZELLIJ_SELECTOR_ENV: tuple[str, ...] = (
     "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "ZELLIJ_SOCKET_DIR",
-    "ZELLIJ_CONFIG_DIR", "ZELLIJ_CONFIG_FILE",
+    "ZELLIJ_CONFIG_DIR", "ZELLIJ_CONFIG_FILE", "ZELLIJ_SESSION_ID",
 )
 _ZELLIJ_VERSION_RE = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -717,6 +717,7 @@ class ZellijTarget(MuxTarget):
     executable: str
     state_root: Path
     session: str
+    uses_session_ids: bool = False
 
     @property
     def socket_dir(self) -> Path:
@@ -762,6 +763,7 @@ class ZellijTarget(MuxTarget):
         root = _state_root_text(self.state_root)
         binding = hashlib.sha256(f"{root}\0{self.name}\0{self.session}".encode("utf-8")).hexdigest()
         return {
+            "ipc_name": "" if self.uses_session_ids else self.session,
             "format": ZELLIJ_LAUNCH_FORMAT,
             "baton": _session_tag(self.name),
             "session": self.session,
@@ -1045,11 +1047,11 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
                 "Zellij 0.44.0 or newer and put its folder on PATH to run `portula coord` / "
                 "`portula attach` (on Windows portula has no tmux, WSL, or foreground fallback)"
             )
-        self.check_version(executable, env=env, action=action)
+        version = self.check_version(executable, env=env, action=action)
         norm = normalize_baton_name(name)
         target = ZellijTarget(
             name=norm, executable=executable, state_root=Path(state_root),
-            session=zellij_session_name(state_root, norm),
+            session=zellij_session_name(state_root, norm), uses_session_ids=version >= (0, 46, 0),
         )
         if action == "coord":
             self._check_socket_path(target)
@@ -1068,7 +1070,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
             target = dataclasses.replace(probe, name=normalize_baton_name(name))
         except (ValueError, PortulaError):
             return None
-        if zellij_session_name(state_root, target.name) != session or record != target.launch_record():
+        if zellij_session_name(state_root, target.name) != session or not self._record_matches(target, record):
             return None
         return target
 
@@ -1085,8 +1087,26 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
             return {}
         return record if isinstance(record, dict) else {}
 
+    @staticmethod
+    def _record_matches(target: ZellijTarget, record: dict[str, object]) -> bool:
+        expected = target.launch_record()
+        # Older records have the same binding but no recorded IPC identity.
+        expected.pop("ipc_name")
+        return {key: value for key, value in record.items() if key != "ipc_name"} == expected
+
     def _owns_files(self, target: ZellijTarget) -> bool:
-        return self._read_launch_record(target) == target.launch_record()
+        return self._record_matches(target, self._read_launch_record(target))
+
+    def record_pane_identity(self, target: ZellijTarget, env: Mapping[str, str]) -> None:
+        """Bind the launch to the IPC name Zellij supplied inside its coordinator pane."""
+        ipc_name = env.get("ZELLIJ_SESSION_ID", "")
+        if env.get("ZELLIJ_SESSION_NAME") != target.session or not (
+            ipc_name == target.session or re.fullmatch(r"[0-9a-f]{12}", ipc_name)
+        ):
+            return
+        record = self._read_launch_record(target)
+        if self._record_matches(target, record) and not record.get("ipc_name"):
+            self._write_launch_record(target, {**record, "ipc_name": ipc_name})
 
     def write_config(self, target: ZellijTarget) -> Path:
         """Atomically write the session's ``config.kdl`` (refusing links)."""
@@ -1096,7 +1116,10 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
 
     def _check_socket_path(self, target: ZellijTarget) -> None:
         if self.platform == "linux":
-            length = len(os.fsencode(target.socket_path))
+            path = target.socket_path
+            if target.uses_session_ids:
+                path = path.with_name("0" * 12)
+            length = len(os.fsencode(path))
             if length > 107:
                 raise PortulaError(
                     f"zellij: socket path is {length} bytes; the Linux limit is 107 bytes. "
@@ -1110,7 +1133,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         atomic_write(
             target.layout_path, zellij_layout_text(target, command=command, cwd=cwd), label="zellij"
         )
-        self._write_launch_record(target)
+        self._write_launch_record(target, target.launch_record())
         try:
             refuse_symlink(target.socket_dir, label="zellij")
             if win32.is_windows():
@@ -1120,9 +1143,9 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         except OSError as exc:
             raise PortulaError(f"zellij: cannot create {target.socket_dir}: {exc}") from exc
 
-    def _write_launch_record(self, target: ZellijTarget) -> None:
+    def _write_launch_record(self, target: ZellijTarget, record: Mapping[str, object]) -> None:
         atomic_write(
-            target.launch_path, json.dumps(target.launch_record(), sort_keys=True) + "\n", label="zellij"
+            target.launch_path, json.dumps(record, sort_keys=True) + "\n", label="zellij"
         )
 
     def _remove_files(self, target: ZellijTarget) -> None:
@@ -1161,6 +1184,20 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
             return sessions[target.session]
         path = target.socket_path
         try:
+            target.launch_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise PortulaError(f"zellij: cannot check launch record: {exc}") from exc
+        else:
+            record = self._read_launch_record(target)
+            ipc_name = record.get("ipc_name")
+            if not self._record_matches(target, record) or not isinstance(ipc_name, str) or not (
+                ipc_name == target.session or re.fullmatch(r"[0-9a-f]{12}", ipc_name)
+            ):
+                raise PortulaError(f"zellij: IPC identity for session {target.session!r} is unknown; retry")
+            path = path.with_name(ipc_name)
+        try:
             path.lstat()
         except FileNotFoundError:
             pass
@@ -1173,15 +1210,17 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         if self.platform == "win32":
             # Zellij can remove an unreadable marker while its named pipe is still live.
             pipe = "\\\\.\\pipe\\" + str(path)
-            try:
-                check_pipe = self._named_pipe_exists or win32.get_ops().named_pipe_exists
-                present = check_pipe(pipe)
-            except OSError as exc:
-                raise PortulaError(f"zellij: cannot check session named pipe {pipe}: {exc}") from exc
-            if present:
-                raise PortulaError(
-                    f"zellij: session {target.session!r} was not listed but its named pipe remains at {pipe}; retry"
-                )
+            check_pipe = self._named_pipe_exists or win32.get_ops().named_pipe_exists
+            for endpoint in (pipe, pipe + "-reply"):
+                try:
+                    present = check_pipe(endpoint)
+                except OSError as exc:
+                    raise PortulaError(f"zellij: cannot check session named pipe {endpoint}: {exc}") from exc
+                if present:
+                    raise PortulaError(
+                        f"zellij: session {target.session!r} was not listed but its named pipe "
+                        f"remains at {endpoint}; retry"
+                    )
         return None
 
     def _panes(self, target: ZellijTarget, *, env: Mapping[str, str]) -> list[dict[str, object]] | None:
