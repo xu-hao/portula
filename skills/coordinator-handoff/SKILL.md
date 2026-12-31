@@ -22,9 +22,10 @@ the baton across handoffs.
 
 1. **Check only at clean turn boundaries:** between tasks or completed steps
    (never mid-edit or mid-tool sequence), run `portula handoff --check --json`.
-   This evaluates active host headroom, hysteresis (`low_headroom_pct` and
-   `min_target_headroom_pct`), and cooldown (`cooldown_seconds`) without
-   changing state.
+   This evaluates each host against agroute's host limit (cutoff minus host
+   reserve), and the cooldown (`cooldown_seconds`), without changing state. `rule`
+   says which rule decided: portula's own percentages apply only when the quota
+   command reports no agroute limits. Pass any `notices` on to the owner once.
 2. **Respect owner gates and unsafe session-bound work:** never hand off
    automatically while waiting on an unsettled product or policy ruling or a
    per-operation live approval, or while a session-bound command that is unsafe
@@ -45,7 +46,13 @@ the baton across handoffs.
      `--pre-create` when pre-warming a supported target session);
    - if `--auto` reports `no_eligible_target` or `cooldown_active`, the active
      baton is kept: continue working, or tell the owner every host is low,
-     without releasing it.
+     without releasing it;
+   - if it also reports `handoff_requested: true`, portula waits: tell the owner
+     for which host and until when (`waiting`). The pane hands off by itself with
+     your prompt once agroute allows a host, possibly in the middle of a turn.
+     Until then keep the tickets current at every turn boundary, run `--auto`
+     again when the prompt is out of date, and mark an org node `waiting` during
+     an open owner gate or an operation that must not be cut off.
 4. **Report the new holder; the pane switches by itself:** state which host and
    baton generation now hold the baton and end the turn. Do not type `/exit`: the
    managed `portula coord` pane ends this TUI within seconds (after a short grace
@@ -75,7 +82,7 @@ the baton across handoffs.
 
 A host at a hard limit (a 5-hour or weekly window at 100%, or rate-limited) cannot
 run this skill. The managed pane then moves the baton itself (trigger
-`quota-exhausted`) to a host with enough headroom and starts it with a recovery
+`quota-exhausted`) to a host that agroute allows and starts it with a recovery
 prompt written only from the `portula` store: the baton, the active org nodes under
 it, and its latest ledger events.
 

@@ -41,7 +41,7 @@ The tmux pane exports these variables into each coordinator TUI it launches:
 At session start the `portula hook session-start` summary names the managed
 baton, its role, generation, and host (shown as a visible message in Claude Code).
 
-## Turn-boundary check, hysteresis, and cooldown
+## Turn-boundary check, host limit, and cooldown
 
 At clean turn boundaries inside a managed coordinator (`PORTULA_COORD_MANAGED=1`),
 run a read-only check:
@@ -54,21 +54,28 @@ portula handoff --check --json
 `agr usage show --json` from agroute,
 `quota_cmd = []` disables it) and parses its `agroute-usage-snapshot-v1` output:
 
-- **Low-credit trigger:** the active host is low-credit when
-  `eligible_as_host_native` is `false` or its `effective_headroom_pct`
-  (`min(100 - used_pct)` across non-null `session_5h` and `weekly_7d` windows)
-  is `<= low_headroom_pct` (default `10.0`).
-- **Target hysteresis:** another host (`!= active_host`) is eligible only when
-  `enabled` is `true`, `rate_limited` is `false`, `cooldown_until` is `null`,
-  `eligible_as_host_native` is `true`, and `effective_headroom_pct >= min_target_headroom_pct`
-  (default `25.0`). Eligible targets rank by highest headroom, then
+- **Low-credit trigger:** the active host is low-credit when agroute says that it has
+  reached its host limit (`eligible_as_host_native` is `false`). The host limit is the cutoff
+  minus the host reserve, for example 95% - 5% = 90% used, and `effective_headroom_pct` is
+  the smallest "host limit minus used" over the reported windows.
+- **Target:** another host is eligible exactly when agroute allows it: `enabled` is `true`,
+  `rate_limited` is `false`, `cooldown_until` is `null`, and `eligible_as_host_native` is
+  `true`. There is no margin. Eligible targets rank by highest headroom, then
   `host_priority` (default `["agy", "claude", "codex"]`).
+- **Fallback:** when the snapshot has no agroute limits (`"rule": "portula_percentages"`),
+  headroom is measured to 100%, the active host is also low-credit at
+  `<= low_headroom_pct` (default `10.0`), and a target also needs
+  `>= min_target_headroom_pct` (default `25.0`).
 - **Cooldown:** automatic handoffs require at least `cooldown_seconds` (default
   `1800`s / 30 min) since `last_handoff_at` to avoid ping-ponging. Pass
-  `--force` only on an explicit owner request to bypass cooldown and hysteresis.
-- **No eligible target:** if no other host meets hysteresis, `portula handoff --auto`
-  returns `"status": "no_eligible_target"` and leaves the active baton untouched.
-  Keep working if headroom remains, or notify the owner that all hosts are low.
+  `--force` only on an explicit owner request to bypass the cooldown and the fallback's
+  target percentage. It never selects a host that agroute refuses.
+- **No eligible target:** `portula handoff --auto` returns
+  `"status": "no_eligible_target"` and leaves the active baton untouched. With agroute's
+  limits portula then waits (`"handoff_requested": true`): it keeps the prompt, the status
+  bar names the host and the reset it waits for, and the pane hands off by itself once
+  agroute allows a host. Keep working meanwhile and keep the tickets current. In the
+  fallback nothing is kept: check again at a later turn boundary.
 
 Explicit `--host` on `portula coord` and `--to <host>` on `portula handoff` skip
 snapshot evaluation. Every `portula coord` still requires agroute (`agr`) and

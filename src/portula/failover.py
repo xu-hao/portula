@@ -10,6 +10,8 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 from datetime import timedelta
+import hashlib
+import json
 from pathlib import Path
 import shlex
 import sqlite3
@@ -18,12 +20,14 @@ import time
 from typing import TextIO
 
 from .config import Config
+from .files import atomic_write, refuse_symlink
 from .process import find_executable
-from .quota import evaluate_hard_exhaustion, refresh_usage_snapshot
+from .quota import RULE_HOST_LIMIT, evaluate_handoff, evaluate_hard_exhaustion, refresh_usage_snapshot
 from .store import BatonStore
-from .validation import PortulaError, format_timestamp, parse_iso_datetime, utc_now
+from .validation import HOSTS, PortulaError, format_timestamp, parse_iso_datetime, utc_now
 
 TRIGGER = "quota-exhausted"
+REQUEST_FORMAT = "portula-handoff-request-v1"
 # The prompt is one argument of the successor's command line: small enough for any host, and
 # for a first read. What does not fit is left out as a whole line, never shortened, and is in
 # the store, which the prompt says how to read.
@@ -39,6 +43,52 @@ _LIVE_STATUSES = ("active", "waiting")
 _MAX_DISTINCT_ERRORS = 16
 _REFRESH_FAILURES = ("probe_failed", "probe_timeout", "snapshot_reread_failed")
 _BATON_MOVED = ("generation conflict", "no active coordinator baton")
+
+
+def _request_path(state_root: Path, name: str) -> Path:
+    return state_root / f"handoff-request-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:32]}.json"
+
+
+def save_request(
+    state_root: Path, baton: Mapping[str, object], *, prompt: str | None, reason: str | None
+) -> None:
+    """Keep the handoff that a coordinator asked for while no host was under its host limit.
+
+    The pane's loop makes it once agroute allows a host. It holds only for the baton's holder of
+    now, and a later request replaces it.
+    """
+    payload = {
+        "format": REQUEST_FORMAT,
+        "name": baton["name"],
+        "generation": baton["generation"],
+        "host": baton["host"],
+        "prompt": prompt,
+        "reason": reason,
+    }
+    atomic_write(_request_path(state_root, str(baton["name"])), json.dumps(payload) + "\n")
+
+
+def load_request(state_root: Path, baton: Mapping[str, object]) -> dict[str, object] | None:
+    """Return the request that is waiting for *baton*, unless it was made by an earlier holder."""
+    path = _request_path(state_root, str(baton["name"]))
+    refuse_symlink(path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise PortulaError(f"handoff: cannot read the waiting request {path}: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("format") != REQUEST_FORMAT:
+        raise PortulaError(f"handoff: {path} is not a waiting request")
+    if any(payload.get(key) != baton[key] for key in ("name", "generation", "host")):
+        return None
+    return payload
+
+
+def drop_request(state_root: Path, name: str) -> None:
+    """Forget the waiting request of baton *name*, if there is one."""
+    with contextlib.suppress(OSError):
+        _request_path(state_root, name).unlink()
 
 
 def nodes_under_baton(org_nodes: Sequence[Mapping[str, object]], name: str) -> list[dict[str, object]]:
@@ -268,7 +318,8 @@ def decide(
             if other != host:
                 why = report["reasons"] or ["its program was not found on PATH"]
                 refusals.append(f"{other}: {', '.join(str(reason) for reason in why)}")
-        note = f"{lead}: no host can take over"
+        wait = evaluation["waiting"]
+        note = f"{lead}: {wait['summary'] if wait is not None else 'no host can take over'}"
         return Decision(
             "no-target", note=note,
             message=f"{note} ({'; '.join(refusals)}); the baton stays, and the next check asks again",
@@ -439,10 +490,20 @@ class FailoverWatch:
 
         host, generation = str(baton["host"]), int(baton["generation"])
         now = utc_now(self._now)
+        path = self._env.get("PATH")
+        unstartable = {
+            other: "its program was not found on PATH"
+            for other in HOSTS
+            if find_executable(other, path=path) is None
+        }
+        unstartable.update(self._unstartable() if self._unstartable is not None else {})
         evaluation = evaluate_hard_exhaustion(
-            snapshot, active_host=host, coord=self._config.coord, now=now,
-            unstartable=self._unstartable() if self._unstartable is not None else None,
+            snapshot, active_host=host, coord=self._config.coord, now=now, unstartable=unstartable,
         )
+        if evaluation["rule"] == RULE_HOST_LIMIT and self._at_host_limit(
+            baton, snapshot, now=now, unstartable=unstartable, exhausted=bool(evaluation["exhausted"]), cwd=cwd
+        ):
+            return
         waiting: list[dict[str, object]] = []
         last_failover_at: str | None = None
         if evaluation["exhausted"]:
@@ -453,7 +514,6 @@ class FailoverWatch:
             waiting = [n for n in nodes_under_baton(stored.org_nodes, self._name) if n["status"] == "waiting"]
             moves = [str(h["created_at"]) for h in stored.handoffs if h["name"] == self._name and h["trigger"] == TRIGGER]
             last_failover_at = max(moves, key=parse_iso_datetime, default=None)
-        path = self._env.get("PATH")
         decision = decide(
             evaluation,
             waiting=waiting,
@@ -463,11 +523,7 @@ class FailoverWatch:
             min_interval_seconds=float(self._config.coord.failover_min_interval_seconds),
         )
         if decision.action != "failover":
-            if decision.message != self._held:
-                self._held = decision.message
-                if decision.message is not None:
-                    self._say(decision.message)
-            self._show(baton, decision.note)
+            self._hold(baton, note=decision.note, message=decision.message)
             return
 
         assert decision.target is not None
@@ -475,25 +531,103 @@ class FailoverWatch:
             raise PortulaError(f"failover: the start folder of baton {self._name!r} is gone: {cwd}")
         reason = exhaustion_reason(evaluation)
         prompt = build_recovery_prompt(self._store, name=self._name, to_host=decision.target)
+        moved = self._move(baton, decision.target, prompt=prompt, trigger=TRIGGER, reason=reason, what="failover")
+        if moved is None:
+            return
+        self._moved_from.add(generation)
+        self._say(
+            f"failed over baton {self._name!r} (gen {generation} -> {moved}): "
+            f"{host} -> {decision.target}; {reason}"
+        )
+
+    def _hold(self, baton: Mapping[str, object], *, note: str | None, message: str | None) -> None:
+        """Leave the baton where it is; show why, and say it once."""
+        if message != self._held:
+            self._held = message
+            if message is not None:
+                self._say(message)
+        self._show(baton, note)
+
+    def _move(
+        self, baton: Mapping[str, object], target: str, *,
+        prompt: str | None, trigger: str, reason: str, what: str,
+    ) -> int | None:
+        """Hand the baton to *target*; return the new generation, or ``None`` if it had already moved."""
         try:
             moved, _, _ = self._store.handoff_baton(
-                name=self._name, to_host=decision.target, launch_mode=self._launch_mode,
-                pending_prompt=prompt, trigger=TRIGGER, reason=reason,
-                expected_generation=generation, now=self._now,
+                name=self._name, to_host=target, launch_mode=self._launch_mode,
+                pending_prompt=prompt, trigger=trigger, reason=reason,
+                expected_generation=int(baton["generation"]), now=self._now,
             )
         except PortulaError as exc:
             if not any(text in str(exc) for text in _BATON_MOVED):
                 raise
             # Never a second move: whoever wrote first decides where the baton is.
-            self._say(f"baton {self._name!r} moved first, so the failover to {decision.target} was dropped ({exc})")
-            return
-        self._moved_from.add(generation)
+            self._say(f"baton {self._name!r} moved first, so the {what} to {target} was dropped ({exc})")
+            return None
+        drop_request(self._config.roots.state_root, self._name)
         self._held = None
         self._note = None
-        self._say(
-            f"failed over baton {self._name!r} (gen {generation} -> {moved['generation']}): "
-            f"{host} -> {decision.target}; {reason}"
+        return int(moved["generation"])
+
+    def _at_host_limit(
+        self, baton: Mapping[str, object], snapshot: Mapping[str, object], *,
+        now: str, unstartable: Mapping[str, str], exhausted: bool, cwd: Path,
+    ) -> bool:
+        """Show the wait of a host at agroute's host limit, and make a handoff that was asked for.
+
+        A host that is only at its limit still works, so the baton moves only if its coordinator
+        ran ``portula handoff --auto``. Return whether there is nothing left to do in this check;
+        an exhausted host without such a request goes on to the failover.
+        """
+        state_root = self._config.roots.state_root
+        host = str(baton["host"])
+        last = baton["last_handoff_at"]
+        evaluation = evaluate_handoff(
+            snapshot, active_host=host, coord=self._config.coord, now=now, unstartable=unstartable,
+            last_handoff_at=str(last) if last is not None else None,
         )
+        request = load_request(state_root, baton)
+        if not evaluation["active_low_credit"]:
+            if request is not None:
+                drop_request(state_root, self._name)
+                self._say(f"{host} is under its host limit again, so the waiting handoff was dropped")
+            return False
+        targets = evaluation["candidate_targets"]
+        room = evaluation["active_effective_headroom_pct"]
+        lead = f"{host} at its host limit" if room is not None and room <= 0.0 else f"{host} not allowed by agroute"
+        if request is None or not targets:
+            if exhausted:
+                return False
+            if evaluation["waiting"] is not None:
+                note = f"{lead}: {evaluation['waiting']['summary']}"
+            else:
+                note = f"{lead}: {targets[0]} can take over"
+            self._hold(baton, note=note, message=note)
+            return True
+        stored = self._store.snapshot()
+        waiting = [n for n in nodes_under_baton(stored.org_nodes, self._name) if n["status"] == "waiting"]
+        if waiting:
+            note = f"{lead}: handoff paused, {waiting[0]['node_id']} is waiting"
+            self._hold(baton, note=note, message=note)
+            return True
+        # The cooldown is for a host that still works; a request is made once, so it cannot loop.
+        if evaluation["cooldown_active"] and not exhausted:
+            allowed = parse_iso_datetime(now) + timedelta(seconds=float(evaluation["cooldown_remaining_seconds"]))
+            note = f"{lead}: handoff to {targets[0]} not before {format_timestamp(allowed)}"
+            self._hold(baton, note=note, message=note)
+            return True
+        if not cwd.is_dir():
+            raise PortulaError(f"handoff: the start folder of baton {self._name!r} is gone: {cwd}")
+        reason = str(request["reason"] or "; ".join(str(r) for r in evaluation["active_reasons"]))
+        prompt = str(request["prompt"]) if request["prompt"] is not None else None
+        moved = self._move(baton, targets[0], prompt=prompt, trigger="low-credit", reason=reason, what="handoff")
+        if moved is not None:
+            self._say(
+                f"handed off baton {self._name!r} as requested (gen {baton['generation']} -> {moved}): "
+                f"{host} -> {targets[0]}; {reason}"
+            )
+        return True
 
 
 __all__ = [
@@ -506,7 +640,10 @@ __all__ = [
     "FailoverWatch",
     "build_recovery_prompt",
     "decide",
+    "drop_request",
     "exhaustion_reason",
+    "load_request",
     "nodes_under_baton",
     "render_recovery_prompt",
+    "save_request",
 ]

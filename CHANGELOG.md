@@ -4,6 +4,18 @@
 
 ### Changed
 
+- Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
+  when that is worth more) instead of portula's own percentages. The active host is left when
+  agroute no longer allows it, and a target is accepted exactly when agroute does.
+  `effective_headroom_pct` is now measured to the host limit, not to 100%, in
+  `handoff --check`, `--auto`, the first host of a new baton, and the failover of an exhausted
+  host. When no host is under its limit portula waits: the output and the status bar name the
+  host and the next reset, and the pane makes the handoff that `--auto` asked for as soon as
+  agroute allows a host. `low_headroom_pct` and `min_target_headroom_pct` apply only when the
+  quota command does not report agroute's limits; the output names the rule that decided,
+  says when a configured percentage is not used, and points out a host limit of 100%. Not run
+  on Windows (#111).
+
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned
   `agr exec`, or the host's headless CLI without agroute), so it keeps running when the

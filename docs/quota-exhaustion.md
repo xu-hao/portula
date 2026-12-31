@@ -1,11 +1,13 @@
 # How portula decides that a host has nothing left
 
-This report explains two rules in `portula.quota`: when to ask `agroute` for new usage
-figures, and when the host that runs the coordinator has no quota left. It is for engineers
+This report explains three rules in `portula.quota`: when the coordinator should leave its
+host early, and for which other host ([the host limit](#leaving-early-agroutes-host-limit));
+when to ask `agroute` for new usage figures; and when the host that runs the coordinator has
+no quota left. It is for engineers
 who have not worked with provider rate limits. The settings and the command reference are in
-[CLI, state, and hooks](cli.md), under "Live refresh and hard exhaustion".
+[CLI, state, and hooks](cli.md), under "Quota evaluation".
 
-Both rules are implemented and tested. The pane loop of `portula coord` calls them while a
+All three rules are implemented and tested. The pane loop of `portula coord` calls them while a
 host runs and moves the baton away from a host that has nothing left;
 [the baton protocol](baton-protocol.md#failing-over-when-the-holder-has-no-quota-left)
 explains that failover.
@@ -19,7 +21,7 @@ quota.
 **What it gives up:**
 
 - A host with 1% left is left alone, although it will stop soon. Leaving early is the job of
-  `portula handoff --auto`, which acts at 10% by default.
+  `portula handoff --auto`, which acts at agroute's host limit.
 - Unknown usage counts as "not exhausted", so a host that reports nothing is never
   left automatically.
 - New figures are not free: a **probe** (`agr usage probe`, which asks each enabled host for
@@ -45,19 +47,103 @@ quota.
 | Window | A period with its own allowance: `session_5h` or `weekly_7d` | 2 per host |
 | `used_pct` | The share of a window's allowance already spent | 40 means 60% is left |
 | `reset_at` | When the window starts again from 0% | A 100% window that reset 1 second ago no longer counts |
-| Headroom | 100 minus the largest `used_pct` of the windows that count | Windows at 40% and 30%: headroom 60% |
+| Cutoff | The used share at which agroute stops sending work to a host, `max_weekly_used_pct` and its siblings | 95% |
+| Host reserve | What agroute keeps back for the coordinator itself, in percent or in dollars | 5% |
+| Host limit, $L$ | Cutoff minus host reserve: from there on agroute no longer allows the host as the coordinator's | 95% - 5% = 90% used |
+| Headroom | The smallest $L - u$ over the windows that count. Without agroute's limits, 100 minus the largest `used_pct` | Limit 90%, windows at 40% and 30%: 50%. Without limits: 60% |
 | Hard exhaustion | The host can do nothing now | A window at 100%, or `rate_limited` |
 | `rate_limited` | The provider is refusing requests, whatever the percentages say | `true` alone is enough |
 | Snapshot | One report of every host's windows, from `agr usage show --json` | Read in at most 30 s |
 | Staleness bound, $T$ | The age beyond which a figure is asked for again | 600 s: 600 s old is current, 601 s is not |
-| Hysteresis | A gap between the level that makes you leave and the level you accept | Leave at 0% left, accept at 25% |
+| Hysteresis | A gap between the level that makes you leave and the level you accept. Used only without agroute's limits | Leave at 10% left, accept at 25% |
 | `host_priority` | The order in which eligible hosts are preferred | `agy`, `claude`, `codex` |
+
+## Leaving early: agroute's host limit
+
+**Objective:** use as much of each host's quota as the user allows, in percent of a window,
+while the coordinator never runs on the part that agroute holds back. The user states that
+part once, in agroute. portula adds no percentage of its own.
+
+**What it gives up:** there is no margin. A target 0.1 points under its limit is accepted and
+may reach it within minutes. That costs one more handoff, not a loop: usage only grows within
+a window (assumption 3), so a host that was left at its limit stays refused until it resets.
+
+Take one host with a cutoff of 95%, a host reserve of 5% and one window at $u = 84$. Its host
+limit is $L = 95 - 5 = 90$ and its headroom is $L - u = 6$. The coordinator stays. At
+$u = 90$ the headroom is 0 and agroute reports `eligible_as_host_native: false`, with the
+reason. Two things extend this:
+
+- **The reserve can be in dollars.** agroute estimates what a window is worth and holds back
+  the larger of the two reserves, never their sum. With 500 dollars per week and 100 held
+  back, 20% is kept, more than the 10% above, so $L = 80$. Reading only the percentages would
+  show 10 points of headroom at the moment that agroute refuses the host. portula takes the
+  amount from `host_credit_calibration` in the snapshot.
+- **Each window has its own limit.** The headroom is the smallest difference, not the limit
+  minus the fullest window: with $L = 80$ for 5 hours and $L = 90$ for the week, usage of
+  75 / 80 leaves $\min(5, 10) = 5$. A window without a figure does not count.
+
+$$ h = \min_{w \in W} (L_w - u_w) $$
+
+**The headroom is what portula shows and ranks by. The decision itself is agroute's
+verdict**, so rounding in portula cannot disagree with it. In the table Codex holds the
+baton and Claude is the only possible target. A cell is the used share of the week, then the
+cutoff; the host reserve is 5%.
+
+| Codex | Claude | Headroom of Codex | Headroom of Claude | Decision |
+| --- | --- | --- | --- | --- |
+| 84 of 95 | 20 of 95 | 6 | 70 | healthy |
+| 84 of 88 | 20 of 95 | -1 | 70 | handoff_recommended |
+| 92 of 100 | 20 of 95 | 3 | 70 | healthy |
+| 90 of 95 | 89.9 of 95 | 0 | 0.1 | handoff_recommended |
+| 90 of 95 | 90 of 95 | 0 | 0 | no_eligible_target |
+| 90 of 95 | unknown of 95 | 0 | unknown | handoff_recommended |
+
+The simplest alternative, the two fixed percentages that portula used before (leave at 10%
+left, accept from 25% left), gets three of these wrong: it leaves in row 3, 3 points early,
+and it refuses Claude in rows 4 and 6 although agroute allows it. In row 6 agroute allows the
+host and reports no usage, which is what a window looks like that has just reset. Such a host
+is accepted, after every host with known headroom.
+
+**Antigravity** has two quota buckets, and agroute allows the host while a model of either
+one can run. Its headroom is that of the bucket with the most room, not the fuller one that
+the top level of the snapshot shows.
+
+### When no host is under its limit: wait
+
+portula then waits. The baton stays, nothing is released, and `--force` changes nothing.
+`handoff --check`, `handoff --auto` and the status bar name the hosts, the first to come back
+first, and the time when that window resets if agroute reports it. For a host with two full
+windows that is the later of the two resets.
+
+`portula handoff --auto` is also a **request**: the pane of `portula coord` keeps its prompt
+and reason, looks again every `quota_check_seconds` (60), and makes the handoff once agroute
+allows a host. The [baton protocol](baton-protocol.md#a-requested-handoff-that-waits)
+describes that part.
+
+### When the rule must not trigger
+
+- **Limits of 100%.** Then $L = 100$ and there is no early point to leave at. The coordinator
+  stays until its quota is used up. `handoff --check` says so in one line, so that a missing
+  reserve is noticed.
+- **A host that is under its limit**, however little is left.
+- **A snapshot without agroute's limits**: an older agroute, or a `quota_cmd` that reports no
+  `quota_limits`. The two percentages of `portula.toml` decide, as before:
+  leave when $100 - \max u \le$ `low_headroom_pct` (10), accept from
+  `min_target_headroom_pct` (25) on. Every output names the rule that decided. If the file
+  sets one of these keys while agroute's limits decide, the output says that it is not used
+  and what to set in agroute.
+- **A figure that agroute has lost.** After a failed probe a window can lose its percentage
+  while it is still running. If the pane saw it past its limit, the host stays refused until
+  the reset, also when agroute allows it again without a figure.
 
 ## From one window to a decision
 
-Take one host with one window. Let $u$ be its `used_pct`. The headroom is $100 - u$, and the
-host has nothing left exactly when $u \ge 100$. At $u = 99$ it still has 1%, so nothing
-happens.
+This section and the next are about a host that has *nothing* left.
+
+Take one host with one window. Let $u$ be its `used_pct`. What is left of the window is
+$100 - u$, and the host has nothing left exactly when $u \ge 100$. At $u = 99$ it still has
+1%, so nothing happens. agroute's host limit plays no part in this test: past it a host
+still works.
 
 Three things spoil this simple test, and each adds one condition.
 
@@ -69,12 +155,12 @@ Three things spoil this simple test, and each adds one condition.
   after the quota came back. Such a window does not count until a new figure arrives.
   `agr usage show` already prints it as empty; a custom quota command may still print the old
   figure and time.
-- **There are two windows.** Either one stops the host, so the headroom is set by the fuller
+- **There are two windows.** Either one stops the host, so what is left is set by the fuller
   one. With $W$ the set of windows that have a known $u_w$ and have not reset:
 
-$$ h = 100 - \max_{w \in W} u_w $$
+$$ r = 100 - \max_{w \in W} u_w $$
 
-When $W$ is empty, $h$ is unknown. The active host is hard-exhausted when some $w$ in $W$ has
+When $W$ is empty, $r$ is unknown. The active host is hard-exhausted when some $w$ in $W$ has
 $u_w \ge 100$, or when `rate_limited` is true. This part is exact.
 
 | 5h used | 7d used | Rate-limited | 5h window | Exhausted | Reasons |
@@ -91,11 +177,14 @@ $u_w \ge 100$, or when `rate_limited` is true. This part is exact.
 ## Which host can take over
 
 A **target** must be enabled, not rate-limited, not in a cooldown, and
-`eligible_as_host_native` (the rules of a handoff). Its headroom must also be known, above 0,
-and at least `min_target_headroom_pct`, $m$, 25 by default. The gap between leaving at 0% and
+`eligible_as_host_native` (the rules of a handoff). With agroute's limits that is the whole
+rule: a target is accepted up to its host limit.
+
+**Without them** what it has left must also be known, above 0, and at least
+`min_target_headroom_pct`, $m$, 25 by default. The gap between leaving at 0% and
 accepting at 25% is the hysteresis: a target at 1% left would be exhausted again almost at
-once. The separate "above 0" matters only when $m = 0$, where $h \ge m$ alone would accept a
-host that has nothing left.
+once. The separate "above 0" matters only when $m = 0$, where $r \ge m$ alone would accept a
+host that has nothing left. The table is for this case.
 
 Eligible targets follow `host_priority`, not headroom. In the table the active host is
 `claude`, which is exhausted, and each cell is 5h used / 7d used.
@@ -236,7 +325,14 @@ nothing to evaluate.
   99%. It is then reported only if agroute records the refusal as `rate_limited`. Otherwise
   nothing detects it, and `portula handoff` by hand is the way out.
 - **Other limits (assumption 2).** Per-model limits, which agroute lists under `tiers`, are
-  not read, for the active host or for a target. Nothing bounds this.
+  not read, except the two buckets of Antigravity for its headroom. A target can be allowed
+  for a model that the coordinator does not use. Nothing bounds this.
+- **The dollar reserve is an estimate.** agroute learns what a window is worth, so the host
+  limit can move by some points while the window runs, and a host can be allowed again without
+  a reset. `cooldown_seconds` (1800) bounds how often such a change can move the baton.
+- **No margin.** A target close to its limit can reach it before it has done anything useful.
+  `host_reserve_pct` in agroute is the safeguard: the coordinator can still work past the host
+  limit until the cutoff is reached by the workers or the window is full.
 - **Old figures.** `evaluate_hard_exhaustion` does not look at age. A 100% window stays
   exhausted until its `reset_at`, which is right by assumption 3. If a provider lifts a
   refusal earlier, against that assumption, the old 100% lasts until a probe reports

@@ -46,6 +46,7 @@ from .org import (
     resolve_org_output_format,
     validate_mobile_width,
 )
+from .quota import RULE_HOST_LIMIT
 from .state import expand_home
 from .store import BatonStore
 from .validation import (
@@ -572,8 +573,8 @@ def _format_config_text(config: Config) -> str:
             "coord:",
             f"  quota_cmd = {quota_display}",
             f"  host_priority = {', '.join(config.coord.host_priority)}",
-            f"  low_headroom_pct = {config.coord.low_headroom_pct}",
-            f"  min_target_headroom_pct = {config.coord.min_target_headroom_pct}",
+            f"  low_headroom_pct = {config.coord.low_headroom_pct} (only without agroute's limits)",
+            f"  min_target_headroom_pct = {config.coord.min_target_headroom_pct} (only without agroute's limits)",
             f"  cooldown_seconds = {config.coord.cooldown_seconds}",
             f"  handoff_grace_seconds = {config.coord.handoff_grace_seconds}",
             f"  handoff_terminate_seconds = {config.coord.handoff_terminate_seconds}",
@@ -650,6 +651,19 @@ def _format_status_text(status: Mapping[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_rule_lines(decided: Mapping[str, object]) -> list[str]:
+    """Say which rule decided, and what a reader could otherwise miss about it."""
+    rule = (
+        "agroute's host limit (cutoff minus host reserve)"
+        if decided["rule"] == RULE_HOST_LIMIT
+        else "portula's own percentages (low_headroom_pct, min_target_headroom_pct): "
+        "the quota command reports no agroute limits"
+    )
+    notices = decided["notices"]
+    assert isinstance(notices, list)
+    return [f"rule: {rule}", *(f"note: {notice}" for notice in notices)]
+
+
 def _format_coord_text(result: Mapping[str, object]) -> str:
     baton = result.get("baton")
     if not result["attached"]:
@@ -671,6 +685,7 @@ def _format_coord_text(result: Mapping[str, object]) -> str:
                 f"host_command: {plan['command']}",
                 f"attach_command: {tmux['attach_command']}",
                 f"attach: {result['attach_hint']}",
+                *(_format_rule_lines(result["quota_selection"]) if result["quota_selection"] else ()),
             ]
         ) + "\n"
     return _format_attach_exit_text(result)
@@ -689,14 +704,26 @@ def _format_attach_exit_text(result: Mapping[str, object]) -> str:
     )
 
 
+def _format_wait(check: Mapping[str, object]) -> str:
+    waiting = check["waiting"]
+    assert isinstance(waiting, Mapping)
+    return (
+        f"agroute allows neither {check['active_host']} nor another host now; "
+        f"portula keeps the baton on {check['active_host']}, {waiting['summary']}"
+    )
+
+
 def _format_handoff_check_text(result: Mapping[str, object]) -> str:
     lines = [
         f"baton: {result['name']} (gen={result['generation']}, host={result['active_host']})",
         f"decision: {result['decision']} (should_handoff={str(result['should_handoff']).lower()})",
         f"recommended_target: {result['recommended_target'] or '(none)'}",
         f"cooldown_remaining_seconds: {result['cooldown_remaining_seconds']}",
-        "hosts:",
+        *_format_rule_lines(result),
     ]
+    if result["waiting"] is not None:
+        lines.append(f"waiting: {_format_wait(result)}")
+    lines.append("hosts:")
     hosts = result["hosts"]
     assert isinstance(hosts, Mapping)
     for host, info in hosts.items():
@@ -718,11 +745,22 @@ def _format_handoff_result_text(result: Mapping[str, object]) -> str:
     if not result["handed_off"]:
         baton = result["baton"]
         assert isinstance(baton, Mapping)
-        return (
+        lines = [
             f"No handoff performed ({result['status']}); baton remains active on "
-            f"{baton['host']} (baton={result['name']}, gen={baton['generation']}).\n"
-        )
+            f"{baton['host']} (baton={result['name']}, gen={baton['generation']})."
+        ]
+        check = result["check"]
+        assert isinstance(check, Mapping)
+        if check["waiting"] is not None:
+            lines.append(f"waiting: {_format_wait(check)}")
+            lines.append(
+                f"The request is kept: the baton's pane looks again every {result['check_again_seconds']:g} s "
+                "and hands off by itself once agroute allows a host."
+            )
+        return "\n".join([*lines, *_format_rule_lines(check)]) + "\n"
     lines = [str(result["instructions"])]
+    if result["check"] is not None:
+        lines.extend(_format_rule_lines(result["check"]))
     if result.get("pre_create_skipped_reason"):
         lines.append(f"note: {result['pre_create_skipped_reason']}")
     return "\n".join(lines) + "\n"
