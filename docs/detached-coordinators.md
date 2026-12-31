@@ -33,6 +33,7 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 | Nothing stops a coordinator automatically | 1 explicit command per coordinator |
 | The coordinator is **headless**: no person can answer its prompts | A permission prompt goes unanswered |
 | Registration goes to the first conversation that arrives with a launch's values | A helper that arrives first takes the place of 1 coordinator until 2 commands correct it |
+| A resumed, completed legacy coordinator keeps its launch claim | A successor with the same four values waits for 1 explicit `portula org done` |
 
 **Assumptions:**
 
@@ -44,9 +45,8 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 4. The portfolio and its coordinators run as one user, on one machine, with one portula store.
 5. The host CLI can finish its work headless, with the permissions the owner configured.
 6. Whatever adopts an orphaned process collects it when it exits, as PID 1 normally does.
-7. The launcher passes its environment to the host, and the coordinator's session-start hook
-   runs before any helper's that carries the same values. portula does not check this: it has no
-   binding between a launch and a host conversation.
+7. The launcher passes its environment to the host. The intended coordinator must arrive before
+   a helper to claim the launch first; portula does not bind a launch to a host conversation.
 
 ## From one background command to a detached launch
 
@@ -202,9 +202,31 @@ A session that changes the values on purpose is not held to the claim:
   as a leaked environment: it becomes a `leaf-worker` under that coordinator, without a label.
 
 Resuming a recorded conversation keeps its row as it is, finished or not, and binds the values it
-now carries. For legacy values, resuming a finished coordinator holds the claim until
-`org done` explicitly closes that session again. The next successor outside the old
-coordinator's process tree can then register with the same legacy values.
+now carries. For legacy values, resuming a finished coordinator sets the claim's **held** flag: the
+claim stays with that conversation until `org done` explicitly closes it again. A resume by an
+earlier coordinator cannot replace a later generation's held claim. A different known conversation
+that no longer owns its launch ID gets no role context or host environment export on resume; the
+corrected owner continues to get its role. Once the held owner is explicitly closed, a successor
+outside the old coordinator's process tree can register with the same legacy values.
+
+The two-generation case is reproducible with
+`tests/test_hooks.py::test_resuming_an_older_legacy_coordinator_preserves_the_newer_held_claim`.
+Here `held=1` means that a completed session has resumed and reserves the launch key, and each
+coordinator row is one project coordinator recorded in `org_nodes`:
+
+| Event | Claim owner | Held | Coordinator rows |
+| --- | --- | --- | --- |
+| A starts and completes | A | 0 | 1 |
+| B starts as A's legacy successor and completes | B | 0 | 2 |
+| B resumes | B | 1 | 2 |
+| A resumes and is explicitly closed again | B | 1 | 2 |
+| Another helper arrives after A closes | B | 1 | 2 |
+| B is explicitly closed, then successor C starts | C | 0 | 3 |
+
+This scenario has one claim key and three coordinator rows at the end. Closing A changes no claim
+owned by B, so the helper still adds 0 rows. Closing B releases B's hold, so C adds 1 row. Run
+`python -m pytest -q tests/test_hooks.py -k resuming_an_older_legacy_coordinator_preserves_the_newer_held_claim`
+to check those counts and transitions.
 
 ### Correcting a helper that arrived first
 
@@ -221,7 +243,10 @@ portula org done claude:<helper session> && portula org register --role project-
 The project then has 2 rows: the helper is `done` and the coordinator is `active`. When the
 registered coordinator's hook runs with the same launch ID, the store transfers the claim
 from the closed helper to that session and supplies its coordinator role. This works without
-process ancestry. Later sessions with the same values add 0.
+process ancestry. Later sessions with the same values add 0. If the original helper resumes with
+that launch ID after the transfer, its hook returns `{}` and writes no role export; the corrected
+coordinator remains the owner and its ordinary resumes still return the coordinator role. The
+regression is `tests/test_hooks.py::test_a_transferred_launch_claim_rejects_the_original_helper_on_resume`.
 
 | Sequence, 1 project | Coordinator rows | Active |
 | --- | --- | --- |
@@ -325,9 +350,11 @@ The claim has further gaps:
 - **A legacy helper that outlives its coordinator's process tree.** After `done`, one that is not
   below the coordinator's recorded PID (a detached process, or no readable ancestry) is taken for a
   successor, and the project shows as running again. Close its row with `portula org done`.
-- **A successor after a resume.** Once a finished coordinator was resumed with legacy values, a
-  new coordinator with exactly those values is not recorded. Give it a launch ID, or add it with
-  `portula org register`.
+- **A successor after a resume.** Once a finished coordinator was resumed with legacy values, the
+  launch claim stays held for that conversation until explicitly closed again. `portula org done`
+  is the normal release; a successor with the same legacy values is not recorded while the hold
+  remains. If the resumed coordinator must stay open, use a fresh launch ID for the successor or
+  add it with `portula org register`.
 - **A dead `org register` row.** While it is `active`, it keeps a new coordinator with the same
   values out of the chart. Close it, or let `register_detached` update it.
 - **Rows from an earlier portula.** A duplicate that already exists stays until closed.
@@ -349,9 +376,10 @@ Other limits:
 - **Other inherited markers.** The template removes the session variables that portula reads. Hosts
   set further markers in their tool shells, `CLAUDECODE` for one, and how each host treats an
   inherited marker is not tested here.
-- **Stand-in hosts.** The tests run the template with stand-in programs on Linux. The
-  registration checks were run on Linux. Windows and macOS, real host CLIs, and live agroute
-  launches were outside this verification.
+- **Stand-in hosts.** The detached-launch template and two-generation claim checks run with stand-in
+  programs on Linux. Windows CI exercises synthetic hooks, but does not run the POSIX detached
+  launcher or the two-generation launch sequence. The same launch sequence was not run on macOS;
+  real host CLIs and live agroute launches were also outside this verification.
 
 ## Checking this report
 

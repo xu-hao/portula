@@ -974,7 +974,10 @@ def _handle_session_start(
         # A launch can resume a known conversation. Bind its values to the
         # existing row without reactivating or reassigning the session.
         if project_launch is not None and session["role"] == "project-coordinator":
-            store.claim_resumed_project_launch(project_launch, node_id=node_id)
+            if not store.claim_resumed_project_launch(project_launch, node_id=node_id):
+                # A different conversation owns this launch. The known row can
+                # be stale after a correction, so do not export or report its role.
+                return {}
     elif session is None and delegated_role is not None:
         snap = (
             store.snapshot()

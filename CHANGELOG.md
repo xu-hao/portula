@@ -333,8 +333,11 @@
   that arrive after the coordinator, so a helper that arrives first is recorded in its place until
   `portula org done` closes it and `portula org register` adds the right session. A coordinator
   added by `org register` counts as the first. After correction, its resume hook takes over
-  the closed helper's launch claim and returns the coordinator role. Explicitly marking a
-  resumed coordinator done again lets a successor register with the same legacy values.
+  the closed helper's launch claim and returns the coordinator role. A resume by an earlier
+  generation cannot replace a later generation's held legacy claim, and a displaced helper's
+  resume gets no role context or role export. The claim remains held until its owner is explicitly
+  closed again; `portula org done` is the normal release, after which a successor can register
+  with the same legacy values.
   Workers that set their own values still register. See
   [detached coordinators](https://github.com/xu-hao/portula/blob/main/docs/detached-coordinators.md#the-first-session-counts).
 

@@ -2273,23 +2273,26 @@ class BatonStore:
                 timestamp=timestamp,
             )
 
-    def claim_resumed_project_launch(self, launch: ProjectCoordinatorLaunch, *, node_id: str) -> None:
+    def claim_resumed_project_launch(self, launch: ProjectCoordinatorLaunch, *, node_id: str) -> bool:
         """Bind the launch values of a resumed coordinator without altering its org row.
 
         A finished coordinator that resumes holds legacy values until explicitly closed again.
+        Return whether this conversation owns the claim after the transaction.
         """
         with self.write_transaction() as conn:
             row = conn.execute("SELECT status FROM org_nodes WHERE node_id = ?", (node_id,)).fetchone()
             claimed = conn.execute(
-                "SELECT node_id FROM project_coordinator_launches WHERE launch_key = ?", (launch.key,)
+                "SELECT node_id, held FROM project_coordinator_launches WHERE launch_key = ?",
+                (launch.key,),
             ).fetchone()
             if claimed is not None and claimed["node_id"] != node_id:
                 owner = conn.execute(
                     "SELECT status FROM org_nodes WHERE node_id = ?", (claimed["node_id"],)
                 ).fetchone()
-                if launch.launch_id is not None or _is_running(owner):
-                    return
+                if launch.launch_id is not None or claimed["held"] or _is_running(owner):
+                    return False
             _set_launch_claim(conn, launch, node_id, held=row is not None and not _is_running(row))
+            return True
 
     def register_delegated_session(
         self,
