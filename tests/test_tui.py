@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import closing
 import io
 import os
 from pathlib import Path
@@ -580,6 +581,7 @@ sys.exit(1)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", SIZES)
+@pytest.mark.skipif(os.name == "nt", reason="expects tmux session states from a POSIX script")
 async def test_batons_view_lists_every_baton_with_its_tmux_session_and_handoffs(
     store: BatonStore, repo: Path, fake_tmux_bin: Path, size: tuple[int, int]  # noqa: F811
 ) -> None:
@@ -588,9 +590,10 @@ async def test_batons_view_lists_every_baton_with_its_tmux_session_and_handoffs(
     store.start_baton(name="idle", host="agy", start_dir=repo, now="2026-12-20T12:31:00Z")
     # A record that this release cannot use: the others are still listed.
     store.start_baton(name="broken", host="agy", start_dir=repo, now="2026-12-20T12:32:00Z")
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         conn.execute("PRAGMA ignore_check_constraints = ON")
         conn.execute("UPDATE coordinator_baton SET generation = 0 WHERE name = 'broken'")
+        conn.commit()
     app = build(store, refresh_interval=0.05)
     async with app.run_test(size=size) as pilot:
         await loaded(pilot)
@@ -1924,13 +1927,15 @@ async def test_a_node_that_left_the_store_starts_over_when_it_returns(projects: 
         await loaded(pilot)
         await press(pilot, "down", "down", "space")
         assert "leaf:b1" in keys(app, "org")
-        with sqlite3.connect(projects.db_path) as conn:
+        with closing(sqlite3.connect(projects.db_path)) as conn:
             saved = conn.execute("SELECT * FROM org_nodes WHERE node_id = 'pj:beta'").fetchone()
             conn.execute("DELETE FROM org_nodes WHERE node_id = 'pj:beta'")
+            conn.commit()
         await refresh(pilot)
         assert "pj:beta" not in keys(app, "org")
-        with sqlite3.connect(projects.db_path) as conn:
+        with closing(sqlite3.connect(projects.db_path)) as conn:
             conn.execute(f"INSERT INTO org_nodes VALUES ({', '.join('?' * len(saved))})", saved)
+            conn.commit()
         await refresh(pilot)
         assert keys(app, "org") == OVERVIEW, "nothing is remembered about a node that was gone"
 
