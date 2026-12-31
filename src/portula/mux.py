@@ -950,7 +950,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
     def __init__(
         self,
         *,
-        platform: str = "win32",
+        platform: str = sys.platform,
         runner: MuxRunner | None = None,
         resolver: Callable[[Mapping[str, str]], str | None] | None = None,
         python: str | None = None,
@@ -1040,10 +1040,13 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
             )
         self.check_version(executable, env=env, action=action)
         norm = normalize_baton_name(name)
-        return ZellijTarget(
+        target = ZellijTarget(
             name=norm, executable=executable, state_root=Path(state_root),
             session=zellij_session_name(state_root, norm),
         )
+        if action == "coord":
+            self._check_socket_path(target)
+        return target
 
     def target_for_session(self, *, state_root: Path, session: str,
                            env: Mapping[str, str]) -> ZellijTarget | None:
@@ -1084,8 +1087,20 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         atomic_write(target.config_path, zellij_config_text(target, python=self._python), label="zellij")
         return target.config_path
 
+    def _check_socket_path(self, target: ZellijTarget) -> None:
+        if self.platform == "linux":
+            # Zellij's Unix IPC contract appends this directory and the exact session name.
+            path = target.socket_dir / "contract_version_1" / target.session
+            length = len(os.fsencode(path))
+            if length > 107:
+                raise PortulaError(
+                    f"zellij: socket path is {length} bytes; the Linux limit is 107 bytes. "
+                    "Use a shorter state directory or baton name"
+                )
+
     def prepare(self, target: ZellijTarget, *, command: Sequence[str], cwd: Path) -> None:
         """Write the configuration, the layout, and the launch record of one start."""
+        self._check_socket_path(target)
         self.write_config(target)
         atomic_write(
             target.layout_path, zellij_layout_text(target, command=command, cwd=cwd), label="zellij"
@@ -1122,7 +1137,12 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         """Return each session in the private socket folder and whether it has exited."""
         proc = self._run(target, ["list-sessions", "--no-formatting"], env=env)
         if proc.returncode != 0:
-            return {}  # with no session to list, Zellij says so with a failure
+            detail = (proc.stderr or "").strip()
+            stdout = (proc.stdout or "").strip()
+            if proc.returncode == 1 and detail == "No active zellij sessions found." and not stdout:
+                return {}
+            message = detail or stdout or "no output"
+            raise PortulaError(f"zellij list-sessions failed (exit {proc.returncode}): {message}")
         sessions: dict[str, bool] = {}
         for line in _ANSI_RE.sub("", proc.stdout or "").splitlines():
             fields = line.split()
@@ -1298,21 +1318,13 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         """Kill the baton's own session if present, wait for it to go, and remove its files."""
         probe = self.probe(target, env=env)
         if probe.state == "absent":
+            # A previous stop from the pane may have ended before it could clean up.
+            if self._owns_files(target):
+                self._remove_files(target)
             return False
         if probe.instance is None or not probe.instance.owned:
             raise PortulaError(probe.error or f"zellij: cannot stop session {target.session!r}")
-        # Stopping the session from its own pane ends this process with it, so its files go
-        # first. If the session survives, so does this process, which puts the record back.
-        inside = env.get("ZELLIJ_SESSION_NAME") == target.session
-        if inside:
-            self._remove_files(target)
-        try:
-            killed = self._confirm_stopped(target, env=env)
-        except PortulaError:
-            if inside:
-                with contextlib.suppress(PortulaError):
-                    self._write_launch_record(target)
-            raise
+        killed = self._confirm_stopped(target, env=env)
         self._remove_files(target)
         return killed
 
@@ -1325,8 +1337,9 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
             if exited is None:
                 break
             if exited:  # only a saved, resurrectable entry is left
-                self._run(target, ["delete-session", "--force", target.session], env=env)
-                break
+                self._run(target, ["delete-session", "--force", target.session], env=env, check=True)
+                if target.session not in self._sessions(target, env=env):
+                    break
             if self._monotonic() >= deadline:
                 raise PortulaError(
                     f"zellij: session {target.session!r} was still running {self._stop_timeout:g}s "

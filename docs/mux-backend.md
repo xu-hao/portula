@@ -164,6 +164,18 @@ adding `action list-panes --json --state --command`, when it is present.
 
 ### Lifecycle
 
+On Linux the complete socket pathname is
+`<state-root>/zellij/sock/contract_version_1/<session>`. Count its filesystem
+bytes, including separators. A Linux pathname socket needs a terminating zero
+in its 108-byte address field, leaving 107 bytes for the path. A local bind
+probe accepted 104 and 107 bytes and rejected 108 and 120. With Zellij 0.44.0
+on Linux, sessions at both accepted lengths started, reported a live pane, and
+stopped. At the two longer lengths portula reports the measured byte count and
+limit before launching. A shorter state directory leaves more room for the
+session name. The boundary cases run in `tests/test_zellij_backend.py`.
+Native Windows was not run and its limit is unknown. The Linux check applies
+only when using the Linux Zellij backend.
+
 `start` writes the three files, then runs
 `zellij --config-dir <dir> --config <config.kdl> --layout <layout.kdl> attach
 --create-background <session>`. This one command gets the null device as its
@@ -186,10 +198,11 @@ with `action rename-tab --tab-id <id>`; the tab bar then shows the baton, role,
 repository, generation, host, an optional `saved chat not reopened` note, and the
 key hints. `stop` checks ownership again, runs `kill-session <session>`, polls
 the listing for up to 10 seconds until the name is gone (deleting a saved entry
-if one is left), and only then removes that session's three files. A stop from
-inside the session's own pane, as on a permanent exit, cannot wait: the kill ends
-the process that asked. There the files are removed first, and the launch record
-is written back if the session, and so the process, survives. Other
+if one is left), and only then removes that session's three files. Zellij reports an empty listing with exit code 1 and the
+diagnostic `No active zellij sessions found.`. Other failures leave ownership
+intact and surface the listing error. If a kill from inside the pane ends its
+own caller, the files survive until a subsequent stop confirms absence or a new
+launch writes them. Other
 sessions' folders, the socket folder, and the rest of the state root are not
 touched.
 
@@ -358,10 +371,10 @@ folder and hashed name bound accidents, not a same-user adversary. Zellij kills 
 session by name, and the launch record is the same for every start of a baton, so
 a session re-created under the name between the ownership check and the kill
 would be killed. tmux does not have this gap: it kills by a session ID that is
-never reused. The per-baton start lock keeps portula's own starts out of that
-window when a start stops the old session, but the loop's own stop after its host has
-ended does not take the lock: a `portula coord --force-new` at that moment can lose its
-new session ([#85](https://github.com/xu-hao/portula/issues/85)). The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
+never reused. Both replacement and host-exit cleanup take the same
+per-baton start lock. Under that lock, the exiting loop checks the generation
+again and skips the kill if a replacement won the lock first. An external
+Zellij client can still replace a session without taking portula's lock. The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
 the inherited Zellij variables cleared, in the shell that runs it.
 
 The protocol isolates multiplexer behavior behind two implementations. The batch

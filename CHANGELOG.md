@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Zellij host-exit cleanup shares the start lock with replacements. A failed
+  session listing preserves the launch record for retry. On Linux, Zellij
+  starts report socket paths over 107 bytes before launch (#85).
+
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned
   `agr exec`, or the host's headless CLI without agroute), so it keeps running when the

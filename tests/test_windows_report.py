@@ -44,7 +44,7 @@ def rows(header: str):
 def zellij(tmp_path: Path) -> Zellij:
     fake = FakeZellij()
     backend = mux.ZellijBackend(
-        runner=fake, resolver=lambda env: EXE, python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
+        platform="win32", runner=fake, resolver=lambda env: EXE, python=PYTHON, monotonic=lambda: fake.now, sleep=fake.sleep,
     )
     return Zellij(fake, backend, tmp_path / "state", {})
 

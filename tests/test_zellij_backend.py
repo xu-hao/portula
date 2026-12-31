@@ -772,14 +772,14 @@ def test_stop_confirms_the_exit_and_deletes_a_saved_entry(zellij: Zellij) -> Non
     assert target.launch_path.is_file()  # still its session: the files stay
 
 
-def test_a_stop_from_inside_the_pane_removes_its_files_before_the_kill_ends_it(zellij: Zellij) -> None:
+def test_a_stop_from_inside_the_pane_retains_ownership_until_confirmed(zellij: Zellij) -> None:
     """``kill-session`` ends the process that asked, so nothing after it would run."""
     target = zellij.start()
     inside = {**zellij.env, "ZELLIJ_SESSION_NAME": target.session}
     seen: list[bool] = []
     zellij.fake.on_kill = lambda: seen.append(target.config_dir.exists())
     assert zellij.backend.stop(target, env=inside) is True
-    assert seen == [False] and zellij.fake.sessions == {}
+    assert seen == [True] and zellij.fake.sessions == {}
 
     # From outside, the files go only after the session is confirmed gone.
     target = zellij.start()
@@ -1349,3 +1349,60 @@ def test_posix_views_and_results_keep_their_tmux_names() -> None:
     assert tui._baton_columns() is tui._BATON_COLUMNS
     assert coord.pane_owned_env("tmux") == coord.pane_owned_env(None) == coord._PANE_OWNED_ENV
     assert sys.platform != "win32" and select_mux_backend().name == "tmux"
+
+
+def test_exit_serializes_replacement(zellij: Zellij, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(coord, "SESSION_START_LOCK_TIMEOUT", 0)
+    replacement = ["coord", "--force-new", "--name", "ops", "--host", "codex", "--no-attach"]
+    attempts = []
+
+    def replace_before_kill():
+        zellij.fake.on_kill = None
+        attempts.append(cli(zellij, *replacement, cwd=repo))
+
+    zellij.fake.on_kill = replace_before_kill
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=repo)
+    assert code == 0, err
+    assert attempts[0][0] == 1 and "session-start lock" in attempts[0][2]
+    assert cli(zellij, *replacement, cwd=repo)[0] == 0
+    assert target.session in zellij.fake.sessions
+
+
+def test_failed_listing_keeps_launch_record(zellij: Zellij, tmp_path: Path) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = lambda: zellij.fake.failing.add("list-sessions")
+    code, _, err = cli(zellij, "coord", "--force-new", "--name", "ops", "--host", "codex",
+                       "--no-attach", cwd=tmp_path / "repo")
+    assert code == 1 and "list-sessions refused" in err
+    assert target.session in zellij.fake.sessions and target.launch_path.is_file()
+
+
+def test_long_linux_socket_fails_before_launch(zellij: Zellij, tmp_path: Path) -> None:
+    zellij.backend.platform = "linux"
+    zellij.state_root = tmp_path / ("é" * 60)
+    repo = init_git_repo(tmp_path / "repo")
+    code, _, err = cli(zellij, "coord", "--name", "ops", "--host", "codex", "--no-attach", cwd=repo)
+    assert code == 1 and "107 bytes" in err
+    assert not zellij.fake.commands("attach") and not zellij.fake.sleeps
+
+
+@pytest.mark.parametrize("length", [104, 107, 108, 120])
+def test_linux_socket_boundary(zellij: Zellij, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, length: int) -> None:
+    # Use a relative directory so the number of bytes is independent of the test runner's path.
+    monkeypatch.chdir(tmp_path)
+    zellij.backend.platform = "linux"
+    zellij.state_root = Path("a")
+    target = zellij.target(action="probe")
+    base = len(os.fsencode(target.socket_dir / "contract_version_1" / target.session))
+    zellij.state_root = Path("a" * (1 + length - base))
+    if length <= 107:
+        target = zellij.start()
+        assert zellij.backend.stop(target, env=zellij.env)
+    else:
+        with pytest.raises(PortulaError, match=f"socket path is {length} bytes"):
+            zellij.start()
+        assert not zellij.fake.commands("attach")
