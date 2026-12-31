@@ -239,7 +239,10 @@ def main(argv):
         if len(labels) > 1:
             all_errors.append(f"stable ID {ident} conflicts across files: {sorted(labels)}")
     if args.step:
-        from portula.work_tree import PortulaError, check_ownership
+        # Run the checker from this report's source distribution or checkout.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        from portula.validation import PortulaError
+        from portula.work_tree import check_ownership
 
         try:
             result = check_ownership(args.tracker, args.events)

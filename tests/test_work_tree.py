@@ -136,7 +136,7 @@ def nested(s, step):
 def check_report(s, step, report=None):
     root = Path(__file__).resolve().parents[1]
     return subprocess.run(
-        [sys.executable, str(root / "scripts" / "check-mermaid-diagrams.py"),
+        [sys.executable, "-I", "-S", str(root / "scripts" / "check-mermaid-diagrams.py"),
          str(report or root / "docs" / "coordinator-work-tree.md"), "--step", step,
          "--events", str(s.folder / "events.json"), "--tracker", str(s.folder / "tracker.json")],
         capture_output=True, text=True, check=False,
