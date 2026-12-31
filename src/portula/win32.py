@@ -82,6 +82,7 @@ class Win32Ops:
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     drive_type: Callable[[str], int] = lambda _root: 0  # DRIVE_UNKNOWN
+    volume_root: Callable[[str], Path] | None = None
 
 
 _ops: Win32Ops | None = None
@@ -100,7 +101,7 @@ def get_ops() -> Win32Ops:
             current_user_sid=native.current_user_sid, security=native.security,
             mkdir=native.mkdir, create_file=native.create_file,
             open_lock=native.open_lock, close=native.close,
-            lock=native.lock, unlock=native.unlock, drive_type=native.drive_type,
+            lock=native.lock, unlock=native.unlock, drive_type=native.drive_type, volume_root=native.volume_root,
         )
     return _ops
 
@@ -330,6 +331,7 @@ class _Native:
         signatures = (
             (self.k, "CreateFileW", _PTR, [ctypes.c_wchar_p, _DWORD, _DWORD, _PTR, _DWORD, _DWORD, _PTR]),
             (self.k, "CreateDirectoryW", _BOOL, [ctypes.c_wchar_p, _PTR]),
+            (self.k, "GetVolumeNameForVolumeMountPointW", _BOOL, [ctypes.c_wchar_p, _PTR, _DWORD]),
             (self.k, "GetDriveTypeW", _DWORD, [ctypes.c_wchar_p]),
             (self.k, "CloseHandle", _BOOL, [_PTR]),
             (self.k, "LocalFree", _PTR, [_PTR]),
@@ -359,6 +361,12 @@ class _Native:
 
     def close(self, handle: int) -> None:
         self._ok(self.k.CloseHandle(handle))
+
+    def volume_root(self, mount: str) -> Path:
+        # The volume GUID path names the root independently of the drive-letter mapping.
+        name = ctypes.create_unicode_buffer(50)
+        self._ok(self.k.GetVolumeNameForVolumeMountPointW(mount, name, len(name)))
+        return Path(name.value)
 
     def drive_type(self, root: str) -> int:
         return self.k.GetDriveTypeW(root)

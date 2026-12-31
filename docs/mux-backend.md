@@ -322,12 +322,17 @@ Those characters are `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, and control charact
 before and after it, the prompt example above, and the rule for `agr` and `quota_cmd`.
 
 The scratch root is `portula-quota` in Windows' Local AppData known folder on a fixed local
-drive. Portula verifies the root and its ancestors and refuses to use a Git checkout or the
+drive. The drive letter must identify the volume root. A substituted drive
+pointing into a subdirectory fails this check. Portula compares the current and scratch
+directories by filesystem identity, including short names and junction aliases. Portula verifies the root and its ancestors and refuses to use a Git checkout or the
 current directory. It refuses batch launches when it cannot verify those permissions or when
 `TEMP` is a UNC network path. `cmd.exe` can discard a UNC working directory. See the
 [Windows batch launch report](windows-and-mux-backend.md#when-a-batch-file-is-allowed).
 
 ## Limits
+
+Native Git startup, batch execution, npm shim lookup, real ACLs, substituted drives, and
+junctions on a real Windows volume still need native testing.
 
 The batch file rule was derived from how Windows starts batch files. Neither the
 problem nor the refusal has been run on a Windows host: the tests inject the Windows

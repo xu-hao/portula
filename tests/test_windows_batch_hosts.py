@@ -57,14 +57,16 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
     fake = Windows({f"{NATIVE}\\agr.exe", f"{NATIVE}\\howhard.exe", f"{SHIMS}\\claude.cmd", f"{NATIVE}\\codex.exe"})
     real_run, real_popen = subprocess.run, subprocess.Popen
 
+    fixture_dirs = {PureWindowsPath(SHIMS), PureWindowsPath(NATIVE)}
+
     def run(argv, **options):
-        if not str(argv[0]).startswith("C:\\"):
+        if PureWindowsPath(argv[0]).parent not in fixture_dirs:
             return real_run(argv, **options)  # git
         fake.launched.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, json.dumps(fake.usage) if "usage" in argv else "", "")
 
     def popen(argv, *args, **options):  # how the supervisor starts a host
-        if not str(argv[0]).startswith("C:\\"):
+        if PureWindowsPath(argv[0]).parent not in fixture_dirs:
             return real_popen(argv, *args, **options)
         fake.launched.append(list(argv))
         proc = real_popen([sys.executable, "-c", fake.host_code], *args, **options)
@@ -80,6 +82,13 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
         monkeypatch.setattr(module, "find_executable", fake.find)
         monkeypatch.setattr(module, "is_batch_file", batch)
     return fake
+
+
+def test_absolute_git_outside_fixture_reaches_subprocess(windows: Windows) -> None:
+    git = r"C:\Missing-Portula-Test-Installation\git.exe"
+    with pytest.raises(FileNotFoundError):
+        subprocess.run([git, "--version"], check=True)
+    assert windows.launched == []
 
 
 def tree(root: Path) -> dict[str, bytes]:
@@ -406,7 +415,10 @@ def batch_scratch(windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     fake.security[drive] = win32.SecurityInfo("S-1-5-32-544", (
         win32.Ace("S-1-5-18", 0x1F01FF), win32.Ace(OTHER, 0x4), win32.Ace(OTHER, 0x1F01FF, flags=8),
     ))
-    monkeypatch.setattr(win32, "_ops", SimpleNamespace(**{**vars(fake.ops), "drive_type": lambda _root: 3}))
+    ops = SimpleNamespace(**vars(fake.ops))
+    ops.drive_type = lambda _root: 3
+    ops.volume_root = lambda _root: drive
+    monkeypatch.setattr(win32, "_ops", ops)
 
     class LocalPath:
         cwd = staticmethod(Path.cwd)
@@ -424,40 +436,49 @@ def batch_scratch(windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     return drive, local_appdata, fake
 
 
-@pytest.mark.parametrize("unsafe_parent", ["current folder", "foreign writable", "ancestor delete child"])
+@pytest.mark.parametrize("unsafe_parent", [
+    "current folder", "short name", "substituted drive", "foreign writable", "ancestor delete child",
+])
 def test_batch_quota_refuses_an_unsafe_scratch_parent(
-    windows: Windows, batch_scratch, monkeypatch: pytest.MonkeyPatch, unsafe_parent: str
+    zellij: Zellij, windows: Windows, batch_scratch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsafe_parent: str
 ) -> None:
     drive, parent, fake = batch_scratch
-    cwd = drive
+    _, _, repo = baton_on(zellij, tmp_path, "codex")
     if unsafe_parent == "current folder":
-        cwd = parent
-        monkeypatch.chdir(cwd)
+        monkeypatch.chdir(parent)
+    elif unsafe_parent == "short name":
+        class ShortName(type(parent)):
+            def stat(self, **kwargs):
+                return parent.stat(**kwargs)
+
+        monkeypatch.setattr(quota.Path, "cwd", staticmethod(lambda: ShortName(drive / "LOCAL~1")))
+    elif unsafe_parent == "substituted drive":
+        monkeypatch.setattr(win32.get_ops(), "volume_root", lambda _root: drive.parent)
     else:
         candidate, mask = (parent, 0x4) if unsafe_parent == "foreign writable" else (parent.parent, 0x40)
         fake.security[candidate] = win32.SecurityInfo(PRIVATE.owner, (*PRIVATE.dacl, win32.Ace(OTHER, mask)))
     monkeypatch.setattr(tempfile, "tempdir", str(parent))
 
-    try:
-        quota.fetch_usage_snapshot(CoordConfig(), cwd=cwd, env={"PATH": "unused"})
-    except PortulaError as exc:
-        assert "cannot prepare a working directory" in str(exc)
-    assert windows.launched == [], f"batch quota launched with an unsafe scratch parent ({unsafe_parent})"
+    code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", cwd=repo)
+    assert code == 1, f"handoff accepted {unsafe_parent}"
+    assert "cannot prepare a working directory" in err
+    assert windows.launched == []
     assert not list(parent.iterdir())
 
 
 @pytest.mark.parametrize("temp", [r"\\server\share\temp", r"\\?\UNC\server\share\temp"])
 def test_batch_quota_refuses_unc_temp(
-    windows: Windows, batch_scratch, monkeypatch: pytest.MonkeyPatch, temp: str
+    zellij: Zellij, windows: Windows, batch_scratch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, temp: str
 ) -> None:
-    drive, parent, _fake = batch_scratch
+    _drive, parent, _fake = batch_scratch
     # The fake filesystem lets the previous implementation create and verify a directory
     # even when the simulated Windows TEMP would put it on a share.
     monkeypatch.setattr(tempfile, "tempdir", str(parent))
-    try:
-        quota.fetch_usage_snapshot(CoordConfig(), cwd=drive, env={"PATH": "unused", "TEMP": temp})
-    except PortulaError as exc:
-        assert "UNC" in str(exc)
+    _, _, repo = baton_on(zellij, tmp_path, "codex")
+    zellij.env["TEMP"] = temp
+    code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", cwd=repo)
+    assert code == 1, "handoff accepted UNC TEMP"
+    assert "UNC" in err
     assert windows.launched == [], "batch quota launched with UNC TEMP"
 
 

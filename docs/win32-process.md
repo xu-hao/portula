@@ -177,7 +177,9 @@ such files; [the multiplexer report](mux-backend.md#host-programs-and-batch-file
 where portula refuses them.
 
 An allowed quota batch file gets an empty working directory inside `portula-quota` in the
-Windows Local AppData known folder. Portula verifies a fixed local drive, the security of the
+Windows Local AppData known folder. The drive letter must identify the volume root. A substituted drive
+pointing into a subdirectory fails this check. Portula compares the current and scratch
+directories by filesystem identity, including short names and junction aliases. Portula verifies a fixed local drive, the security of the
 scratch root and its ancestors, and that the path sits outside Git checkouts. It refuses UNC
 `TEMP` paths because `cmd.exe` can discard a UNC working directory. The
 [Windows batch launch report](windows-and-mux-backend.md#when-a-batch-file-is-allowed)
@@ -208,7 +210,8 @@ walks through the checks.
   is not an authentication boundary. Different process runtimes do not affect the
   rule: no elapsed-time estimator or probabilistic model is involved.
 - Native Git startup, batch execution in `cmd.exe`, and npm `agr.cmd` locating Node
-  on `PATH` still need a run on real Windows. The tests inject lookup, filesystem
+  on `PATH`, real ACLs, substituted drives, and junctions on a real volume still need a
+  run on Windows. The tests inject lookup, filesystem
   security, and process startup on Linux.
 
 ## Reproduce the examples

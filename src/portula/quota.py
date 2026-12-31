@@ -224,6 +224,13 @@ def _refuse_scratch_checkout(directory: Path, ops: win32.Win32Ops) -> None:
     raise PortulaError(f"quota: batch scratch cannot use a Git checkout at {directory}")
 
 
+def _directory_identity(directory: Path) -> tuple[int, int]:
+    info = directory.stat()
+    if not info.st_ino:
+        raise PortulaError(f"quota: cannot verify the filesystem identity of {directory}")
+    return info.st_dev, info.st_ino
+
+
 def _batch_scratch_root(cwd: Path | None, env: Mapping[str, str], ops: win32.Win32Ops) -> Path:
     # cmd.exe can discard a UNC current directory and start in the Windows directory.
     if any(key.upper() == "TEMP" and ntpath.normcase(value).startswith("\\\\") for key, value in env.items()):
@@ -238,10 +245,15 @@ def _batch_scratch_root(cwd: Path | None, env: Mapping[str, str], ops: win32.Win
         raise PortulaError("quota: Windows Local AppData must be on a fixed local drive for batch commands")
 
     ancestors = [Path(str(directory)) for directory in (*reversed(windows_path.parents), windows_path)]
+    if ops.volume_root is None or _directory_identity(ancestors[0]) != _directory_identity(
+        ops.volume_root(windows_path.anchor)
+    ):
+        raise PortulaError("quota: the Local AppData drive letter must identify a volume root")
     parent = ancestors[-1]
     root = parent / "portula-quota"
-    start_dirs = (cwd.absolute() if cwd is not None else None, Path.cwd())
-    if parent in start_dirs or root in start_dirs:
+    start_dirs = (Path.cwd(),) if cwd is None else (cwd, Path.cwd())
+    start_ids = {_directory_identity(start) for start in start_dirs}
+    if _directory_identity(parent) in start_ids:
         raise PortulaError("quota: batch scratch cannot use the current directory")
     win32.check_scratch_ancestors(ancestors, ops=ops)
     for directory in ancestors:
@@ -251,6 +263,8 @@ def _batch_scratch_root(cwd: Path | None, env: Mapping[str, str], ops: win32.Win
     except FileExistsError:
         pass  # Concurrent launches can share a verified root.
     win32.check_private(root, ops=ops)
+    if _directory_identity(root) in start_ids:
+        raise PortulaError("quota: batch scratch cannot use the current directory")
     _refuse_scratch_checkout(root, ops)
     return root
 

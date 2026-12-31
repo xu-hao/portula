@@ -410,6 +410,11 @@ keep the caller-selected working directory. [Windows command search](https://lea
    for the Local AppData known folder and requires a drive-letter path on a fixed local drive.
    `GetDriveTypeW` returns `3` for a fixed drive and `4` for a network drive, even when the
    network drive has a drive letter. [Windows drive types](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
+   A substituted drive can also return `3` while hiding the ancestors above its target.
+   Portula requests the volume GUID path, a drive-letter-independent name for the volume
+   root. The drive root and GUID root must have the same filesystem identity (device and
+   file identifier). If the lookup fails or the identifiers differ, the walk stops before
+   accepting any permissions. [Volume mount point lookup](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolumenameforvolumemountpointw)
 2. Portula checks every ancestor from the volume root through Local AppData. The
    **discretionary access control list** (DACL) describes which Windows identities may
    access an object. A grant of `0x40` (`FILE_DELETE_CHILD`) can let another user delete
@@ -420,7 +425,9 @@ keep the caller-selected working directory. [Windows command search](https://lea
    under a Git checkout. The trusted identities for ancestors are the current user, Windows
    System, and the built-in Administrators group. [Windows file access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
 3. On the first invocation, Portula creates `portula-quota` under Local AppData with a
-   user-only DACL. It checks the root on every invocation, then creates and verifies a fresh,
+   user-only DACL. It compares both Local AppData and the scratch root with the process
+   and coordinator start folders by filesystem identity. An 8.3 short name or a junction
+   can spell the same directory differently and still match. It checks the root on every invocation, then creates and verifies a fresh,
    initially empty user-only working directory under it. A simple read uses 1 directory. A
    refresh that needs a probe uses 3 directories, for show, probe, and show again. After each
    invocation Portula tries to remove the directory. A later launch starts with a fresh one.
@@ -428,6 +435,7 @@ keep the caller-selected working directory. [Windows command search](https://lea
 | Scenario | Batch launches |
 | --- | --- |
 | Local `TEMP`, verified Local AppData, quota refresh needs a probe | 3, each in its own directory |
+| A substituted drive hides even 1 ancestor, or a start-folder alias identifies the scratch root | 0 |
 | Local AppData is the current folder, or grants another user permission to create a subdirectory | 0 |
 | An ancestor grants another user `FILE_DELETE_CHILD`, even with a private leaf | 0 |
 | `TEMP` is UNC, even with a local scratch candidate | 0 |
@@ -620,6 +628,7 @@ gives that answer. This list has not been run:
 | **ConPTY**, the Windows layer between a console program and its terminal | A host's screen, resizing, and colors inside a Zellij pane, and that a detached session outlives its terminal |
 | Key delivery | That `Ctrl+]` arrives as one of its two bound forms, in Windows Terminal and in the older console |
 | Permissions | That a new folder has exactly 1 entry, that files inherit it, and that a second account is locked out |
+| Drive aliases | Verification of substituted drives and volume GUID roots on a real volume |
 | Reparse points | That junctions are refused on a real drive, and how folders of file-sync tools are marked |
 | Locks | That two processes exclude each other with `LockFileEx`, and that Windows releases the lock of a killed one |
 | Ending a host | That a host that stays is ended with its children, that the next host gets a usable console, and which workers go on |

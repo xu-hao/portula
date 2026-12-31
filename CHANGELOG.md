@@ -280,8 +280,10 @@
   batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
   directory under the verified `portula-quota` scratch root in Windows Local AppData.
   Refuse the batch launch when the scratch path cannot be verified on a fixed local
-  drive outside a checkout or `TEMP` is UNC. Native Git startup, batch execution, and
-  npm shim lookup still need verification on real Windows (#88).
+  drive outside a checkout or `TEMP` is UNC. Verify that the drive letter names a volume
+  root and compare the scratch and current folders by filesystem identity so aliases match.
+  Native Git startup, batch execution, npm shim lookup, real ACLs, substituted drives, and
+  junctions on a real volume still need verification on Windows (#88).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
