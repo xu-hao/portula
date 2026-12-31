@@ -151,6 +151,8 @@ class Codex:
 
 @pytest.fixture
 def codex(tmp_path: Path) -> Iterator[Codex]:
+    if sys.platform == "win32":
+        pytest.skip("requires the POSIX tmux fixture and the stand-in's Unix-socket server")
     stand_in = Codex(tmp_path / "codex-bin", init_git_repo(tmp_path / "repo"))
     try:
         yield stand_in

@@ -533,12 +533,17 @@ def test_sdist_member_contract(tmp_path, verifier, suffix, mode, expected):
 
 @pytest.mark.parametrize("path", ["CLAUDE.md", "README.md"])
 def test_sdist_rejects_unexpected_symlink(tmp_path, verifier, path):
-    expected = "symlink to 'AGENTS.md'" if (ROOT / path).is_symlink() else "regular file"
+    expected = "regular file"
+    if path == "CLAUDE.md" and (ROOT / path).is_symlink():
+        expected = "symlink to 'AGENTS.md'"
     version = verifier.read_checkout_version()
     name = f"portula-{version}/{path}"
     sdist = tmp_path / "test.tar.gz"
     write_sdist(sdist, version, links={name: "LICENSE"})
-    with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*expected \d{{4}} {re.escape(expected)}"):
+    with pytest.raises(
+        AssertionError,
+        match=rf"{re.escape(name)} \(\d{{4}} symlink to 'LICENSE', expected \d{{4}} {re.escape(expected)}\)",
+    ):
         verifier.check_sdist(sdist, version)
 
 

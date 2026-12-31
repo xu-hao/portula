@@ -285,15 +285,16 @@ def test_a_conflicting_role_needs_force_new(world: World) -> None:
 
 def test_a_coordinator_started_from_a_delegated_session_inherits_none_of_it(world: World) -> None:
     baton = world.start(world.app, "--name", "billing")["baton"]
+    state_root = world.app.parent / "state"
     delegated = {
         "PORTULA_ROLE": "leaf-worker", "PORTULA_LABEL": "Ticket", "PORTULA_PARENT_NODE": "epic:1",
         "PORTULA_WORKSTREAM": "x", "PORTULA_BATON_WORKSTREAM": "x", "CODEX_THREAD_ID": "w-1", "KEEP": "1",
     }
-    child = coord.build_child_env(baton, state_root=Path("/state"), base_env=delegated)
+    child = coord.build_child_env(baton, state_root=state_root, base_env=delegated)
     assert child == {
         "KEEP": "1", "PORTULA_COORD_MANAGED": "1", "PORTULA_BATON_NAME": "billing",
         "PORTULA_BATON_ROLE": "portfolio-coordinator", "PORTULA_BATON_GENERATION": "1",
-        "PORTULA_ROLE": "portfolio-coordinator", "PORTULA_STATE_DIR": "/state", "PORTULA_HOST": "codex",
+        "PORTULA_ROLE": "portfolio-coordinator", "PORTULA_STATE_DIR": str(state_root), "PORTULA_HOST": "codex",
     }
 
 
@@ -343,10 +344,15 @@ def test_invalid_names_are_refused(world: World, bad: str) -> None:
     assert "baton" in world.fail(world.app, "coord", "--host", "codex", "--name", bad)
 
 
-def test_a_repository_git_cannot_read_is_not_mistaken_for_no_repository(world: World, tmp_path: Path) -> None:
+def test_a_repository_git_cannot_read_is_not_mistaken_for_no_repository(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     bin_dir = tmp_path / "broken-git"
     write_executable(bin_dir / "git", "import sys\nsys.exit('fatal: detected dubious ownership')\n")
     env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    if sys.platform == "win32":
+        # CreateProcess finds bare git.exe using the parent's PATH.
+        monkeypatch.setenv("PATH", env["PATH"])
     assert "dubious ownership" in world.fail(world.app, "coord", "--host", "codex", env=env)
     assert world.ok(world.app, "status", env=env)["coordinator_batons"] == []
 
