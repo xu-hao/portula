@@ -821,6 +821,73 @@ def test_two_workers_with_the_same_explicit_parent_both_register(
     ]
 
 
+@pytest.mark.parametrize("marker", [{}, LAUNCH_ID], ids=["legacy", "launch-id"])
+def test_two_delegated_project_coordinator_siblings_can_both_resume(
+    repo: Path, detached_project_env: dict[str, str], marker: dict[str, str]
+) -> None:
+    launch = {**detached_project_env, **marker}
+    start(repo, "coordinator", launch)
+    child = {**launch, "PORTULA_PARENT_NODE": "claude:coordinator"}
+    for session in ("child-a", "child-b"):
+        assert context(start(repo, session, child)) == "portula: role=project-coordinator"
+
+    assert context(start(repo, "child-a", child, source="resume")) == "portula: role=project-coordinator"
+    assert context(start(repo, "child-b", child, source="resume")) == "portula: role=project-coordinator"
+
+
+def test_an_already_known_coordinator_can_resume_after_a_matching_launch_correction(
+    repo: Path, detached_project_env: dict[str, str]
+) -> None:
+    original = {**detached_project_env, "PORTULA_PROJECT_LAUNCH_ID": "11111111-1111-4111-8111-111111111111"}
+    corrected = {**detached_project_env, "PORTULA_PROJECT_LAUNCH_ID": "22222222-2222-4222-8222-222222222222"}
+    start(repo, "coordinator", original)
+    org(repo, original, "done", "claude:coordinator", "--outcome", "completed")
+
+    assert context(start(repo, "helper", corrected)) == "portula: role=project-coordinator"
+    org(repo, corrected, "done", "claude:helper")
+    register_coordinator(
+        repo, corrected, "claude:coordinator", "--session-id", "coordinator", "--label", "alpha:goal"
+    )
+
+    resumed = start(repo, "coordinator", corrected, source="resume")
+    assert context(resumed) == "portula: role=project-coordinator"
+    assert start(repo, "late-helper", corrected) == {}
+    assert alpha_rows(repo, corrected) == [
+        ("claude:coordinator", COORDINATOR, "active"), ("claude:helper", COORDINATOR, "done"),
+    ]
+
+
+def test_antigravity_pre_invocation_suppresses_a_displaced_launch_owner(
+    repo: Path, tmp_path: Path, detached_project_env: dict[str, str]
+) -> None:
+    launch = {**detached_project_env, **LAUNCH_ID}
+    helper_payload = {"conversationId": "helper", "source": "startup", "cwd": str(repo)}
+    owner_payload = {"conversationId": "coordinator", "source": "startup", "cwd": str(repo)}
+    hook("session-start", helper_payload, cwd=repo, host="agy", **launch)
+    assert hook("session-start", owner_payload, cwd=repo, host="agy", **launch) == {}
+
+    org(repo, launch, "done", "agy:helper")
+    org(
+        repo, launch, "register", "--id", "agy:coordinator", "--role", "project-coordinator",
+        "--parent", "pf:x", "--project", "alpha", "--label", "alpha:goal", "--host", "agy",
+        "--session-id", "coordinator",
+    )
+    owner = hook("session-start", owner_payload, cwd=repo, host="agy", **launch)
+    assert owner["injectSteps"][0]["systemMessage"]["systemMessage"] == "portula: role=project-coordinator"
+    assert hook("session-start", {**helper_payload, "source": "resume"}, cwd=repo, host="agy", **launch) == {}
+
+    artifacts = tmp_path / "artifacts"
+    pre_invocation = hook(
+        "pre-invocation",
+        {"conversationId": "helper", "invocationNum": 0, "artifactDirectoryPath": str(artifacts)},
+        cwd=repo,
+        host="agy",
+        **launch,
+    )
+    assert pre_invocation == {}
+    assert not (artifacts / "scratch" / ".portula_hook_state.json").exists()
+
+
 def test_a_successor_with_the_same_legacy_values_registers_after_the_first_is_done(
     repo: Path, detached_project_env: dict[str, str]
 ) -> None:
