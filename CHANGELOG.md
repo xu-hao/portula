@@ -278,7 +278,8 @@
 
 - Verify the wheel and sdist from exported source trees without `.git`, including
   overflow check copies. The source inventory scans `src/portula/` for Python
-  package files and reports directory traversal errors. In a Git checkout the
+  package files, records directory symlinks without following them, and reports
+  directory traversal errors. In a Git checkout the
   verifier compares the artifacts with the index (#97).
 
 - `scripts/check` reports when a native plugin validator is absent from `PATH`

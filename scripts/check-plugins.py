@@ -106,7 +106,7 @@ def main():
         validate_static_payload()
         for name in missing:
             print(f"Skipped {hosts[name]} host plugin validation because {name + suffix} is not on PATH. "
-                  "The landing gate requires it on the host.")
+                  "The landing gate runs it on the host.")
 
     if claude is not None:
         run(claude, "plugin", "validate", str(ROOT), "--strict")

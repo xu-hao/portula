@@ -351,8 +351,11 @@ def test_plain_check_skips_absent_host_validators(native_check):
     result, calls = native_check("success", hosts=(), check_args=())
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    assert "Skipped Claude host plugin validation because claude is not on PATH" in output
-    assert "Skipped Antigravity host plugin validation because agy is not on PATH" in output
+    for host, executable in (("Claude", "claude"), ("Antigravity", "agy")):
+        assert (
+            f"Skipped {host} host plugin validation because {executable} is not on PATH. "
+            "The landing gate runs it on the host."
+        ) in output.splitlines(), output
     assert calls == []
 
 
@@ -750,6 +753,18 @@ def test_git_free_verifier_requires_only_packaged_files_under_src(tmp_path):
         packaged.rename(extra)
         result = run_verifier(checkout)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_git_free_verifier_reports_missing_directory_symlink(tmp_path):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        checkout = verifier_checkout(Path(directory))
+        build_verifier_artifacts(checkout)
+        (checkout / "docs" / "linked-skills").symlink_to("../skills", target_is_directory=True)
+
+        result = run_verifier(checkout)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1, output
+        assert "Missing docs/linked-skills in sdist" in output, output
 
 
 def test_git_free_verifier_reports_unreadable_directory(tmp_path):

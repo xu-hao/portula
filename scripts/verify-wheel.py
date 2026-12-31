@@ -81,13 +81,18 @@ def source_files() -> dict[str, Entry]:
     for directory in (PACKAGE_SOURCE, *SDIST_INCLUDE_DIRS):
         source_dir = ROOT / directory
         try:
-            source_dir.lstat()
+            mode = source_dir.lstat().st_mode
         except FileNotFoundError:
             continue
-        for folder, dirs, files in os.walk(source_dir, onerror=raise_walk_error):
+        if stat.S_ISLNK(mode):
+            paths.append(source_dir)
+            continue
+        for folder, dirs, files in os.walk(source_dir, followlinks=False, onerror=raise_walk_error):
             parent = Path(folder)
             dirs[:] = [name for name in dirs if name not in {"__pycache__", ".pytest_cache"}
                        and parent / name != ROOT / "docs" / "_build"]
+            # walk lists links to directories in dirs even when it does not follow them.
+            paths.extend(parent / name for name in dirs if (parent / name).is_symlink())
             paths.extend(parent / name for name in files if not name.endswith((".pyc", ".pyo")))
 
     entries = {}
