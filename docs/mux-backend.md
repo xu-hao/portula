@@ -369,20 +369,39 @@ The other programs portula starts on Windows follow the same rule:
 | `codex --help`, `codex queue` | The prompt, for `queue` | Refused as a batch file, like the host |
 | `zellij.exe` | Folder names; the tab title, with the repository name | Only a `.exe` is ever looked up |
 | Pane commands | Folder names | They run `sys.executable`, the native Python |
-| `agr` | None: always `usage show --json` or `usage probe --json` | A batch file is allowed unless its path holds a character that `cmd.exe` acts on (listed below); see [#88](https://github.com/xu-hao/portula/issues/88) |
-| `[coord].quota_cmd` | Only what the user configured | A batch file is allowed unless its path or an argument holds a character that `cmd.exe` acts on (listed below) |
+| `agr` | None: always `usage show --json` or `usage probe --json` | An allowed batch file starts in a fresh private directory under the verified Portula scratch root |
+| `[coord].quota_cmd` | Only what the user configured | A batch file needs the same scratch root and is refused if its path or an argument contains a character listed below |
 | `howhard` | Never started, only looked up | A batch file is allowed |
-| `git` | The repository path | Started by its bare name, which Windows completes with `.exe` only; the folders searched are the subject of [#88](https://github.com/xu-hao/portula/issues/88) |
+| `git` | The repository path | Finds `git.exe` on `PATH` and starts it by absolute path |
 
 Those characters are `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, and control characters.
 `tests/test_windows_batch_hosts.py` asserts the lookup, each refusal with the state
 before and after it, the prompt example above, and the rule for `agr` and `quota_cmd`.
 
+The scratch root is `portula-quota` in Windows' Local AppData known folder on a fixed local
+drive. The drive letter must identify the volume root. A substituted drive
+pointing into a subdirectory fails this check. Portula compares the current and scratch
+directories by filesystem identity, including short names and junction aliases. Portula verifies the root and its ancestors and refuses to use a Git checkout or the
+current directory. It refuses batch launches when it cannot verify those permissions or when
+`TEMP` is a UNC network path. `cmd.exe` can discard a UNC working directory. See the
+[Windows batch launch report](windows-and-mux-backend.md#when-a-batch-file-is-allowed).
+Windows TrustedInstaller is accepted as an ancestor owner; its ownership does not relax
+the restrictions on ACL grants.
+
 ## Limits
 
-The batch file rule was derived from how Windows starts batch files. Neither the
-problem nor the refusal has been run on a Windows host: the tests inject the Windows
-lookup and record what would have been started. Only the file name is judged, so a
+On Windows, the installed CLI reports the repository root when started in a
+child folder containing a sentinel `git.exe`. The sentinel stays unused.
+A batch `agr.cmd` obtains a quota snapshot from a helper on `PATH` while a
+repository-local helper stays unused. This case uses private scratch under a
+disposable profile folder with the runner's ACL. A separate case refuses
+`claude.cmd` before creating state. Another places `agr.cmd` in a path
+containing `&` and checks that refresh reports `agr_refused`.
+Real hosts, npm installer shims finding Node, additional profile layouts,
+substituted drives and junctions in the scratch path still need native coverage.
+macOS was not run for this change.
+
+Only the file name is judged, so a
 native `.exe` that itself starts a batch file with its arguments (as some shim
 generators produce) is not detected, and nothing bounds that case. A handoff judges the
 `PATH` of the terminal that runs it; if the pane has another `PATH`, the check in the
@@ -391,10 +410,7 @@ the outgoing host has already left or been ended by the pane, as after [any
 handoff](baton-protocol.md#ending-the-host-whose-baton-has-left). On Windows it does not restore the console mode of a host it
 ended, so that error can be hard to read, and `Enter` may not close the pane (not verified). Only a
 handoff to `codex` with `--pre-create` checks that the host is installed; for the others
-a missing one is reported in the pane. An
-allowed batch file such as `agr.cmd` runs in the start folder, where `cmd.exe` looks for
-the programs that the file names before it searches `PATH`; a native `agr.exe`
-avoids that, and [#88](https://github.com/xu-hao/portula/issues/88) tracks it.
+a missing one is reported in the pane. Linux tests also exercise injected process launches.
 
 The Zellij backend has been exercised through an injected command runner
 (`tests/test_zellij_backend.py`) and tested on Linux builds of Zellij 0.44.0, 0.45.1,
@@ -426,9 +442,9 @@ baton has a newer active generation, the loop skips the kill to protect a
 replacement. An external Zellij client can still replace a session without
 taking portula's lock. The check for an omitted session assumes Zellij's
 contract-version-1 discovery path. Windows pipe naming and wait results were
-tested through injected Win32 calls on Linux. Native Windows and macOS were
-not run. Concurrent Windows start/stop locking, actual PowerShell attachment,
-and the Windows socket limit remain unverified. The printed PowerShell attach line leaves
+tested through injected Win32 calls on Linux. On Windows, host-exit cleanup waits for the replacement start lock to be released
+before stopping the session. Other start/stop interleavings, PowerShell attachment
+and the Windows socket limit remain unverified. macOS was not run. The printed PowerShell attach line leaves
 `ZELLIJ_SOCKET_DIR` set, and the inherited Zellij variables cleared, in the shell
 that runs it.
 

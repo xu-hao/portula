@@ -159,8 +159,12 @@ directory. The default suffix order is `.COM;.EXE;.BAT;.CMD`. An explicit suffix
 is preserved. Callers can inject `is_file` for deterministic tests. `find_executable`,
 which finds the hosts, `agr`, `howhard`, and a `quota_cmd` given by name, first makes
 this search with `.EXE` alone, so `C:\b\claude.exe` wins over `C:\a\claude.cmd` whatever the folder order.
-Zellij is searched for as `zellij.exe` only, and `git` is started by its bare name without
-this search ([#88](https://github.com/xu-hao/portula/issues/88)).
+Zellij and Git are searched for as `zellij.exe` and `git.exe` respectively. With 1
+`git.exe` in the start folder and 1 `git.exe` in a `PATH` directory, repository
+discovery calls the `PATH` executable twice by its absolute path, first for the
+common directory and then for the worktree root. If `PATH` contains only `git.cmd`,
+portula launches Git 0 times. The lookup trusts the directories the user explicitly
+puts in `PATH`. Linux and macOS continue to start Git by name. [Windows process creation](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
 
 `quote_win_cmdline` uses the standard library's Windows CRT quoting rules for
 `CreateProcess`: pass a normal executable path in `argv[0]`, and spaces, empty
@@ -171,6 +175,15 @@ is not shell escaping: `.cmd`/`.bat` files require a separate shell invocation,
 and neither `cmd.exe` nor PowerShell quoting is supplied here. `is_batch_file` tells
 such files; [the multiplexer report](mux-backend.md#host-programs-and-batch-files) says
 where portula refuses them.
+
+An allowed quota batch file gets an empty working directory inside `portula-quota` in the
+Windows Local AppData known folder. The drive letter must identify the volume root. A substituted drive
+pointing into a subdirectory fails this check. Portula compares the current and scratch
+directories by filesystem identity, including short names and junction aliases. Portula verifies a fixed local drive, the security of the
+scratch root and its ancestors, and that the path sits outside Git checkouts. It refuses UNC
+`TEMP` paths because `cmd.exe` can discard a UNC working directory. The
+[Windows batch launch report](windows-and-mux-backend.md#when-a-batch-file-is-allowed)
+walks through the checks.
 
 ## Limits and safeguards
 
@@ -196,6 +209,13 @@ where portula refuses them.
   by the same user can alter its command line or mimic a host; process inspection
   is not an authentication boundary. Different process runtimes do not affect the
   rule: no elapsed-time estimator or probabilistic model is involved.
+- The Windows workflow has exercised Git lookup with a repository-local `git.exe`
+  sentinel and a real Git launch from `PATH`. It has also exercised a batch `agr.cmd`
+  with a repository-local program sentinel and a private Local AppData scratch
+  directory with its ACL on the runner. npm installer shims, real hosts,
+  additional profile layouts, substituted drives, and junctions on a real volume
+  remain unverified; macOS was not run for this change. Linux tests also inject
+  lookup, filesystem security, and process startup.
 
 ## Reproduce the examples
 
@@ -204,6 +224,10 @@ layouts, the 6-byte Unicode example, the largest accepted buffer, native DLL-cal
 arguments, resource cleanup, and failure paths with deterministic injected data.
 The existing process/hook tests retain the Linux behavior checks. These tests do
 not replace native Windows integration coverage of the actual DLLs.
+
+`tests/test_win32_files.py` checks Git discovery through the CLI and records what
+would launch. The Windows native test also ran the CLI with a repository-local
+`git.exe` sentinel and verified that Git from `PATH` handled the repository.
 
 The API contracts are documented by Microsoft:
 [Toolhelp process entries](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w),

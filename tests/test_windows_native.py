@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 import json
 import os
 import secrets
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import time
 from typing import TYPE_CHECKING
+import uuid
 
 import pytest
 
@@ -110,9 +112,15 @@ def native(tmp_path: Path) -> dict:
             "state": tmp_path / "s", "mux_env": mux_env, "zellij": zellij}
 
 
-def cli(native: dict, *argv: str, check: bool = True) -> subprocess.CompletedProcess:
+@pytest.fixture(scope="session")
+def real_local_appdata() -> str:
+    # Resolve before private_home redirects USERPROFILE for individual tests.
+    return win32._Native().known_folder("LOCALAPPDATA")
+
+
+def cli(native: dict, *argv: str, check: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess:
     result = subprocess.run(
-        [str(CLI), *argv], env=native["env"], cwd=native["repo"],
+        [str(CLI), *argv], env=native["env"], cwd=cwd or native["repo"],
         capture_output=True, encoding="utf-8", errors="replace", timeout=75,
     )
     # Do not dump full CLI invocations or output from an environment snapshot.
@@ -345,20 +353,20 @@ def test_batch_host_refuses_the_prompt_before_state_changes(native: dict) -> Non
     assert not (native["out"] / "claude").exists()
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #88: repository-local git.exe was started")
 def test_repository_local_git_is_never_executed(native: dict) -> None:
-    standin(native["repo"], "git")
-    result = cli(native, "status", "--json", check=False)
+    # Without Git, status falls back to its working directory.
+    start = native["repo"] / "nested"
+    standin(start, "git")
+    result = cli(native, "status", "--json", cwd=start, check=False)
     if (native["out"] / "unexpected-git").exists():
         raise KnownWindowsFailure("the repository-local git.exe wrote its sentinel")
     assert result.returncode == 0, result.stderr
     assert Path(json.loads(result.stdout)["capture_root"]) == native["repo"]
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #88: agr.cmd started a program from the repo")
-def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
+def test_batch_agr_does_not_start_programs_from_the_repo(
+    native: dict, monkeypatch: pytest.MonkeyPatch, real_local_appdata: str
+) -> None:
     (native["bin"] / "agr.exe").unlink()
     (native["bin"] / "agr.cmd").write_text("@win-ci-tool.exe\n", encoding="ascii")
     standin(native["repo"], "win-ci-tool")
@@ -367,12 +375,23 @@ def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
         'print(\'{"format":"agroute-usage-snapshot-v1","agents":{}}\')\n', encoding="ascii",
     )
     write_windows_executable(benign)
+    # The runner's test temp drive has an untrusted root owner. Use a disposable
+    # profile directory and keep private_home's isolated child environment.
+    ops = win32.get_ops()
+    scratch = Path(real_local_appdata) / f"portula-test-{uuid.uuid4().hex}"
+    ops.mkdir(scratch)
     try:
-        snapshot = quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
-    except PortulaError as exc:
-        if (native["out"] / "unexpected-win-ci-tool").exists():
-            raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel") from exc
-        raise
+        monkeypatch.setattr(win32, "_ops", replace(
+            ops, known_folder=lambda name: str(scratch) if name == "LOCALAPPDATA" else ops.known_folder(name),
+        ))
+        try:
+            snapshot = quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
+        except PortulaError as exc:
+            if (native["out"] / "unexpected-win-ci-tool").exists():
+                raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel") from exc
+            raise
+    finally:
+        shutil.rmtree(scratch)
     if (native["out"] / "unexpected-win-ci-tool").exists():
         raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel")
     assert snapshot["format"] == "agroute-usage-snapshot-v1"
