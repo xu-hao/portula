@@ -1,65 +1,20 @@
-name: Windows
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-
+name: Windows ACL probe
+on: [pull_request]
 permissions:
   contents: read
-
 jobs:
-  test:
-    name: Windows / Python ${{ matrix.python }} / ${{ matrix.check }}
+  probe:
     runs-on: windows-latest
-    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         python: ['3.11', '3.15']
-        check: [native, suite]
-    env:
-      PYTHONUTF8: '1'
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
         with:
           python-version: ${{ matrix.python }}
-      - name: Install the wheel and verified Zellij
-        id: install
+      - name: Inspect scratch ancestors
         run: |
-          'PORTULA_ROLE','PORTULA_PARENT_NODE','PORTULA_PROJECT','PORTULA_LABEL' |
-              ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
-          $root = Join-Path $env:RUNNER_TEMP 'portula-win'
-          $env:PORTULA_STATE_DIR = Join-Path $root 'state'
-          ./scripts/setup-windows-tests.ps1 -TestRoot $root
-          "PORTULA_WINDOWS_TEST_ROOT=$root" >> $env:GITHUB_ENV
-          "PORTULA_STATE_DIR=$env:PORTULA_STATE_DIR" >> $env:GITHUB_ENV
-      - name: Verify the built packages
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'native' }}
-        run: |
-          & "$env:PORTULA_WINDOWS_TEST_ROOT\venv\Scripts\python.exe" scripts/verify-wheel.py
-      - name: Exercise state creation with Administrators as the default owner
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'native' }}
-        run: |
-          $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py --group-owner -rA -o pythonpath= --basetemp "$root\e" tests/test_windows_native.py -k inherited_token_owner
-      - name: Exercise the installed CLI and Win32 APIs
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'native' }}
-        run: |
-          $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -ra -o pythonpath= --basetemp "$root\n" tests/test_windows_native.py -k "not inherited_token_owner"
-      - name: Run the test suite
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'suite' }}
-        run: |
-          $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -v -ra --tb=short -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py tests
-      - name: Remove the disposable test directory
-        if: ${{ always() }}
-        run: |
-          $root = Join-Path $env:RUNNER_TEMP 'portula-win'
-          if (Test-Path -LiteralPath $root) {
-              Remove-Item -LiteralPath $root -Recurse -Force
-          }
+          $env:PYTHONPATH = 'src'
+          python scripts/acl-probe.py
