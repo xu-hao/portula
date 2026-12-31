@@ -72,10 +72,18 @@ portula handoff --check --json
   target percentage. It never selects a host that agroute refuses.
 - **No eligible target:** `portula handoff --auto` returns
   `"status": "no_eligible_target"` and leaves the active baton untouched. With agroute's
-  limits portula then waits (`"handoff_requested": true`): it keeps the prompt, the status
-  bar names the host and the reset it waits for, and the pane hands off by itself once
-  agroute allows a host. Keep working meanwhile and keep the tickets current. In the
-  fallback nothing is kept: check again at a later turn boundary.
+  limits portula waits. `handoff --check` is read-only, so when `waiting` is set and
+  `handoff_requested` is `false`, post the current ticket state and run
+  `portula handoff --auto --prompt-file <path> --reason "<summary>"` to register the
+  request. If agroute's host-limit rule reports `cooldown_active` without a request, run it
+  too. It keeps the prompt; a later `--auto` replaces it, including when an eligible target
+  is available but the handoff is still in cooldown. The status bar names a host
+  and its next reset when known. A running pane loop checks again and hands off once its
+  quota and cooldown checks allow it. Keep tickets current while the request waits. In
+  the percentage fallback, no request is kept: check again at a later turn boundary. A
+  request expires when the active host's limiting window resets; without a reported reset
+  time it cannot expire by time alone. If that host becomes exhausted and the request has no
+  prompt, the pane uses the recovery prompt.
 
 Explicit `--host` on `portula coord` and `--to <host>` on `portula handoff` skip
 snapshot evaluation. Every `portula coord` still requires agroute (`agr`) and

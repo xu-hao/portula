@@ -209,6 +209,32 @@ def _host_pools(
     return pools
 
 
+def _tier_pools(
+    entry: Mapping[str, object], limits: Mapping[str, float]
+) -> dict[str, dict[str, dict[str, object]]]:
+    """Keep per-tier windows for describing when a model-tier refusal may clear."""
+    tiers = entry.get("tiers")
+    if not isinstance(tiers, dict):
+        return {}
+    calibration = entry.get("host_credit_calibration")
+    pools: dict[str, dict[str, dict[str, object]]] = {}
+    for name, raw in tiers.items():
+        if not isinstance(name, str) or not isinstance(raw, dict):
+            continue
+        if name.endswith("-5h"):
+            group, window_name = name[:-3], "session_5h"
+        elif name.endswith("-weekly"):
+            group, window_name = name[:-7], "weekly_7d"
+        else:
+            continue
+        pools.setdefault(group, {})[window_name] = {
+            "used_pct": _finite(raw.get("used_pct")),
+            "reset_at": _optional_utc(raw.get("reset_at")),
+            "limit_pct": _host_limit_pct(limits, calibration, group=group, window=window_name),
+        }
+    return pools
+
+
 def _counted_pool(
     info: Mapping[str, object], now_dt: datetime | None = None
 ) -> tuple[dict[str, dict[str, object]], float | None]:
@@ -248,19 +274,11 @@ def _rule(info: Mapping[str, object]) -> str:
     return RULE_PERCENTAGES if info["pools"] is None else RULE_HOST_LIMIT
 
 
-def _past_last_known_limit(info: Mapping[str, object]) -> bool:
-    """Whether agroute lost the figure of a window that was past its host limit and has not reset."""
-    room = info["effective_headroom_pct"]
-    return bool(info["restored"]) and info["pools"] is not None and room is not None and room <= 0.0
-
-
 def _host_refusals(info: Mapping[str, object]) -> list[str]:
     """Why agroute does not allow this as a host; empty when it does."""
     if info["eligible_as_host_native"] is not True:
         detail = info.get("host_native_exclusion_reason")
         return [str(detail) if detail else "eligible_as_host_native is false"]
-    if _past_last_known_limit(info):
-        return ["past agroute's host limit at the last known usage, and the window has not reset"]
     return []
 
 
@@ -344,6 +362,7 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
             "session_5h_used_pct": s5_used,
             "weekly_7d_used_pct": w7_used,
             "pools": _host_pools(lower_name, entry, limits) if limits is not None else None,
+            "tier_pools": _tier_pools(entry, limits) if limits is not None else {},
             "restored": False,
         }
         _set_headroom(agents[lower_name])
@@ -808,10 +827,12 @@ def _quota_back_at(info: Mapping[str, object], now_dt: datetime) -> tuple[bool, 
     times: list[str | None] = []
     if info["rate_limited"] or info["cooldown_until"] is not None:
         times.append(info["cooldown_until"])
-    if info["pools"] is not None:
-        # A pool is back when the last of its full windows resets; one pool is enough.
+    # A pool becomes usable after its last full window resets; any alternative pool is enough.
+    for pools in (info.get("pools"), info.get("tier_pools")):
+        if not isinstance(pools, Mapping) or not pools:
+            continue
         ends: list[str | None] = []
-        for pool in info["pools"].values():
+        for pool in pools.values():
             full = [
                 w["reset_at"]
                 for w in pool.values()

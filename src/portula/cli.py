@@ -753,9 +753,10 @@ def _format_handoff_result_text(result: Mapping[str, object]) -> str:
         assert isinstance(check, Mapping)
         if check["waiting"] is not None:
             lines.append(f"waiting: {_format_wait(check)}")
+        if result["handoff_requested"]:
             lines.append(
-                f"The request is kept: the baton's pane looks again every {result['check_again_seconds']:g} s "
-                "and hands off by itself once agroute allows a host."
+                f"The request is kept. If the baton's pane loop is running, it looks again every "
+                f"{result['check_again_seconds']:g} s and hands off by itself when its quota and cooldown checks allow it."
             )
         return "\n".join([*lines, *_format_rule_lines(check)]) + "\n"
     lines = [str(result["instructions"])]

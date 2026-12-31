@@ -889,7 +889,7 @@ whose program is on the pane's `PATH` (on Windows as a native `.exe`), the loop:
 
 The loop does **not** fail over:
 
-- a host that is only low (any window below 100%) or whose usage is unknown. Leaving
+- a host that is only low (no window at 100%) or whose usage is unknown. Leaving
   early stays the job of `portula handoff --auto`. When that found no host under its host
   limit, the loop makes the requested handoff later (see
   [waiting for a host](#waiting-for-a-host));
@@ -1148,19 +1148,29 @@ worked numbers and the cases where it must not trigger.
 
 With agroute's limits, `no_eligible_target` means that portula waits. `waiting` in the JSON
 result, a `waiting:` line, and the status bar name the hosts whose quota comes back, the first
-one first, and when, if agroute reports the time (`next_reset_at`):
+one first, and when, if agroute reports the time (`next_reset_at`). A model-tier refusal is
+included, and its reset time is shown when agroute reports it:
 
 ```text
 waiting: agroute allows neither codex nor another host now; portula keeps the baton on codex, waiting for claude (resets 2026-12-16T10:00:00Z)
 ```
 
-`handoff --auto` also keeps the request, with its `--prompt` and `--reason`, in
-`handoff-request-<hash>.json` in the state folder (`handoff_requested` is then `true`, there
-and in `--check`). The baton's pane looks again every `quota_check_seconds` and makes the
-handoff, with trigger `low-credit`, as soon as agroute allows a host, `cooldown_seconds` have
-passed and no org node under the baton is `waiting`. A pane that is closed looks again after
-`portula attach`; one started with `--no-loop` does not. `--pre-create` and
-`--resume-session-id` are not kept.
+`handoff --check` is read-only; it does not keep a request. When `waiting` is set and
+`handoff_requested` is `false`, run `handoff --auto --prompt-file PATH --reason TEXT` to
+register one. It keeps the prompt and reason in `handoff-request-<hash>.json` in the state
+folder (`handoff_requested` is then `true`, there and in `--check`). If agroute refuses the
+active host and `--auto` cannot hand off because the cooldown is active, it also keeps or
+replaces the request and reports `handoff_requested: true`.
+
+The request is bound to the active baton generation and the reset time of the limiting active
+window. It is dropped when that reset passes, when the active host becomes allowed again, or
+by any handoff, release or new baton. If agroute gives no reset time, portula cannot expire
+the request by time alone. A running pane loop checks again every `quota_check_seconds` and
+makes the handoff, with trigger `low-credit`, as soon as agroute allows a host, the cooldown
+has passed and no org node under the baton is `waiting`. A closed pane looks again after
+`portula attach`; an attachment started with `--no-loop` does not. `--pre-create` and
+`--resume-session-id` are not kept. If the active host becomes hard-exhausted while a pending
+request has no prompt, the pane uses the normal failover path and sends its recovery prompt.
 
 A later `--auto` replaces the request. It is dropped when the active host is under its limit
 again, and by any handoff, release or new baton. To cancel it, delete the file.

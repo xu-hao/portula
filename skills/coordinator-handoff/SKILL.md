@@ -31,8 +31,8 @@ the baton across handoffs.
    per-operation live approval, or while a session-bound command that is unsafe
    to cut off midway (such as a package upload or data migration) is running.
    Resolve the gate or operation first; hand off manually only if the owner asks.
-3. **Detach external work and transfer the single baton:** when
-   `should_handoff` is `true` and no gate blocks the handoff:
+3. **Detach external work and transfer the single baton:** when no gate blocks
+   the handoff:
    - inventory in-flight work and post full state on every owning ticket so
      external jobs keep running and the successor continues from the ticket
      comments alone (if the optional agrein handoff skill is installed, follow
@@ -40,28 +40,35 @@ the baton across handoffs.
    - name each detached coordinator (route ID, run folder, org row), which keeps
      running, and record the state of each native subagent, which stops when this
      TUI exits;
-   - write only a short successor prompt (pointing to those ticket comments,
-     the immediate next checks, and the governing rules) and run
-     `portula handoff --auto --prompt-file <path> --reason "<summary>"` (adding
-     `--pre-create` when pre-warming a supported target session);
+   - when `should_handoff` is `true`, write only a short successor prompt
+     (pointing to those ticket comments, the immediate next checks, and the
+     governing rules) and run `portula handoff --auto --prompt-file <path>
+     --reason "<summary>"` (adding `--pre-create` when pre-warming a supported
+     target session);
+   - when quota `waiting` is set, or agroute's host-limit rule reports
+     `cooldown_active`, and `handoff_requested` is `false`, post the current
+     ticket state and run the same `--auto --prompt-file` command even though
+     `should_handoff` is `false`. `--check` is read-only and does not register
+     the request. A later `--auto` replaces the saved prompt, including when
+     cooldown keeps the baton on this host;
    - if `--auto` reports `no_eligible_target` or `cooldown_active`, the active
-     baton is kept: continue working, or tell the owner every host is low,
-     without releasing it;
-   - if it also reports `handoff_requested: true`, portula waits: tell the owner
-     for which host and until when (`waiting`). The pane hands off by itself with
-     your prompt once agroute allows a host, possibly in the middle of a turn.
-     Until then keep the tickets current at every turn boundary, run `--auto`
-     again when the prompt is out of date, and mark an org node `waiting` during
-     an open owner gate or an operation that must not be cut off.
-4. **Report the new holder; the pane switches by itself:** state which host and
-   baton generation now hold the baton and end the turn. Do not type `/exit`: the
-   managed `portula coord` pane ends this TUI within seconds (after a short grace
-   window for your last output) and launches the successor host in place. Exit
-   by hand (`/exit` or `Ctrl+D`) only as the fallback outside a supervised
-   session, such as a `portula attach --no-loop` attachment. Every successor
-   starts in the baton's start folder; if `portula handoff` reports that the
-   folder is gone, keep the baton and tell the owner. An `/exit` without a
-   handoff closes the session; `portula attach --name <name>` resumes it later.
+     baton is kept. With `handoff_requested: true`, keep tickets current at
+     every turn boundary and run `--auto` again when the prompt is out of date.
+     Otherwise tell the owner why it did not transfer; do not release it;
+   - while `handoff_requested` is true, tell the owner the host and next reset
+     (`waiting`) or that the handoff is held by cooldown. A running pane loop
+     checks again and hands off with the saved prompt once its checks allow it.
+     Mark an org node `waiting` during an open owner gate or an operation that
+     must not be cut off.
+4. **Report the new holder:** state which host and baton generation now hold the
+   baton and end the turn. If a managed pane loop is running, it ends this TUI
+   within seconds (after a short grace window for your last output) and launches
+   the successor host in place. Exit by hand (`/exit` or `Ctrl+D`) only outside a
+   running pane loop, such as a `portula attach --no-loop` attachment. With no
+   running loop, a saved request waits until `portula attach` starts one. Every
+   successor starts in the baton's start folder; if `portula handoff` reports
+   that the folder is gone, keep the baton and tell the owner. An `/exit` without
+   a handoff closes the session; `portula attach --name <name>` resumes it later.
 5. **Release when the work is done:** run `portula handoff --release
    --reason "<summary>"`; the managed pane ends this TUI and closes instead of
    relaunching (exit by hand only outside a supervised session).

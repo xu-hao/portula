@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from portula.config import load_config
 from test_coord_failover import (  # noqa: F401 (hosts and agr are fixtures)
     Agr,
     agr,
@@ -153,6 +154,17 @@ def test_a_dollar_reserve_that_is_worth_more_than_the_percentage_sets_the_limit(
     assert "credit_budget exhausted" in moved["handoff"]["reason"]
 
 
+def test_credit_reserved_for_running_routes_lowers_the_host_limit(cli: Cli) -> None:
+    codex = limited(75.0, credit_usd=500.0)
+    codex["host_credit_calibration"]["shared"]["weekly_7d"]["reserved_credit_usd"] = 50.0
+    cli.show(codex=codex)
+
+    check = cli.check()
+
+    assert check["hosts"]["codex"]["host_limit_pct"] == {"weekly_7d": 80.0}
+    assert check["active_effective_headroom_pct"] == 5.0
+
+
 @pytest.mark.parametrize("five, week, headroom", [(None, 50.0, 40.0), (50.0, None, 30.0), (75.0, 50.0, 5.0)])
 def test_only_reported_windows_count_each_against_its_own_limit(
     cli: Cli, five: float | None, week: float | None, headroom: float
@@ -244,11 +256,80 @@ def test_without_a_target_the_check_and_auto_say_that_portula_waits(cli: Cli) ->
     assert cli.check()["handoff_requested"] is False
 
 
+def test_waiting_output_only_promises_automatic_handoff_when_the_pane_loop_runs(cli: Cli) -> None:
+    cli.show(codex=limited(95.0), **FULL)
+
+    output = cli.text("handoff", "--auto", "--prompt", "next step")
+
+    assert "If the baton's pane loop is running" in output
+
+
+def test_auto_replaces_a_waiting_prompt_when_a_target_opens_inside_cooldown(cli: Cli) -> None:
+    cli.show(codex=limited(95.0), **FULL)
+    cli.json("handoff", "--to", "codex", "--now", at(-600))
+    old = cli.json("handoff", "--auto", "--prompt", "OLD", "--now", NOW)
+    assert old["handoff_requested"] is True
+
+    cli.show(codex=limited(95.0), claude=limited(0.0), agy=limited(99.0))
+    new = cli.json("handoff", "--auto", "--prompt", "NEW", "--now", NOW)
+
+    assert (new["handed_off"], new["status"], new["handoff_requested"]) == (
+        False, "cooldown_active", True
+    )
+    state_root = load_config(start_dir=cli.repo).roots.state_root
+    (request,) = state_root.glob("handoff-request-*.json")
+    assert json.loads(request.read_text(encoding="utf-8"))["prompt"] == "NEW"
+
+
 def test_an_unknown_reset_time_is_said_to_be_unknown(cli: Cli) -> None:
     cli.show(codex=limited(95.0), claude=limited(99.0, week_resets_in=None), agy=limited(99.0, enabled=False))
     waiting = cli.check()["waiting"]
     assert waiting["hosts"] == [{"host": "claude", "resets_at": None}] and waiting["next_reset_at"] is None
     assert "claude (reset time unknown)" in cli.text("handoff", "--check")
+
+
+def test_a_model_tier_refusal_is_included_in_the_waiting_hosts(cli: Cli) -> None:
+    claude = limited(20.0)
+    claude["tiers"] = {
+        "opus-5h": window(95.0, reset_in=3600),
+        "opus-weekly": window(20.0, reset_in=WEEK),
+    }
+    claude["quota_limits"]["max_tier_used_pct"] = 90.0
+    claude.update(
+        eligible_as_host_native=False,
+        host_native_exclusion_reason="opus tier used_pct (95.0%) >= effective limit (90.0%)",
+    )
+    cli.show(codex=limited(95.0), claude=claude, agy=limited(99.0))
+
+    waiting = cli.check()["waiting"]
+
+    assert waiting["hosts"][0] == {"host": "claude", "resets_at": at(3600)}
+
+
+def test_a_restored_figure_cannot_refuse_a_host_agroute_allows(
+    hosts: Hosts, agr: Agr, fake_tmux_bin: Path  # noqa: F811
+) -> None:
+    configure(grace=0)
+    agr.show(
+        raw_snapshot(codex=limited(95.0), claude=limited(95.0, week_resets_in=86400), agy=limited(99.0))
+    )
+    hosts.write("codex", "time.sleep(3.5)\nsys.exit(7)\n")
+    hosts.write("claude", "note('claude.argv', sys.argv[1:])\n")
+    pane = started(hosts)
+    assert run_cli(
+        ["handoff", "--auto", "--prompt", "NEW", "--now", NOW], cwd=hosts.repo, env=hosts.env
+    )[0] == 0
+
+    lost = limited(None, week_resets_in=86400)
+    lost["weekly_7d"] = {**lost["weekly_7d"], "reset_at": at(86400)}
+    lost.update(eligible_as_host_native=True, host_native_exclusion_reason=None)
+    changed = show_later(agr, 2, raw_snapshot(codex=limited(95.0), claude=lost, agy=limited(99.0)))
+    result, _ = run_loop(hosts, *pane)
+    changed.join()
+
+    assert ends(result) == [("codex", "supervisor-terminated"), ("claude", "self-exit")]
+    assert handoffs(hosts)[1:] == [(2, "low-credit", "codex", "claude")]
+    assert "NEW" in hosts.note("claude.argv")
 
 
 def show_later(agr: Agr, count: int, payload: dict[str, object]) -> threading.Thread:  # noqa: F811
@@ -286,10 +367,24 @@ def test_the_pane_waits_and_hands_off_as_requested_once_a_window_resets(
     hosts.write("codex", STAY)
     hosts.write("claude", "note('claude.argv', sys.argv[1:])\n")
     pane = started(hosts)
+    prompt_file = hosts.repo / "handoff-prompt.txt"
+    prompt_file.write_text("read ticket 41", encoding="utf-8")
+    check_code, check_out, check_err = run_cli(
+        ["handoff", "--check", "--json", "--now", NOW], cwd=hosts.repo, env=hosts.env
+    )
+    assert check_code == 0, check_err
+    check = json.loads(check_out)
+    assert (check["should_handoff"], check["handoff_requested"]) == (False, False)
     code, _, err = run_cli(
-        ["handoff", "--auto", "--prompt", "read ticket 41", "--now", NOW], cwd=hosts.repo, env=hosts.env
+        ["handoff", "--auto", "--prompt-file", str(prompt_file), "--now", NOW],
+        cwd=hosts.repo, env=hosts.env
     )
     assert code == 0, err
+    requested_code, requested_out, requested_err = run_cli(
+        ["handoff", "--check", "--json", "--now", NOW], cwd=hosts.repo, env=hosts.env
+    )
+    assert requested_code == 0, requested_err
+    assert json.loads(requested_out)["handoff_requested"] is True
     assert handoffs(hosts) == [(1, "start", None, "codex")]
     changed = show_later(agr, 2, raw_snapshot(codex=limited(95.0), agy=limited(99.0), claude=limited(0.0)))
 
@@ -380,7 +475,7 @@ def test_a_requested_handoff_still_waits_for_the_cooldown(
     assert notes(fake_tmux_bin)[-1] == f"codex at its host limit: handoff to claude not before {at(1200)}"
 
 
-def test_a_host_past_its_limit_stays_refused_when_agroute_loses_its_figure(
+def test_a_host_agroute_allows_after_it_loses_its_figure_is_accepted(
     hosts: Hosts, agr: Agr  # noqa: F811
 ) -> None:
     lost = limited(99.0, week_resets_in=86400)
@@ -393,7 +488,51 @@ def test_a_host_past_its_limit_stays_refused_when_agroute_loses_its_figure(
     result, _ = run_loop(hosts, *pane)
     changed.join()
 
-    assert ends(result) == [("codex", "self-exit")] and len(handoffs(hosts)) == 1
+    assert ends(result) == [("codex", "supervisor-terminated"), ("claude", "self-exit")]
+    assert handoffs(hosts)[1:] == [(2, "quota-exhausted", "codex", "claude")]
+
+
+def test_a_waiting_request_expires_when_the_active_window_resets(
+    hosts: Hosts, agr: Agr  # noqa: F811
+) -> None:
+    initial = limited(50.0, 95.0)
+    initial["session_5h"] = window(95.0, reset_in=3600)
+    agr.show(raw_snapshot(codex=initial, claude=limited(99.0), agy=limited(99.0)))
+    hosts.write("codex", "time.sleep(3.5)\nsys.exit(7)\n")
+    hosts.write("claude", "note('claude.argv', sys.argv[1:])\n")
+    pane = started(hosts)
+    assert run_cli(
+        ["handoff", "--auto", "--prompt", "OLD", "--now", NOW], cwd=hosts.repo, env=hosts.env
+    )[0] == 0
+
+    agr.show(raw_snapshot(codex=limited(95.0, week_resets_in=86400), claude=limited(0.0), agy=limited(99.0)))
+    code, out, err = run_cli(
+        ["_coord-run", "--json", "--now", at(7200), *pane], cwd=hosts.repo, env=hosts.env
+    )
+    assert code == 0, err
+    result = json.loads(out[out.index("{"):])
+
+    assert ends(result) == [("codex", "self-exit")]
+    assert len(handoffs(hosts)) == 1
+    assert not hosts.has("claude.argv")
+
+
+def test_an_exhausted_host_without_a_requested_prompt_uses_the_recovery_failover(
+    hosts: Hosts, agr: Agr  # noqa: F811
+) -> None:
+    agr.show(raw_snapshot(codex=limited(95.0), **FULL))
+    hosts.write("codex", STAY)
+    hosts.write("claude", "note('claude.argv', sys.argv[1:])\n")
+    pane = started(hosts)
+    assert run_cli(["handoff", "--auto", "--now", NOW], cwd=hosts.repo, env=hosts.env)[0] == 0
+
+    agr.show(raw_snapshot(codex=limited(100.0), claude=limited(0.0), agy=limited(99.0)))
+    result, _ = run_loop(hosts, *pane)
+
+    assert ends(result) == [("codex", "supervisor-terminated"), ("claude", "self-exit")]
+    assert handoffs(hosts)[1:] == [(2, "quota-exhausted", "codex", "claude")]
+    argv = hosts.note("claude.argv")
+    assert any("quota" in arg.lower() for arg in argv)
 
 
 # ---------------------------------------------------------------------------

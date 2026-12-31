@@ -50,9 +50,10 @@ def _request_path(state_root: Path, name: str) -> Path:
 
 
 def save_request(
-    state_root: Path, baton: Mapping[str, object], *, prompt: str | None, reason: str | None
+    state_root: Path, baton: Mapping[str, object], *, prompt: str | None, reason: str | None,
+    reset_at: str | None,
 ) -> None:
-    """Keep the handoff that a coordinator asked for while no host was under its host limit.
+    """Keep a requested handoff while agroute refuses the active host and no move was made.
 
     The pane's loop makes it once agroute allows a host. It holds only for the baton's holder of
     now, and a later request replaces it.
@@ -64,14 +65,18 @@ def save_request(
         "host": baton["host"],
         "prompt": prompt,
         "reason": reason,
+        "reset_at": reset_at,
     }
     atomic_write(_request_path(state_root, str(baton["name"])), json.dumps(payload) + "\n")
 
 
-def load_request(state_root: Path, baton: Mapping[str, object]) -> dict[str, object] | None:
-    """Return the request that is waiting for *baton*, unless it was made by an earlier holder.
+def load_request(
+    state_root: Path, baton: Mapping[str, object], *, now: str | None = None
+) -> dict[str, object] | None:
+    """Return the current request for *baton*, unless it is stale or from an earlier holder.
 
     One that cannot be read is no request: it must not keep an exhausted host from failing over.
+    Requests written before the reset time was recorded are discarded because their age is unknown.
     """
     path = _request_path(state_root, str(baton["name"]))
     try:
@@ -82,7 +87,46 @@ def load_request(state_root: Path, baton: Mapping[str, object]) -> dict[str, obj
         return None
     if any(payload.get(key) != baton[key] for key in ("name", "generation", "host")):
         return None
+    if "reset_at" not in payload:
+        drop_request(state_root, str(baton["name"]))
+        return None
+    reset_at = payload.get("reset_at")
+    if reset_at is not None:
+        try:
+            if parse_iso_datetime(utc_now(now)) >= parse_iso_datetime(reset_at):
+                drop_request(state_root, str(baton["name"]))
+                return None
+        except PortulaError:
+            return None
     return payload
+
+
+def request_reset_at(snapshot: Mapping[str, object], host: str) -> str | None:
+    """Return the earliest reset of a reported window at or past its agroute host limit."""
+    agents = snapshot.get("agents")
+    info = agents.get(host) if isinstance(agents, Mapping) else None
+    if not isinstance(info, Mapping):
+        return None
+    resets: list[str] = []
+    for pools in (info.get("pools"), info.get("tier_pools")):
+        if not isinstance(pools, Mapping):
+            continue
+        for pool in pools.values():
+            if not isinstance(pool, Mapping):
+                continue
+            for window in pool.values():
+                if not isinstance(window, Mapping):
+                    continue
+                used, limit, reset_at = (
+                    window.get("used_pct"), window.get("limit_pct"), window.get("reset_at")
+                )
+                if (
+                    isinstance(used, (int, float)) and not isinstance(used, bool)
+                    and isinstance(limit, (int, float)) and not isinstance(limit, bool)
+                    and used >= limit and isinstance(reset_at, str)
+                ):
+                    resets.append(reset_at)
+    return min(resets, key=parse_iso_datetime) if resets else None
 
 
 def drop_request(state_root: Path, name: str) -> None:
@@ -587,7 +631,7 @@ class FailoverWatch:
             snapshot, active_host=host, coord=self._config.coord, now=now, unstartable=unstartable,
             last_handoff_at=str(last) if last is not None else None,
         )
-        request = load_request(state_root, baton)
+        request = load_request(state_root, baton, now=now)
         if not evaluation["active_low_credit"]:
             if request is not None:
                 drop_request(state_root, self._name)
@@ -605,6 +649,9 @@ class FailoverWatch:
                 note = f"{lead}: {targets[0]} can take over"
             self._hold(baton, note=note, message=note)
             return True
+        if exhausted and request["prompt"] is None:
+            # A low-credit request without a successor prompt cannot replace failover's recovery prompt.
+            return False
         stored = self._store.snapshot()
         waiting = [n for n in nodes_under_baton(stored.org_nodes, self._name) if n["status"] == "waiting"]
         if waiting:
@@ -644,6 +691,7 @@ __all__ = [
     "exhaustion_reason",
     "load_request",
     "nodes_under_baton",
+    "request_reset_at",
     "render_recovery_prompt",
     "save_request",
 ]

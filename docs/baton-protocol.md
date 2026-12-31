@@ -400,15 +400,16 @@ With agroute's limits, `no-target` is a wait: the status bar then says
 ### A requested handoff that waits
 
 A host at agroute's host limit still works, so the supervisor does not end it on its own: the
-coordinator would lose its turn and its notes. But when the coordinator has run
-`portula handoff --auto` and no host was under its limit, it has already written its state to
-the tickets and has asked to leave. That request is kept in the state folder, with its prompt
-and reason, for this baton, host and generation. At each check the supervisor does the first
-of these that applies:
+coordinator would lose its turn and its notes. `handoff --check` is read-only. After it reports
+that no host is allowed, or that cooldown blocks a handoff under agroute's host-limit rule,
+the coordinator writes current ticket state and runs `portula handoff --auto --prompt-file ...`
+to register a request. The request is kept in the
+state folder, with its prompt, reason, active window reset time, baton, host and generation.
+At each check the supervisor does the first of these that applies:
 
 | Situation | What happens |
 | --- | --- |
-| The holder is under its limit again | The request is dropped |
+| The holder is under its limit again, or the saved active window has reset | The request is dropped |
 | No request, or no host allowed | The baton stays; the status bar says what portula waits for, or which host can take over |
 | An org node under the baton is `waiting` | The handoff is paused, and the status bar names the node |
 | Less than `cooldown_seconds` (1800) since the last handoff | The handoff waits for that; a holder at 100% does not |
@@ -419,6 +420,12 @@ Claude's week resets at 10:00. The request is made at 08:00. The checks from 08:
 change nothing. At the first check after 10:00 that shows Claude's new window, the baton moves
 to Claude, and Codex gets the normal grace window. A handoff, a release or a new baton in
 between makes the request void, because it holds for one generation only.
+
+A later `--auto` replaces the prompt even if an eligible host became available during cooldown;
+the pane still waits until cooldown ends. If the active host becomes exhausted and the saved
+request has no prompt, the supervisor uses the normal quota failover and its recovery prompt.
+When agroute reports no reset time for the active limit, the request cannot expire by time
+alone.
 
 The cost: the coordinator may be in the middle of a turn when the handoff comes. It is told to
 keep its tickets current while a request waits, and to mark a node `waiting` during work that

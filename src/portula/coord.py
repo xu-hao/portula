@@ -40,7 +40,7 @@ from .mux import (
     zellij_status_text,
 )
 from .process import Origin, find_executable, is_batch_file, launch_origin
-from .quota import evaluate_handoff, fetch_usage_snapshot, select_initial_host
+from .quota import RULE_HOST_LIMIT, evaluate_handoff, fetch_usage_snapshot, select_initial_host
 from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format
 from .store import BatonStore, DamagedBatonError
 from .validation import (
@@ -1598,7 +1598,9 @@ def handoff_check(
         "name": norm_name,
         "generation": baton["generation"],
         "baton_status": baton["status"],
-        "handoff_requested": failover.load_request(config.roots.state_root, baton) is not None,
+        "handoff_requested": failover.load_request(
+            config.roots.state_root, baton, now=now
+        ) is not None,
         **evaluation,
     }
 
@@ -1722,11 +1724,14 @@ def handoff_execute(
             unstartable=_unstartable_hosts(env),
         )
         if not check_result["should_handoff"]:
-            # Asked for, but no host is under its host limit: the pane's loop looks again by itself.
-            waits = check_result["waiting"] is not None
-            if waits:
+            # Keep a request whenever agroute refuses the active host, including during cooldown.
+            keep_request = (
+                check_result["rule"] == RULE_HOST_LIMIT and check_result["active_low_credit"]
+            )
+            if keep_request:
                 failover.save_request(
-                    config.roots.state_root, baton, prompt=norm_prompt, reason=norm_reason
+                    config.roots.state_root, baton, prompt=norm_prompt, reason=norm_reason,
+                    reset_at=failover.request_reset_at(snapshot, str(baton["host"])),
                 )
             elif check_result["decision"] == "healthy":
                 failover.drop_request(config.roots.state_root, norm_name)
@@ -1734,8 +1739,8 @@ def handoff_execute(
                 "format": "portula-handoff-v1",
                 "handed_off": False,
                 "status": check_result["decision"],
-                "handoff_requested": waits,
-                "check_again_seconds": config.coord.quota_check_seconds if waits else None,
+                "handoff_requested": keep_request,
+                "check_again_seconds": config.coord.quota_check_seconds if keep_request else None,
                 "name": norm_name,
                 "baton": baton,
                 "check": check_result,

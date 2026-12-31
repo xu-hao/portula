@@ -11,8 +11,14 @@
   `handoff --check`, `--auto`, the first host of a new baton, and the failover of an exhausted
   host. When no host is under its limit portula waits: the output and the status bar name the
   host and the next reset, and the pane makes the handoff that `--auto` asked for as soon as
-  agroute allows a host. `low_headroom_pct` and `min_target_headroom_pct` apply only when the
-  quota command does not report agroute's limits; the output names the rule that decided,
+  agroute allows a host. When `--check` reports waiting, the coordinator skill now registers
+  the request with `--auto` even though `should_handoff` is false. A new `--auto` replaces the
+  saved prompt during cooldown, and the request expires when its limiting active window
+  resets. If that host is exhausted and the request has no prompt, the pane uses the recovery
+  prompt. Model-tier refusals with reset data appear in the waiting status, and restored usage
+  cannot override agroute's current eligibility verdict. `low_headroom_pct` and
+  `min_target_headroom_pct` apply only when the quota command does not report agroute's limits;
+  the output names the rule that decided,
   says when a configured percentage is not used, and points out a host limit of 100%. Not run
   on Windows (#111).
 
