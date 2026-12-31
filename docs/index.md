@@ -15,12 +15,14 @@ interactive `portula tui` view alone uses Textual. It needs Linux and `tmux`, or
 [native Windows](cli.md#native-windows) and Zellij. `portula coord`
 requires agroute (`agr`) and howhard (`howhard`) on `PATH`. Portfolio dispatch
 uses their installed skills from the project's Git directory. Run `gardenia host setup`
-or follow the [quickstart](quickstart.md). The agrein workflow skills are optional.
+or follow the [Linux install guide](install-linux.md) or [Windows install guide](install-windows.md), then the [quickstart](quickstart.md). The agrein workflow skills are optional.
 Portula keeps its own SQLite store separate from all companions.
 
 ```{toctree}
 :maxdepth: 2
 
+install-linux
+install-windows
 quickstart
 cli
 baton-protocol
