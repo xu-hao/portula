@@ -405,7 +405,9 @@ def test_all_nine_anomaly_codes_including_live_hook_env_leak(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = store_for(repo)
-    store.start_baton(name="pf", host="claude", start_dir=repo, status="active", now="2026-12-29T11:00:00Z")
+    baton, _ = store.start_baton(
+        name="pf", host="claude", start_dir=repo, status="active", now="2026-12-29T11:00:00Z"
+    )
     store.upsert_org_node(
         node_id="proj:1",
         role="project-coordinator",
@@ -453,6 +455,7 @@ def test_all_nine_anomaly_codes_including_live_hook_env_leak(
         (entry / "stat").write_text(f"{pid} (agent) S {ppid} {pid} {pid} 0\n", encoding="utf-8")
     monkeypatch.setattr(process, "_PROC", proc)
     delegated_env = {
+        **build_baton_env_vars(baton, state_root=store.roots.state_root),
         "PORTULA_ROLE": "project-coordinator",
         "PORTULA_PARENT_NODE": "baton:pf",
         "PORTULA_PROJECT": "portula",
