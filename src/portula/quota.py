@@ -946,7 +946,7 @@ def evaluate_handoff(
             f"effective headroom {active_headroom:g}% <= low_headroom_pct {coord.low_headroom_pct:g}%"
         )
     if not active_low_credit:
-        if active_headroom is not None:
+        if rule == RULE_PERCENTAGES and active_headroom is not None:
             active_reasons.append(
                 f"effective headroom {active_headroom:g}% > low_headroom_pct {coord.low_headroom_pct:g}%"
             )

@@ -1136,7 +1136,9 @@ paths for project files because relative paths resolve inside that empty directo
 - The output names the rule: `rule` in JSON (`agroute_host_limit` or `portula_percentages`,
   also for each host) and a `rule:` line in text. If the configuration sets
   `low_headroom_pct` or `min_target_headroom_pct` while agroute's limits decide, `notices`
-  and a `note:` line say that they are not used and what to set in agroute instead.
+  and a `note:` line say that they are not used and what to set in agroute instead. The text
+  compares headroom with `low_headroom_pct` only when `portula_percentages` decides; with
+  agroute's limits, headroom is explained against the host limit.
 - `--auto` enforces `cooldown_seconds` against `last_handoff_at`, which `--force` bypasses.
   When there is no eligible target, `--auto` returns a structured `no_eligible_target` result
   without releasing the active baton.

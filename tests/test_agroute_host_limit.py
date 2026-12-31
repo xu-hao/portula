@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -103,10 +104,27 @@ class Cli:
 
 @pytest.fixture
 def cli(tmp_path: Path) -> Cli:
+    return _make_cli(tmp_path)
+
+
+def _require_posix_pane() -> None:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX host scripts and the tmux supervisor fixture")
+
+
+def _make_cli(tmp_path: Path) -> Cli:
+    _require_posix_pane()
     made = Cli(tmp_path)
     made.show()
     made.text("coord", "--host", "codex", "--no-attach")
     return made
+
+
+def test_cli_fixture_skips_its_posix_pane_start_on_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with pytest.raises(pytest.skip.Exception, match="requires POSIX host scripts"):
+        _require_posix_pane()
 
 
 FULL = {"agy": limited(99.0), "claude": limited(99.0, week_resets_in=86400)}
@@ -139,6 +157,24 @@ def test_the_active_host_is_left_exactly_at_its_host_limit(
     assert check["recommended_target"] == ("claude" if leaves else None)
     assert check["rule"] == "agroute_host_limit"
     assert "rule: agroute's host limit" in cli.text("handoff", "--check")
+
+
+def test_healthy_agroute_headroom_does_not_claim_the_percentage_rule_decided(cli: Cli) -> None:
+    cli.show(codex=limited(92.0, cutoff=100.0), claude=limited(20.0), agy=limited(99.0))
+
+    check = cli.check()
+    text = cli.text("handoff", "--check")
+
+    assert check["decision"] == "healthy" and check["active_effective_headroom_pct"] == pytest.approx(3.0)
+    assert "rule: agroute's host limit" in text
+    assert "effective headroom 3% > low_headroom_pct 10%" not in text
+
+    cli.show(
+        codex=make_agent_usage(session_used=None, weekly_used=89.0),
+        claude=make_agent_usage(session_used=None, weekly_used=20.0),
+        agy=make_agent_usage(session_used=None, weekly_used=99.0),
+    )
+    assert "effective headroom 11% > low_headroom_pct 10%" in cli.text("handoff", "--check")
 
 
 def test_a_dollar_reserve_that_is_worth_more_than_the_percentage_sets_the_limit(cli: Cli) -> None:

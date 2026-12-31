@@ -18,7 +18,8 @@
   prompt. Model-tier refusals with reset data appear in the waiting status, and restored usage
   cannot override agroute's current eligibility verdict. `low_headroom_pct` and
   `min_target_headroom_pct` apply only when the quota command does not report agroute's limits;
-  the output names the rule that decided,
+  the output names the rule that decided and shows the `low_headroom_pct` comparison only when
+  portula's percentage rule decides,
   says when a configured percentage is not used, and points out a host limit of 100%. Not run
   on Windows (#111).
 
