@@ -7,7 +7,6 @@ are in, what 0.1.0 left behind, and where the state directory is. tmux and the h
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,6 +17,9 @@ import subprocess
 import sys
 
 import pytest
+
+if sys.platform != "win32":
+    import fcntl
 
 import conftest
 from coordinator_pane import Pane
@@ -36,7 +38,6 @@ from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixt
     write_executable,
     write_quota_stub,
 )
-from test_coord_tmux import hold_session_start_lock
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 FOLDERS = ("start-repository", "subfolder", "linked-worktree", "other-repository", "same-name", "outside")
@@ -497,7 +498,10 @@ def test_force_new_replaces_a_damaged_baton_and_only_that_one(
     world.ok(world.app, "handoff", "--release", *name)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="holds the POSIX tmux start lock with flock")
 def test_a_baton_busy_starting_does_not_block_the_others(world: World, default_root: Path) -> None:
+    from test_coord_tmux import hold_session_start_lock
+
     world.start(world.app, "--name", "busy")
     with hold_session_start_lock(default_root, "busy"):
         with ThreadPoolExecutor(1) as pool:
@@ -596,6 +600,8 @@ def test_an_unreadable_0_1_0_store_is_reported_and_blocks_nothing(
         old.rename(tmp_path / "moved")
         old.symlink_to(tmp_path / "moved")
     else:
+        if sys.platform == "win32":
+            pytest.skip("holds the legacy POSIX store lock with flock")
         monkeypatch.setattr(coord, "OLD_STORE_LOCK_TIMEOUT", 0.2)
         fd = os.open(old / "store.lock", os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -827,7 +833,8 @@ def test_a_symlinked_state_folder_is_refused_with_a_way_out(world: World, tmp_pa
     assert world.ok(world.app, "status", "--state-dir", str(real / "portula"))["coordinator_batons"] == []
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX file modes to deny writes")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() == 0, reason="root can write anywhere")
 @pytest.mark.parametrize("state_of_it", ["empty", "locked-once", "used"])
 def test_a_state_directory_that_cannot_be_written_is_a_clear_error(
     world: World, default_root: Path, state_of_it: str

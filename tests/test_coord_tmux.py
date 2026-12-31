@@ -6,13 +6,11 @@ created in ``finally``, so no personal tmux server, ``~/.tmux.conf``, or host co
 
 from collections.abc import Callable, Iterator
 import contextlib
-import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
-import pty
 import re
 import shlex
 import shutil
@@ -22,12 +20,18 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 import venv
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip("requires the POSIX tmux backend, file modes and pseudo-terminal APIs", allow_module_level=True)
+
+import fcntl
+import pty
+import termios
 
 from portula import coord as coord_module
 from portula.cli import main as cli_main

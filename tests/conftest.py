@@ -3,7 +3,6 @@
 from collections.abc import Callable
 import os
 from pathlib import Path
-import pwd
 import shutil
 import sys
 import tempfile
@@ -14,7 +13,11 @@ import pytest
 from portula.process import find_executable
 
 ROOT = Path(__file__).resolve().parents[1]
-_REAL_HOMES = {Path(pwd.getpwuid(os.getuid()).pw_dir), Path(os.environ.get("HOME") or "/nonexistent")}
+_REAL_HOMES = {Path.home(), Path(os.environ.get("HOME") or "/nonexistent")}
+if sys.platform != "win32":
+    import pwd
+
+    _REAL_HOMES.add(Path(pwd.getpwuid(os.getuid()).pw_dir))
 _FORBIDDEN = tuple(
     home / name for home in _REAL_HOMES for name in (".codex", ".claude", ".gemini", ".config", ".local/state")
 )
@@ -145,6 +148,10 @@ def private_home(
         ("XDG_CACHE_HOME", ".cache"),
     ):
         monkeypatch.setenv(name, str(home / sub))
+    if sys.platform == "win32":
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("LOCALAPPDATA", os.environ["XDG_STATE_HOME"])
+        monkeypatch.setenv("APPDATA", os.environ["XDG_CONFIG_HOME"])
     temporary = tmp_path / "_tmp"
     temporary.mkdir()
     monkeypatch.setenv("TMPDIR", str(temporary))

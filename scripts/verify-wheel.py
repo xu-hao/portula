@@ -83,7 +83,12 @@ def archived_files(
     """
     archived = {}
     for path, entry in files.items():
-        if entry.kind == "symlink" and plain_links or entry == EXECUTABLE and platform == "win32":
+        if entry.kind == "symlink":
+            if plain_links:
+                entry = REGULAR
+            elif platform == "win32":
+                entry = Entry(REGULAR.mode, entry.kind, entry.target)
+        elif entry == EXECUTABLE and platform == "win32":
             entry = REGULAR
         archived[path] = entry
     return archived

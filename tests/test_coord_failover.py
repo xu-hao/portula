@@ -79,6 +79,8 @@ class Agr(FakeAgr):
 
 @pytest.fixture
 def hosts(tmp_path: Path) -> Iterator[Hosts]:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX host scripts and the tmux supervisor fixture")
     found = Hosts(tmp_path)
     configure()
     try:
