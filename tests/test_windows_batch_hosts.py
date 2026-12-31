@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from portula import coord, process, quota, win32
+from portula import coord, process, quota, state, win32
 from portula.cli import main
 from portula.config import CoordConfig, load_config
 from portula.store import BatonStore
@@ -84,10 +84,28 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
     return fake
 
 
-def test_absolute_git_outside_fixture_reaches_subprocess(windows: Windows) -> None:
-    git = r"C:\Missing-Portula-Test-Installation\git.exe"
-    with pytest.raises(FileNotFoundError):
-        subprocess.run([git, "--version"], check=True)
+def test_absolute_git_outside_fixture_reaches_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    git = r"C:\Git\bin\git.exe"
+    forwarded = []
+
+    def git_run(argv, **options):
+        forwarded.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0, ".git\n", "")
+
+    # Install the downstream launcher first so the fixture can forward to it on any OS.
+    monkeypatch.setattr(subprocess, "run", git_run)
+    windows = request.getfixturevalue("windows")
+    monkeypatch.setattr(win32, "is_windows", lambda: True)
+    resolve = process.resolve_win_executable
+    def resolve_git(command, **options):
+        return resolve(command, **{**options, "is_file": {git}.__contains__})
+
+    monkeypatch.setattr(process, "resolve_win_executable", resolve_git)
+    result = state.git_path(tmp_path, "--git-common-dir", env={"PATH": r"C:\Git\bin"})
+    assert forwarded == [git]
+    assert result == tmp_path / ".git"
     assert windows.launched == []
 
 
