@@ -64,6 +64,7 @@ class FakeZellij:
     never_ready: bool = False
     kill_leaves_exited: bool = False
     kill_ignored: bool = False
+    hidden_sessions: set[str] = field(default_factory=set)
     attach_status: int = 0
     portula_status: dict[str, int] = field(default_factory=lambda: {"tui": 0, "org": 0})
     now: float = 0.0
@@ -109,12 +110,11 @@ class FakeZellij:
         if command == ["--version"]:
             return done(out=self.version + "\n")
         if command[0] == "list-sessions":
-            if not self.sessions:
-                return done(1, err="No active zellij sessions found.\n")
-            return done(out="".join(
+            listing = "".join(
                 f"{name} [Created 1s ago]{' (EXITED - attach to resurrect)' if row['exited'] else ''}\n"
-                for name, row in self.sessions.items()
-            ))
+                for name, row in self.sessions.items() if name not in self.hidden_sessions
+            )
+            return done(out=listing) if listing else done(1, err="No active zellij sessions found.\n")
         if command[0] == "attach" and "--create-background" in command:
             layout = Path(call.option("--layout")).read_text(encoding="utf-8")
             config = Path(call.option("--config")).read_text(encoding="utf-8")
@@ -1371,6 +1371,34 @@ def test_exit_serializes_replacement(zellij: Zellij, tmp_path: Path, monkeypatch
     assert target.session in zellij.fake.sessions
 
 
+def test_exit_stops_a_session_released_after_handoff(
+    zellij: Zellij, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    repo = tmp_path / "repo"
+    zellij.keep_open = True
+    assert zellij.press_org_key(target)[0] == 0
+    assert len(zellij.org_panes(target)) == 1
+
+    def release_after_handoff(*args, **kwargs):
+        code, out, err = cli(zellij, "handoff", "--name", "ops", "--to", "claude", "--force", "--json", cwd=repo)
+        assert code == 0, err
+        assert json.loads(out)["baton"]["generation"] == 2
+        code, out, err = cli(zellij, "handoff", "--name", "ops", "--release", "--json", cwd=repo)
+        assert code == 0, err
+        assert json.loads(out)["baton"]["status"] == "released"
+        return SELF_EXIT, 60.0
+
+    monkeypatch.setattr(coord, "_run_host", release_after_handoff)
+    code, out, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, "--json", cwd=repo)
+    assert code == 0, err
+    assert json.loads(out)["exited_reason"] == "released"
+    assert len(zellij.fake.commands("kill-session")) == 1
+    assert target.session not in zellij.fake.sessions
+    assert not target.launch_path.exists()
+
+
 def test_failed_listing_keeps_launch_record(zellij: Zellij, tmp_path: Path) -> None:
     _, _, target = coordinator(zellij, tmp_path)
     zellij.fake.kill_ignored = True
@@ -1379,6 +1407,63 @@ def test_failed_listing_keeps_launch_record(zellij: Zellij, tmp_path: Path) -> N
                        "--no-attach", cwd=tmp_path / "repo")
     assert code == 1 and "list-sessions refused" in err
     assert target.session in zellij.fake.sessions and target.launch_path.is_file()
+
+
+@pytest.mark.parametrize("hide_after_kill", [False, True], ids=["initial-probe", "confirmation"])
+def test_omitted_session_with_a_marker_blocks_replacement(
+    zellij: Zellij, tmp_path: Path, hide_after_kill: bool
+) -> None:
+    store, _, target = coordinator(zellij, tmp_path)
+    marker = target.socket_dir / "contract_version_1" / target.session
+    marker.parent.mkdir()
+    marker.write_text("1234", encoding="ascii")
+    record = target.launch_path.read_bytes()
+
+    def hide_session():
+        zellij.fake.hidden_sessions.add(target.session)
+
+    if hide_after_kill:
+        zellij.fake.kill_ignored = True
+        zellij.fake.on_kill = hide_session
+    else:
+        hide_session()
+
+    args = ("coord", "--force-new", "--name", "ops", "--host", "claude", "--no-attach")
+    repo = tmp_path / "repo"
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 1, err
+    assert "not listed" in err and str(marker) in err
+    assert len(zellij.fake.commands("kill-session")) == int(hide_after_kill)
+    assert len(zellij.fake.commands("attach", "--create-background")) == 1
+    assert store.get_baton("ops")["generation"] == 1
+    assert target.session in zellij.fake.sessions and target.launch_path.read_bytes() == record
+
+    zellij.fake.hidden_sessions.clear()
+    zellij.fake.kill_ignored = False
+    zellij.fake.on_kill = marker.unlink
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 0, err
+    assert store.get_baton("ops")["generation"] == 2
+
+
+def test_host_exit_reports_failed_zellij_stop(zellij: Zellij, tmp_path: Path) -> None:
+    _, _, target = coordinator(zellij, tmp_path)
+    repo = tmp_path / "repo"
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = lambda: zellij.fake.failing.add("list-sessions")
+
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=repo)
+    assert code == 1, err
+    assert "portula: zellij list-sessions failed (exit 1): list-sessions refused\n" in err
+    assert target.session in zellij.fake.sessions and target.launch_path.is_file()
+
+    zellij.fake.failing.clear()
+    zellij.fake.kill_ignored = False
+    zellij.fake.on_kill = None
+    code, _, err = cli(zellij, "coord", "--force-new", "--name", "ops", "--host", "codex",
+                       "--no-attach", cwd=repo)
+    assert code == 0, err
 
 
 def test_long_linux_socket_fails_before_launch(zellij: Zellij, tmp_path: Path) -> None:

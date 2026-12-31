@@ -723,6 +723,11 @@ class ZellijTarget(MuxTarget):
         return self.state_root / ZELLIJ_DIR_NAME / ZELLIJ_SOCKET_DIR_NAME
 
     @property
+    def socket_path(self) -> Path:
+        """Zellij's Unix socket or Windows session discovery marker."""
+        return self.socket_dir / "contract_version_1" / self.session
+
+    @property
     def config_dir(self) -> Path:
         return self.state_root / ZELLIJ_DIR_NAME / self.session
 
@@ -1089,9 +1094,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
 
     def _check_socket_path(self, target: ZellijTarget) -> None:
         if self.platform == "linux":
-            # Zellij's Unix IPC contract appends this directory and the exact session name.
-            path = target.socket_dir / "contract_version_1" / target.session
-            length = len(os.fsencode(path))
+            length = len(os.fsencode(target.socket_path))
             if length > 107:
                 raise PortulaError(
                     f"zellij: socket path is {length} bytes; the Linux limit is 107 bytes. "
@@ -1150,6 +1153,21 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
                 sessions[fields[0]] = "EXITED" in line
         return sessions
 
+    def _listed_exit_state(self, target: ZellijTarget, sessions: Mapping[str, bool]) -> bool | None:
+        """Return the listed exit flag, or confirm absence against the socket or marker."""
+        if target.session in sessions:
+            return sessions[target.session]
+        path = target.socket_path
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise PortulaError(f"zellij: cannot check session socket or marker {path}: {exc}") from exc
+        raise PortulaError(
+            f"zellij: session {target.session!r} was not listed but its socket or marker remains at {path}; retry"
+        )
+
     def _panes(self, target: ZellijTarget, *, env: Mapping[str, str]) -> list[dict[str, object]] | None:
         """Return the session's panes, or ``None`` when it cannot be asked."""
         try:
@@ -1168,14 +1186,17 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
     def _observe(
         self, target: ZellijTarget, sessions: Mapping[str, bool], *, env: Mapping[str, str]
     ) -> MuxProbe:
-        if target.session not in sessions:  # an exact name: never a prefix of another session
+        try:
+            exited = self._listed_exit_state(target, sessions)
+        except PortulaError as exc:
+            return MuxProbe("unknown", None, str(exc))
+        if exited is None:
             return MuxProbe("absent")
         foreign = (
             f"zellij: session {target.session!r} was not started for baton {target.name!r} from "
             "this state directory, so it was left alone; end it yourself if nothing needs it, "
             "then retry"
         )
-        exited = sessions[target.session]
         if not self._owns_files(target):
             return MuxProbe("unknown", MuxInstance(target.session, dead=exited, owned=False), foreign)
         if exited:
@@ -1262,7 +1283,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         )
         try:
             self._run(target, ["kill-session", target.session], env=env)
-            gone = target.session not in self._sessions(target, env=env)
+            gone = self._listed_exit_state(target, self._sessions(target, env=env)) is None
         except PortulaError:
             gone = False
         if not gone:
@@ -1333,12 +1354,12 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         killed = self._run(target, ["kill-session", target.session], env=env).returncode == 0
         deadline = self._monotonic() + self._stop_timeout
         while True:
-            exited = self._sessions(target, env=env).get(target.session)
+            exited = self._listed_exit_state(target, self._sessions(target, env=env))
             if exited is None:
                 break
             if exited:  # only a saved, resurrectable entry is left
                 self._run(target, ["delete-session", "--force", target.session], env=env, check=True)
-                if target.session not in self._sessions(target, env=env):
+                if self._listed_exit_state(target, self._sessions(target, env=env)) is None:
                     break
             if self._monotonic() >= deadline:
                 raise PortulaError(
