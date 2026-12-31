@@ -4,7 +4,7 @@ Importing this module never loads a Windows DLL. ``Win32Ops`` is the boundary us
 by policy code; ``_Native`` contains only the ctypes ABI and resource ownership.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import ctypes
 import ntpath
@@ -19,6 +19,7 @@ import uuid
 from .validation import PortulaError
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+DRIVE_FIXED = 3
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 IO_REPARSE_TAG_SYMLINK = 0xA000000C
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
@@ -35,6 +36,13 @@ REPLACE_TIMEOUT = 1.0
 # Data, extended attributes, child deletion, attributes, DELETE, WRITE_DAC,
 # WRITE_OWNER, and generic rights. READ_CONTROL and SYNCHRONIZE disclose no data.
 PRIVATE_ACCESS = 0xF00D01FF
+# Generic read and execute, synchronize, read control, and directory read and traverse rights.
+DIRECTORY_READ_ACCESS = 0xA01200A9
+FILE_ADD_SUBDIRECTORY = 0x4
+INHERIT_ONLY_ACE = 0x8
+SYSTEM_SID = "S-1-5-18"
+ADMINISTRATORS_SID = "S-1-5-32-544"
+TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,8 @@ class Win32Ops:
     lstat: Callable[[Path], os.stat_result] = os.lstat
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
+    drive_type: Callable[[str], int] = lambda _root: 0  # DRIVE_UNKNOWN
+    volume_root: Callable[[str], str] | None = None
 
 
 _ops: Win32Ops | None = None
@@ -95,7 +105,8 @@ def get_ops() -> Win32Ops:
             current_user_sid=native.current_user_sid, security=native.security,
             mkdir=native.mkdir, create_file=native.create_file,
             open_lock=native.open_lock, close=native.close,
-            lock=native.lock, unlock=native.unlock, named_pipe_exists=native.named_pipe_exists,
+            lock=native.lock, unlock=native.unlock, drive_type=native.drive_type, volume_root=native.volume_root,
+            named_pipe_exists=native.named_pipe_exists,
         )
     return _ops
 
@@ -178,6 +189,27 @@ def check_private(path: Path, *, ops: Win32Ops | None = None) -> None:
         verify_security(ops.security(path), ops.current_user_sid(), path)
     except OSError as exc:
         raise PortulaError(f"state: cannot inspect Windows security on {path}: {exc}") from exc
+
+
+def check_scratch_ancestors(directories: Sequence[Path], *, ops: Win32Ops) -> None:
+    """Verify the existing path from the volume root through the scratch parent."""
+    trusted = {ops.current_user_sid(), SYSTEM_SID, ADMINISTRATORS_SID}
+    for index, directory in enumerate(directories):
+        # The native security call opens the last component without following reparse points.
+        info = ops.security(directory)
+        # TrustedInstaller owns standard Windows system-volume roots. Trust its
+        # ownership, but do not exempt its ACEs from the ordinary grant checks.
+        if info.owner not in trusted | {TRUSTED_INSTALLER_SID} or not info.dacl_present or info.dacl is None:
+            raise PortulaError(f"quota: cannot verify ownership or permissions on {directory}")
+        allowed = DIRECTORY_READ_ACCESS
+        if index == 0:
+            # The volume may allow unrelated directories to be created at its root.
+            allowed |= FILE_ADD_SUBDIRECTORY
+        for ace in info.dacl:
+            if ace.kind == 1 or ace.flags & INHERIT_ONLY_ACE:
+                continue
+            if ace.kind != 0 or (ace.sid not in trusted and ace.mask & ~allowed):
+                raise PortulaError(f"quota: cannot verify protection against other users on {directory}")
 
 
 def make_private_directory(path: Path, *, ops: Win32Ops | None = None) -> None:
@@ -306,6 +338,8 @@ class _Native:
         signatures = (
             (self.k, "CreateFileW", _PTR, [ctypes.c_wchar_p, _DWORD, _DWORD, _PTR, _DWORD, _DWORD, _PTR]),
             (self.k, "CreateDirectoryW", _BOOL, [ctypes.c_wchar_p, _PTR]),
+            (self.k, "GetVolumeNameForVolumeMountPointW", _BOOL, [ctypes.c_wchar_p, _PTR, _DWORD]),
+            (self.k, "GetDriveTypeW", _DWORD, [ctypes.c_wchar_p]),
             (self.k, "CloseHandle", _BOOL, [_PTR]),
             (self.k, "LocalFree", _PTR, [_PTR]),
             (self.k, "GetCurrentProcess", _PTR, []),
@@ -335,6 +369,16 @@ class _Native:
 
     def close(self, handle: int) -> None:
         self._ok(self.k.CloseHandle(handle))
+
+    def volume_root(self, mount: str) -> str:
+        # The volume GUID path names the root independently of the drive-letter mapping.
+        name = ctypes.create_unicode_buffer(50)
+        self._ok(self.k.GetVolumeNameForVolumeMountPointW(mount, name, len(name)))
+        # Keep the final backslash that distinguishes the root from the volume device.
+        return name.value
+
+    def drive_type(self, root: str) -> int:
+        return self.k.GetDriveTypeW(root)
 
     def named_pipe_exists(self, name: str) -> bool:
         """Check for an available or busy pipe without opening a connection."""

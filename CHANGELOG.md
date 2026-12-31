@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Windows batch quota commands accept a protected scratch path whose ancestor is
+  owned by the Windows TrustedInstaller service. Other users' ACL grants remain
+  restricted as before (#88).
+
 - Zellij host-exit cleanup shares the start lock with replacements and closes
   the session after a handoff followed by release. Managed panes report stop
   failures. A failed listing or an unlisted session with a remaining socket,
@@ -295,6 +299,18 @@
   unchanged.
 
 ### Fixed
+
+- On Windows, resolve `git.exe` through `PATH` before inspecting a repository. Run
+  batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
+  directory under the verified `portula-quota` scratch root in Windows Local AppData.
+  Refuse the batch launch when the scratch path cannot be verified on a fixed local
+  drive outside a checkout or `TEMP` is UNC. Preserve the volume root’s trailing backslash during identity checks. Verify that the drive letter names a volume
+  root and compare the scratch and current folders by filesystem identity so aliases match.
+  Windows workflow checks exercised Git lookup and launch with a repository-local
+  `git.exe` sentinel, and a batch `agr.cmd` with a repository-local program
+  sentinel from a private profile folder with its ACL on the runner. npm
+  installer shims, real hosts, additional profile layouts, substituted drives,
+  and junctions on a real volume remain unverified; macOS was not run (#88).
 
 - Verify the wheel and sdist from exported source trees without `.git`, including
   overflow check copies. The source inventory scans `src/portula/` for Python
