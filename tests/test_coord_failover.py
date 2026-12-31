@@ -1,6 +1,7 @@
 """The supervisor's own handoff for a host that has no quota left: fake hosts and a fake `agr` on PATH."""
 
 from collections.abc import Iterator
+from contextlib import closing
 import errno
 import io
 import json
@@ -933,7 +934,7 @@ def test_a_store_from_before_the_trigger_gains_it_without_losing_a_row(tmp_path:
         return conn.execute("SELECT sql FROM sqlite_master WHERE name = 'coordinator_handoffs'").fetchone()[0]
 
     # Put the table back as the release before this one created it.
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         current = handoffs_sql(conn)
         assert "'low-credit', 'attach-override', 'quota-exhausted'" in current
         conn.execute("DROP INDEX idx_coordinator_handoffs_name")
@@ -952,12 +953,12 @@ def test_a_store_from_before_the_trigger_gains_it_without_losing_a_row(tmp_path:
 
     # Reading changes nothing; the first write widens the constraint and keeps every row.
     assert [row["trigger"] for row in store.list_handoffs("ops")] == ["start", "low-credit", "manual"]
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert old_check in handoffs_sql(conn) and tables(conn) == before
     _, audit, _ = store.handoff_baton(
         name="ops", to_host="codex", trigger="quota-exhausted", reason="agy has no quota left", expected_generation=3
     )
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert handoffs_sql(conn) == current
         after = tables(conn)
         assert "moved" not in after and "coordinator_handoffs_triggers" not in after

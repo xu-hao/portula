@@ -15,6 +15,7 @@ import sys
 import time
 from types import SimpleNamespace
 from collections.abc import Callable
+from contextlib import closing
 from typing import Any
 import uuid
 
@@ -648,7 +649,7 @@ def test_a_store_held_by_another_sqlite_writer_is_given_up_within_the_hook_limit
 def handoff_rows(repo: Path) -> int:
     import sqlite3
 
-    with sqlite3.connect(str(store_for(repo).db_path)) as conn:
+    with closing(sqlite3.connect(str(store_for(repo).db_path))) as conn:
         return int(conn.execute("SELECT COUNT(*) FROM coordinator_handoffs").fetchone()[0])
 
 

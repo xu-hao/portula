@@ -1,6 +1,7 @@
 """Behavioral tests for opt-in portula coord, attach, handoff, [coord] config, and quota."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -742,7 +743,7 @@ def test_existing_agrein_baton_state_is_ignored(tmp_path: Path) -> None:
     agrein_dir = repo / ".git" / "agrein"
     agrein_dir.mkdir()
     agrein_db = agrein_dir / "topology.sqlite3"
-    with sqlite3.connect(agrein_db) as conn:
+    with closing(sqlite3.connect(agrein_db)) as conn:
         conn.execute(
             "CREATE TABLE coordinator_baton (workstream TEXT PRIMARY KEY, generation INTEGER, "
             "host TEXT, status TEXT)"
