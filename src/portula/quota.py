@@ -224,8 +224,8 @@ def _refuse_scratch_checkout(directory: Path, ops: win32.Win32Ops) -> None:
     raise PortulaError(f"quota: batch scratch cannot use a Git checkout at {directory}")
 
 
-def _directory_identity(directory: Path) -> tuple[int, int]:
-    info = directory.stat()
+def _directory_identity(directory: str | Path) -> tuple[int, int]:
+    info = os.stat(directory)
     if not info.st_ino:
         raise PortulaError(f"quota: cannot verify the filesystem identity of {directory}")
     return info.st_dev, info.st_ino

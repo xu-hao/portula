@@ -300,7 +300,7 @@
   batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
   directory under the verified `portula-quota` scratch root in Windows Local AppData.
   Refuse the batch launch when the scratch path cannot be verified on a fixed local
-  drive outside a checkout or `TEMP` is UNC. Verify that the drive letter names a volume
+  drive outside a checkout or `TEMP` is UNC. Preserve the volume root’s trailing backslash during identity checks. Verify that the drive letter names a volume
   root and compare the scratch and current folders by filesystem identity so aliases match.
   Native Git startup, batch execution, npm shim lookup, real ACLs, substituted drives, and
   junctions on a real volume still need verification on Windows (#88).

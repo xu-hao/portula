@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import functools
 import io
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
@@ -435,7 +436,7 @@ def batch_scratch(windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     ))
     ops = SimpleNamespace(**vars(fake.ops))
     ops.drive_type = lambda _root: 3
-    ops.volume_root = lambda _root: drive
+    ops.volume_root = lambda _root: str(drive) + os.sep
     monkeypatch.setattr(win32, "_ops", ops)
 
     class LocalPath:
@@ -466,8 +467,8 @@ def test_batch_quota_refuses_an_unsafe_scratch_parent(
         monkeypatch.chdir(parent)
     elif unsafe_parent == "short name":
         class ShortName(type(parent)):
-            def stat(self, **kwargs):
-                return parent.stat(**kwargs)
+            def __fspath__(self):
+                return os.fspath(parent)
 
         monkeypatch.setattr(quota.Path, "cwd", staticmethod(lambda: ShortName(drive / "LOCAL~1")))
     elif unsafe_parent == "substituted drive":

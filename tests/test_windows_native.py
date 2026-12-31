@@ -345,8 +345,6 @@ def test_batch_host_refuses_the_prompt_before_state_changes(native: dict) -> Non
     assert not (native["out"] / "claude").exists()
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #88: repository-local git.exe was started")
 def test_repository_local_git_is_never_executed(native: dict) -> None:
     standin(native["repo"], "git")
     result = cli(native, "status", "--json", check=False)
@@ -356,9 +354,9 @@ def test_repository_local_git_is_never_executed(native: dict) -> None:
     assert Path(json.loads(result.stdout)["capture_root"]) == native["repo"]
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #88: agr.cmd started a program from the repo")
 def test_batch_agr_does_not_start_programs_from_the_repo(native: dict) -> None:
+    # private_home redirects the in-process Windows known folder independently of the child env.
+    Path(os.environ["LOCALAPPDATA"]).mkdir(parents=True, exist_ok=True)
     (native["bin"] / "agr.exe").unlink()
     (native["bin"] / "agr.cmd").write_text("@win-ci-tool.exe\n", encoding="ascii")
     standin(native["repo"], "win-ci-tool")

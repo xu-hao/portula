@@ -85,7 +85,7 @@ class Win32Ops:
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     drive_type: Callable[[str], int] = lambda _root: 0  # DRIVE_UNKNOWN
-    volume_root: Callable[[str], Path] | None = None
+    volume_root: Callable[[str], str] | None = None
 
 
 _ops: Win32Ops | None = None
@@ -367,11 +367,12 @@ class _Native:
     def close(self, handle: int) -> None:
         self._ok(self.k.CloseHandle(handle))
 
-    def volume_root(self, mount: str) -> Path:
+    def volume_root(self, mount: str) -> str:
         # The volume GUID path names the root independently of the drive-letter mapping.
         name = ctypes.create_unicode_buffer(50)
         self._ok(self.k.GetVolumeNameForVolumeMountPointW(mount, name, len(name)))
-        return Path(name.value)
+        # Keep the final backslash that distinguishes the root from the volume device.
+        return name.value
 
     def drive_type(self, root: str) -> int:
         return self.k.GetDriveTypeW(root)

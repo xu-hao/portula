@@ -401,7 +401,7 @@ following characters in its path or arguments.
 
 | System | Command | Decision |
 | --- | --- | --- |
-| Windows | `agr.cmd usage show --json` | allowed |
+| Windows | `agr.cmd usage show --json` | allowed in verified private scratch. The volume GUID path retains its final backslash so the identity check opens the root directory. |
 | Windows | `agr.cmd usage probe --json` | allowed |
 | Windows | `C:\R&D\agr.cmd usage show --json` | refused |
 | Windows | `agr.cmd usage a&b` | refused |
