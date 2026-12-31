@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +66,7 @@ class FakeZellij:
     kill_leaves_exited: bool = False
     kill_ignored: bool = False
     hidden_sessions: set[str] = field(default_factory=set)
+    named_pipes: set[str] = field(default_factory=set)
     attach_status: int = 0
     portula_status: dict[str, int] = field(default_factory=lambda: {"tui": 0, "org": 0})
     now: float = 0.0
@@ -237,6 +239,7 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
     monkeypatch.setattr(mux, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(coord, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(tui, "select_mux_backend", lambda platform=None: backend)
+    monkeypatch.setattr(win32, "get_ops", lambda: SimpleNamespace(named_pipe_exists=fake.named_pipes.__contains__))
     return Zellij(fake, backend, tmp_path / "state", env)
 
 
@@ -262,6 +265,27 @@ def test_native_windows_selects_zellij_and_every_other_platform_tmux() -> None:
     backend: MuxBackend[ZellijTarget] = ZellijBackend()
     assert (backend.name, TmuxBackend().name) == ("zellij", "tmux")
     assert TmuxBackend.list is TmuxBackend.list_states
+
+
+def test_explicit_windows_selection_formats_powershell_attach_on_linux(tmp_path: Path) -> None:
+    backend = select_mux_backend("win32")
+    target = ZellijTarget("ops", EXE, tmp_path / "state", "portula-ops")
+    command = backend.attach_command(target)
+    assert command.startswith("$env:ZELLIJ = $null; ")
+    assert f"& '{EXE}'" in command and command.endswith("'attach' 'portula-ops'")
+
+
+def test_explicit_windows_selection_looks_up_native_exe_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = select_mux_backend("win32")
+    monkeypatch.setattr(backend, "_runner", FakeZellij())
+    files = {r"C:\Shims\zellij.cmd", EXE}
+    monkeypatch.setattr(process.os.path, "isfile", files.__contains__)
+    target = backend.resolve_target(
+        state_root=tmp_path / "state", name="ops", env={"PATH": r"C:\Shims;C:\Tools"}, action="coord"
+    )
+    assert target.executable == EXE
 
 
 def test_windows_never_falls_back_to_a_tmux_or_a_script_on_path(tmp_path: Path) -> None:
@@ -1130,6 +1154,7 @@ class FakeLocks:
             security=lambda path: win32.SecurityInfo(sid, (win32.Ace(sid, 0x1F01FF),)),
             mkdir=lambda path: path.mkdir(), create_file=lambda path: path.open("x+b"),
             open_lock=self.open_lock, close=self.close, lock=self.lock, unlock=self.unlock,
+            named_pipe_exists=lambda name: False,
             monotonic=lambda: self.now, sleep=self.sleep,
         )
 
@@ -1464,6 +1489,42 @@ def test_host_exit_reports_failed_zellij_stop(zellij: Zellij, tmp_path: Path) ->
     code, _, err = cli(zellij, "coord", "--force-new", "--name", "ops", "--host", "codex",
                        "--no-attach", cwd=repo)
     assert code == 0, err
+
+
+def test_host_exit_keeps_record_when_listing_removes_marker_of_live_pipe(zellij: Zellij, tmp_path: Path) -> None:
+    store, _, target = coordinator(zellij, tmp_path)
+    marker = target.socket_path
+    marker.parent.mkdir()
+    marker.write_text("1234", encoding="ascii")
+    record = target.launch_path.read_bytes()
+    pipe_name = "\\\\.\\pipe\\" + str(marker)
+    zellij.fake.named_pipes.add(pipe_name)
+
+    def hide_session():
+        marker.unlink()
+        zellij.fake.hidden_sessions.add(target.session)
+
+    zellij.fake.kill_ignored = True
+    zellij.fake.on_kill = hide_session
+    repo = tmp_path / "repo"
+    code, _, err = cli(zellij, "_coord-run", "--name", "ops", "--mux-backend", "zellij",
+                       "--mux-session", target.session, cwd=repo)
+    probe = zellij.backend.probe(target, env=zellij.env)
+    assert (code, probe.state, target.launch_path.exists()) == (1, "unknown", True), err
+    assert "named pipe" in err and not marker.exists()
+
+    args = ("coord", "--force-new", "--name", "ops", "--host", "claude", "--no-attach")
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 1 and "named pipe" in err
+    assert len(zellij.fake.commands("attach", "--create-background")) == 1
+    assert store.get_baton("ops")["generation"] == 1
+    assert target.session in zellij.fake.sessions and target.launch_path.read_bytes() == record
+
+    zellij.fake.named_pipes.remove(pipe_name)
+    del zellij.fake.sessions[target.session]
+    code, _, err = cli(zellij, *args, cwd=repo)
+    assert code == 0, err
+    assert store.get_baton("ops")["generation"] == 2
 
 
 def test_long_linux_socket_fails_before_launch(zellij: Zellij, tmp_path: Path) -> None:

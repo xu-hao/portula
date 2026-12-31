@@ -1154,19 +1154,32 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
         return sessions
 
     def _listed_exit_state(self, target: ZellijTarget, sessions: Mapping[str, bool]) -> bool | None:
-        """Return the listed exit flag, or confirm absence against the socket or marker."""
+        """Return the listed exit flag, or confirm that the discovery path and IPC are gone."""
         if target.session in sessions:
             return sessions[target.session]
         path = target.socket_path
         try:
             path.lstat()
         except FileNotFoundError:
-            return None
+            pass
         except OSError as exc:
             raise PortulaError(f"zellij: cannot check session socket or marker {path}: {exc}") from exc
-        raise PortulaError(
-            f"zellij: session {target.session!r} was not listed but its socket or marker remains at {path}; retry"
-        )
+        else:
+            raise PortulaError(
+                f"zellij: session {target.session!r} was not listed but its socket or marker remains at {path}; retry"
+            )
+        if self.platform == "win32":
+            # Zellij can remove an unreadable marker while its named pipe is still live.
+            pipe = "\\\\.\\pipe\\" + str(path)
+            try:
+                present = win32.get_ops().named_pipe_exists(pipe)
+            except OSError as exc:
+                raise PortulaError(f"zellij: cannot check session named pipe {pipe}: {exc}") from exc
+            if present:
+                raise PortulaError(
+                    f"zellij: session {target.session!r} was not listed but its named pipe remains at {pipe}; retry"
+                )
+        return None
 
     def _panes(self, target: ZellijTarget, *, env: Mapping[str, str]) -> list[dict[str, object]] | None:
         """Return the session's panes, or ``None`` when it cannot be asked."""
@@ -1443,7 +1456,7 @@ class ZellijBackend(MuxBackend[ZellijTarget]):
     list = list_states
 
 
-ZELLIJ_BACKEND = ZellijBackend()
+ZELLIJ_BACKEND = ZellijBackend(platform="win32")
 
 
 def select_mux_backend(platform: str | None = None) -> MuxBackend[Any]:

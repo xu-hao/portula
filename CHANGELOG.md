@@ -6,9 +6,10 @@
 
 - Zellij host-exit cleanup shares the start lock with replacements and closes
   the session after a handoff followed by release. Managed panes report stop
-  failures. A failed listing or an unlisted session with a remaining socket or
-  marker preserves the launch record for retry. On Linux, Zellij starts report
-  socket paths over 107 bytes before launch (#85).
+  failures. A failed listing or an unlisted session with a remaining socket,
+  marker, or Windows named pipe preserves the launch record for retry. On Linux,
+  Zellij starts report socket paths over 107 bytes before launch. Explicit Windows
+  backend selection uses native `.exe` lookup and PowerShell attach commands (#85).
 
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned

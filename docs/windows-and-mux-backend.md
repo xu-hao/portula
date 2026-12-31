@@ -227,11 +227,12 @@ A pane started with `--no-loop` does not end its host after a handoff or a relea
 exits after a release, the session is stopped as above. When it exits after a handoff, no successor
 starts in the pane, and portula does not stop the session.
 
-`stop` checks ownership once more, kills the session by its exact
-name, waits up to 10 seconds for it to leave the listing, and then removes its files.
-
-If the kill ends the loop in its own pane, its files can outlive it. A later stop can
-clean them up once the listing confirms absence.
+`stop` checks ownership, kills the session by its exact name, and removes its files
+only after confirming absence. If the listing omits the name, a remaining marker
+or named pipe still keeps the launch record. Each command, including the listing
+after deletion of a saved session, can take up to 30 seconds. If the kill ends the
+loop in its own pane, a later stop can confirm absence and clean up. See the
+[Zellij backend lifecycle](mux-backend.md#lifecycle).
 
 ## Private state on Windows
 

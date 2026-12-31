@@ -72,13 +72,14 @@ pane binding remains in the generated tmux configuration.
 
 ## The Zellij backend on native Windows
 
-`select_mux_backend(platform)` returns the one multiplexer a platform uses:
-`ZellijBackend` when `sys.platform` is `win32`, and `TmuxBackend` everywhere else,
-MSYS2 and Cygwin Python included. Neither falls back to the other, and there is no
-foreground mode. On Windows the objective is the same as above, refusing reuse and
-stop of a session that is not provably the baton's own, with one more term: never
-create state for a coordinator that cannot start. The cost is one extra
-`zellij --version` subprocess per `coord` or `attach` command.
+`select_mux_backend(platform)` returns `ZellijBackend` for `win32` and `TmuxBackend`
+for every other platform, including MSYS2 and Cygwin. It defaults to `sys.platform`.
+An explicit `win32` selection uses Windows executable lookup and prints PowerShell
+attach commands on any host. Each platform requires its selected backend. On
+Windows the objectives are zero reuse or stop
+operations on unverified sessions and zero launch records discarded while a
+session may still be live. The version check adds one `zellij --version` subprocess
+per `coord` or `attach`. Ambiguous observations can delay cleanup and replacement.
 
 The backend assumes:
 
@@ -87,6 +88,7 @@ The backend assumes:
 2. Only portula writes inside `<state-root>/zellij/`.
 3. A session name that ends in a hash of the state root and baton name is not
    chosen by anything else.
+4. The discovery path and named pipe follow Zellij's name-based IPC layout.
 
 ### The version gate
 
@@ -150,18 +152,25 @@ that mentions `portula-org:<session>`, or a repository under a folder named
 `_org-pane`, leaves the coordinator's pane the coordinator's pane. A
 probe costs one `list-sessions` call when the session is absent and two calls,
 adding `action list-panes --json --state --command`, when it is present.
-When the listing omits the exact name, portula also checks one filesystem path,
-`<state-root>/zellij/sock/contract_version_1/<session>`. On Unix this is the
-socket Zellij uses to contact the server. On Windows it is the marker file
-Zellij uses to discover the server's named pipe. An existing or inaccessible
-path makes the session `unknown`, since Zellij can omit a live session it cannot
-reach. The extra check protects the launch record at the cost of deferring
-cleanup or replacement when this evidence is ambiguous.
+When the listing omits the exact name, portula checks
+`<state-root>/zellij/sock/contract_version_1/<session>`. On Unix this is the socket
+Zellij uses to contact the server. On Windows it is a discovery marker, a file
+holding the server's process ID. Zellij 0.44.0 can remove an unreadable marker
+while the server's named pipe, the endpoint clients use to talk to that server,
+is still live. For a missing marker on Windows, portula checks the pipe by
+prefixing the marker path with `\\.\pipe\`. One `WaitNamedPipeW` call requests a
+1 ms wait and opens no connection. A successful wait or error 121
+(`ERROR_SEM_TIMEOUT`, the pipe had no available instance during the wait)
+counts as present. Error 2 (`ERROR_FILE_NOT_FOUND`) counts as missing. Any
+other error preserves uncertainty, including error 5 (`ERROR_ACCESS_DENIED`).
 
 | Observation | State | Decision |
 | --- | --- | --- |
-| Name omitted and socket or marker missing | `absent` | May clean up and start |
+| Name omitted and Unix socket missing | `absent` | May clean up and start |
 | Name omitted but socket or marker remains or cannot be checked | `unknown` | Keep the launch record and refuse replacement |
+| Windows name omitted, marker missing, pipe available or busy | `unknown` | Keep the launch record and refuse replacement |
+| Windows name omitted, marker missing, pipe check denied | `unknown` | Keep the launch record and report the error |
+| Windows name omitted, marker and pipe both missing | `absent` | May clean up and start, including on a first launch |
 | Listed, record matches, coordinator pane running | `alive` | Reattach; never start another |
 | Listed, record matches, coordinator pane gone or exited | `dead` | Stop it, then start a replacement |
 | Listed as exited (a saved entry) | `dead` | Stop deletes the entry |
@@ -193,9 +202,9 @@ handles, so a pipe would stay open for the session's lifetime and reading it to
 its end would never return. The last 4096 bytes of the file become the error
 text, and the file is removed (by `stop` if a server still holds it open). The
 start then polls `list-panes` every 0.1 seconds until the coordinator's pane
-appears. After 15 seconds without one it kills the session and, only once the
-listing confirms the session is gone, removes the three files; if the session
-survives, the files stay so that a retry still recognizes and stops it. `attach` first requires an owned session,
+appears. After 15 seconds without one it kills the session and uses the same
+absence checks as `stop` before removing the three files. If the session survives,
+the files stay so that a retry still recognizes and stops it. `attach` first requires an owned session,
 refuses to run from inside that same session, rewrites `config.kdl` so that a
 session from an earlier release gets current keys, and runs
 `attach <session>` with the terminal's own input and output. The print-only plan
@@ -210,11 +219,15 @@ shows a saved entry, portula deletes it and lists again to confirm absence.
 Each command has its own 30-second timeout, including the post-delete listing,
 so an in-flight command can carry the operation past the polling deadline.
 Zellij reports an empty listing with exit code 1 and the diagnostic
-`No active zellij sessions found.`. Even with that result, portula needs the
-socket or marker to be missing before removing the three files. For example,
-with Zellij 0.44.0 on Linux, removing access to one live socket produced the
-empty-list diagnostic. Portula kept the launch record and a retry after
-restoring access stopped the session. A failed listing also leaves ownership
+`No active zellij sessions found.`. Before removing the three files, portula
+also needs the Unix socket or both the Windows marker and pipe to be missing. With Zellij
+0.44.0 on Linux, removing access to one live socket produced the empty-list
+diagnostic. Portula kept the launch record. A retry after restoring access
+stopped the session. In the injected Windows regression, one ignored kill was
+followed by a listing that removed the marker and omitted the session. The
+live pipe kept the result `unknown`, kept the same launch record, and blocked
+replacement. Once the pipe and session were gone, a retry started the next
+baton generation. A failed listing also leaves ownership
 intact and surfaces the error. If a kill from inside the pane ends its caller,
 the files survive until a subsequent stop confirms absence or a new launch
 writes them. Other sessions' folders, the socket folder, and the rest of the
@@ -395,7 +408,10 @@ baton is still released, the loop stops the session and its org pane. If the
 baton has a newer active generation, the loop skips the kill to protect a
 replacement. An external Zellij client can still replace a session without
 taking portula's lock. The check for an omitted session assumes Zellij's
-contract-version-1 discovery path. The printed PowerShell attach line leaves
+contract-version-1 discovery path and the name-based pipe path used by 0.44.0.
+Zellij releases that use an internal session ID can put the marker and pipe
+under that ID, outside this check. The Windows named-pipe behavior was tested
+only through injected Win32 calls on Linux. The printed PowerShell attach line leaves
 `ZELLIJ_SOCKET_DIR` set, and the inherited Zellij variables cleared, in the shell
 that runs it.
 
@@ -418,7 +434,7 @@ replacement on the poll after it starts. An empty store is the cold start.
 
 Run the focused checks with
 `python -m pytest -q tests/test_mux_backend.py tests/test_zellij_backend.py
-tests/test_windows_batch_hosts.py tests/test_coord_tmux.py tests/test_coord_handoff.py
+tests/test_win32_files.py tests/test_windows_batch_hosts.py tests/test_coord_tmux.py tests/test_coord_handoff.py
 tests/test_conversation_resume.py tests/test_tui.py`. The version table, probe
 states, call counts, timeouts, and key bindings above are asserted in
 `tests/test_zellij_backend.py`.
