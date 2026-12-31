@@ -514,8 +514,6 @@ def test_state_write_with_inherited_token_owner(native: dict, tmp_path: Path) ->
     assert status.returncode == 0, status.stderr
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #107: WAL vanished while checking its Windows ACL")
 def test_store_read_survives_a_disappearing_wal(native: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     node = "worker:wal"
     cli(native, "org", "register", "--role", "leaf-worker", "--id", node, "--label", "WAL test")
