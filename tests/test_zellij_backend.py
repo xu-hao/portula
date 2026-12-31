@@ -360,7 +360,12 @@ def test_the_start_command_gets_no_pipes_and_returns_while_its_server_lives(tmp_
     assert elapsed < 20
     assert proc.returncode == 3 and proc.stdout == ""
     assert "to stdout" in proc.stderr and "server said no" in proc.stderr
-    assert list(output_dir.iterdir()) == []  # the output file is removed
+    if sys.platform == "win32":
+        # Windows can keep the file while the background server holds the handle.
+        # Its eventual removal by ZellijBackend.stop() has its own test below.
+        assert all(path.match(".start.*.log") for path in output_dir.iterdir())
+    else:
+        assert list(output_dir.iterdir()) == []
 
 
 def test_the_start_command_is_given_the_null_device_and_one_file(

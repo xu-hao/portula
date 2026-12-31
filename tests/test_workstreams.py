@@ -182,6 +182,7 @@ def test_attach_works_from_a_symlinked_folder_but_a_new_baton_is_refused_there(w
         assert "refusing symlink" in world.fail(link, "coord", *name, "--host", "codex")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires unlinking a directory while a POSIX shell is in it")
 def test_a_deleted_current_folder_is_a_clear_error(world: World, tmp_path: Path) -> None:
     gone = tmp_path / "gone"
     gone.mkdir()
@@ -745,6 +746,7 @@ def test_where_the_state_directory_is(world: World, tmp_path: Path, case: str, e
 
 
 @pytest.mark.parametrize("env", [{}, {"HOME": ""}, {"HOME": "relative"}])
+@pytest.mark.skipif(sys.platform == "win32", reason="checks POSIX HOME and XDG defaults")
 def test_without_home_the_default_is_refused(env: dict[str, str]) -> None:
     # Never fall back to the account's home folder, which the caller did not name.
     for resolve in (
@@ -888,6 +890,7 @@ def test_commands_that_start_nothing_create_nothing(world: World, tmp_path: Path
     assert not default_root.parent.exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="starts multiple clients of the POSIX tmux fixture")
 def test_processes_that_create_the_store_at_once_share_it(world: World) -> None:
     script = "import sys; from portula.cli import main; sys.exit(main())"
     procs = [
