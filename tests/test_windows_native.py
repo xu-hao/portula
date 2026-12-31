@@ -16,9 +16,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from typing import TYPE_CHECKING
+import uuid
 
 import pytest
 
@@ -376,9 +376,11 @@ def test_batch_agr_does_not_start_programs_from_the_repo(
     # The runner's test temp drive has an untrusted root owner. Use a disposable
     # profile directory and keep private_home's isolated child environment.
     ops = win32.get_ops()
-    with tempfile.TemporaryDirectory(prefix="portula-test-", dir=real_local_appdata) as scratch:
+    scratch = Path(real_local_appdata) / f"portula-test-{uuid.uuid4().hex}"
+    ops.mkdir(scratch)
+    try:
         monkeypatch.setattr(win32, "_ops", replace(
-            ops, known_folder=lambda name: scratch if name == "LOCALAPPDATA" else ops.known_folder(name),
+            ops, known_folder=lambda name: str(scratch) if name == "LOCALAPPDATA" else ops.known_folder(name),
         ))
         try:
             snapshot = quota.fetch_usage_snapshot(CoordConfig(), cwd=native["repo"], env=native["env"])
@@ -386,6 +388,8 @@ def test_batch_agr_does_not_start_programs_from_the_repo(
             if (native["out"] / "unexpected-win-ci-tool").exists():
                 raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel") from exc
             raise
+    finally:
+        shutil.rmtree(scratch)
     if (native["out"] / "unexpected-win-ci-tool").exists():
         raise KnownWindowsFailure("the repository-local batch helper wrote its sentinel")
     assert snapshot["format"] == "agroute-usage-snapshot-v1"
