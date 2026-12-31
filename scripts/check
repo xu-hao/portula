@@ -4,7 +4,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 python -m pytest -q
 python -m build
 python scripts/verify-wheel.py
-python scripts/check-plugins.py
+python scripts/check-plugins.py "$@"
 docs_output=docs/_build/html
 if [[ ! -w docs ]]; then
     docs_output=$(mktemp -d "${TMPDIR:-/tmp}/portula-docs.XXXXXXXX")

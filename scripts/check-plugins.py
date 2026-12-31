@@ -1,7 +1,9 @@
 """Read-only native validation of the checkout and an exact disposable payload."""
 
+import argparse
 from contextlib import chdir
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,6 +32,9 @@ def native_command(name, *, platform=sys.platform, path=None):
     characters of the checkout's path, so a ``.cmd`` shim does not count there.
     """
     executable = f"{name}.exe" if platform == "win32" else name
+    if platform != "win32" and (os.environ.get("PATH") if path is None else path) == "":
+        # POSIX subprocess lookup treats an empty PATH as a current-directory entry.
+        path = os.curdir
     found = shutil.which(executable, path=path)
     return Path(found).absolute() if found is not None else None
 
@@ -80,6 +85,11 @@ def validate_static_payload():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--require-host-validators", action="store_true",
+                        help="fail if either native plugin validator is absent from PATH")
+    args = parser.parse_args()
+
     # The validators print UTF-8, which a Windows console or pipe may be unable to encode.
     sys.stdout.reconfigure(errors="backslashreplace")
     suffix = ".exe" if sys.platform == "win32" else ""
@@ -90,10 +100,13 @@ def main():
         agy = native_command("agy")
     missing = [name for name, command in (("claude", claude), ("agy", agy)) if command is None]
     if missing:
+        if args.require_host_validators:
+            executables = ", ".join(name + suffix for name in missing)
+            raise SystemExit(f"Missing required host plugin validators on PATH: {executables}")
         validate_static_payload()
         for name in missing:
             print(f"Skipped {hosts[name]} host plugin validation because {name + suffix} is not on PATH. "
-                  "The landing gate runs it on the host.")
+                  "The landing gate requires it on the host.")
 
     if claude is not None:
         run(claude, "plugin", "validate", str(ROOT), "--strict")

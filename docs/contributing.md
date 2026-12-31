@@ -38,14 +38,17 @@ with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-ro
 `runner`. The wheel and sdist verifier supports source copies without `.git`. The
 plugin check verifies manifest JSON and skill files when a native validator is absent
 and reports which host checks it skipped. It resolves relative `PATH` entries from the
-checkout directory and runs the resolved validators from that directory. The landing
-gate (`[gate]` in `agcoord.toml`) runs locally with the workstation validators.
+checkout directory and treats an explicitly empty POSIX `PATH` as the checkout
+directory. It runs the resolved validators from that directory. The local gate
+configured in `[gate]` in `agcoord.toml` passes `--require-host-validators` to
+`scripts/check` for `agc full` and `agc land`. The flag makes the plugin check fail
+and name any missing validator when `claude` or `agy` is absent.
 
 For standalone Sphinx and build runs on an overflow pool, put output under `/tmp`,
 for example with `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` or
 `python -m build --no-isolation -o /tmp/dist`.
 
-The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
+The check runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
 `python scripts/check-plugins.py`, and Sphinx with `-W --keep-going -b html`. Sphinx writes
 to `docs/_build/html` when the docs directory is writable. With read-only docs on an
 overflow pool, the gate builds in a temporary directory and removes it afterward. Tests drive the

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -234,9 +235,9 @@ def native_check(tmp_path, request):
     log = tmp_path / "native-calls.jsonl"
 
     def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False,
-            relative_path=False):
-        binaries = (package if relative_path else tmp_path) / "bin"
-        binaries.mkdir()
+            relative_path=None, check_args=None):
+        binaries = tmp_path / "bin" if relative_path is None else package / relative_path
+        binaries.mkdir(exist_ok=True)
         (binaries / "python3").symlink_to(sys.executable)
         for name in without:
             (package / name).unlink()
@@ -251,14 +252,29 @@ def native_check(tmp_path, request):
             binary.chmod(0o755)
         env = {
             **os.environ,
-            "PATH": "bin" if relative_path else str(binaries),
+            "PATH": str(binaries) if relative_path is None else relative_path,
             "TMPDIR": str(tmp_path),
             "PORTULA_TEST_LOG": str(log),
             "PORTULA_TEST_CASE": case,
         }
+        if check_args is None:
+            command = [sys.executable, str(package / "scripts" / "check-plugins.py")]
+        else:
+            # Stub the other stages while keeping the shell entry point and plugin stage real.
+            (package / "docs").mkdir()
+            (binaries / "dirname").symlink_to(shutil.which("dirname"))
+            python = binaries / "python"
+            python.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = scripts/check-plugins.py ]; then\n'
+                f'    exec {shlex.quote(sys.executable)} "$@"\n'
+                'fi\n'
+            )
+            python.chmod(0o755)
+            command = [shutil.which("bash"), str(package / "scripts" / "check"), *check_args]
         result = subprocess.run(
-            [sys.executable, str(package / "scripts" / "check-plugins.py")],
-            cwd=tmp_path if relative_path else package, env=env, capture_output=True, text=True, timeout=30,
+            command, cwd=package if relative_path is None else tmp_path,
+            env=env, capture_output=True, text=True, timeout=30,
         )
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         # Validation must never rewrite the checkout or leave a temporary payload.
@@ -289,7 +305,6 @@ def test_plugin_check_succeeds_without_claude(native_check, hosts, expected_call
     result, calls = native_check("success", hosts=hosts)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Skipped Claude host plugin validation because claude is not on PATH" in result.stdout
-    assert "landing gate runs it on the host" in result.stdout
     assert [call["host"] for call in calls] == expected_calls
 
 
@@ -302,13 +317,43 @@ def test_plugin_check_runs_strict_claude_without_agy(native_check):
 
 
 def test_plugin_check_resolves_relative_path_from_checkout(native_check):
-    result, calls = native_check("claude-exit", hosts=("claude",), relative_path=True)
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="bin")
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert [call["host"] for call in calls] == ["claude"], output
     assert "returned non-zero exit status 9" in output
     assert "Skipped Claude host plugin validation" not in output
     assert "Skipped Antigravity host plugin validation because agy is not on PATH" in output
+
+
+def test_plugin_check_resolves_empty_path_from_checkout(native_check):
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="")
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert [call["host"] for call in calls] == ["claude"], output
+    assert "returned non-zero exit status 9" in output
+    assert "Skipped Antigravity host plugin validation because agy is not on PATH" in output
+
+
+@pytest.mark.parametrize("hosts, missing", [
+    ((), "claude, agy"),
+    (("agy",), "claude"),
+    (("claude",), "agy"),
+])
+def test_check_requires_host_validators_with_flag(native_check, hosts, missing):
+    result, _ = native_check("success", hosts=hosts, check_args=("--require-host-validators",))
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert f"Missing required host plugin validators on PATH: {missing}" in output
+
+
+def test_plain_check_skips_absent_host_validators(native_check):
+    result, calls = native_check("success", hosts=(), check_args=())
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Skipped Claude host plugin validation because claude is not on PATH" in output
+    assert "Skipped Antigravity host plugin validation because agy is not on PATH" in output
+    assert calls == []
 
 
 @pytest.mark.parametrize("without, malformed, path", [
