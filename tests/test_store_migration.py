@@ -237,6 +237,33 @@ WRITES = {
 }
 
 
+def assert_migration_integrity(database: Path) -> None:
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        released = conn.execute("SELECT baton_released_at FROM sessions WHERE session_id = 'first'").fetchone()
+    assert released == (T1,)
+
+
+def test_a_failed_migration_integrity_assertion_closes_its_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy = Legacy(tmp_path, "0.2.0")
+    legacy.json(*WRITES["register"])
+
+    class BadIntegrity(sqlite3.Connection):
+        def execute(self, sql: str, parameters: tuple[object, ...] = (), /) -> sqlite3.Cursor:
+            if sql == "PRAGMA integrity_check":
+                sql = "SELECT 'simulated corruption'"
+            return super().execute(sql, parameters)
+
+    with closing(sqlite3.connect(legacy.database, factory=BadIntegrity)) as conn:
+        monkeypatch.setattr(sqlite3, "connect", lambda database: conn)
+        with pytest.raises(AssertionError, match="simulated corruption"):
+            assert_migration_integrity(legacy.database)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            conn.execute("SELECT 1")
+
+
 @pytest.mark.parametrize("write", WRITES)
 def test_the_first_write_upgrades_the_store_in_place(legacy: Legacy, tmp_path: Path, write: str) -> None:
     written = legacy.json(*WRITES[write])
@@ -245,10 +272,7 @@ def test_the_first_write_upgrades_the_store_in_place(legacy: Legacy, tmp_path: P
     fresh = tmp_path / "fresh"
     run_json(["coord", "--host", "codex", "--no-attach", "--state-dir", str(fresh)], cwd=legacy.repo)
     assert legacy.schema() == schema_of(fresh / "portula.sqlite3")
-    with closing(sqlite3.connect(legacy.database)) as conn:
-        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        released = conn.execute("SELECT baton_released_at FROM sessions WHERE session_id = 'first'").fetchone()
-    assert released == (T1,)
+    assert_migration_integrity(legacy.database)
 
     batons = {b["name"]: b for b in legacy.json("status")["coordinator_batons"]}
     if write in ("release", "handoff"):

@@ -4,6 +4,9 @@
 
 ### Changed
 
+- The contributor gate uses `python` when available and falls back to
+  `python3` on hosts that only provide that command (#115).
+
 - Zellij host-exit cleanup shares the start lock with replacements and closes
   the session after a handoff followed by release. Managed panes report stop
   failures. A failed listing or an unlisted session with a remaining socket,
