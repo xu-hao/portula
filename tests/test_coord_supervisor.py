@@ -70,7 +70,17 @@ def process_state(pid: int) -> str:
     except OSError:
         # BSD and Linux ps both report zombies without reaping the child.
         result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
-        return result.stdout.strip()[:1]
+        state = result.stdout.strip()
+        if result.returncode == 0 and state:
+            return state[:1]
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return ""
+        except PermissionError:
+            pass
+        diagnostic = result.stderr.strip() or state or f"ps exited with status {result.returncode} without reporting a state"
+        raise RuntimeError(f"ps could not determine the state of PID {pid}: {diagnostic}")
     return stat.rpartition(")")[2].lstrip()[:1]
 
 
@@ -109,6 +119,81 @@ def test_liveness_distinguishes_running_and_zombie_children_without_procfs(
             child.kill()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX process states and ps")
+@pytest.mark.parametrize(
+    ("child_state", "returncode", "stdout", "stderr"),
+    [
+        ("running", 2, "", "ps: failed diagnostic"),
+        ("running", 0, "", ""),
+        ("zombie", 2, "", "ps: failed diagnostic"),
+        ("zombie", 0, "", ""),
+    ],
+    ids=["running-ps-error", "running-ps-empty", "zombie-ps-error", "zombie-ps-empty"],
+)
+def test_process_state_does_not_report_an_existing_pid_missing_after_bad_ps_lookup(
+    monkeypatch: pytest.MonkeyPatch, child_state: str, returncode: int, stdout: str, stderr: str
+) -> None:
+    real_run = subprocess.run
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        if child_state == "zombie":
+            child.terminate()
+            wait_until(
+                lambda: real_run(["ps", "-o", "stat=", "-p", str(child.pid)], capture_output=True, text=True)
+                .stdout.strip().startswith("Z"),
+                timeout=5,
+            )
+
+        read_text = Path.read_text
+
+        def without_procfs(path: Path, *args: object, **kwargs: object) -> str:
+            if path.is_relative_to("/proc"):
+                raise FileNotFoundError(path)
+            return read_text(path, *args, **kwargs)
+
+        def failed_ps(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+        monkeypatch.setattr(Path, "read_text", without_procfs)
+        monkeypatch.setattr(subprocess, "run", failed_ps)
+        if child_state == "running":
+            assert child.poll() is None
+        else:
+            os.kill(child.pid, 0)  # The zombie still has a PID because its parent has not reaped it.
+        with pytest.raises(RuntimeError) as error:
+            process_state(child.pid)
+        if stderr:
+            assert stderr in str(error.value)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX process states and ps")
+@pytest.mark.parametrize("returncode", [0, 2], ids=["empty-ps", "failed-ps"])
+def test_process_state_reports_missing_only_after_a_failed_ps_lookup_confirms_the_pid_is_gone(
+    monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> None:
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+        child.wait()
+        pid = child.pid
+
+    read_text = Path.read_text
+
+    def without_procfs(path: Path, *args: object, **kwargs: object) -> str:
+        if path.is_relative_to("/proc"):
+            raise FileNotFoundError(path)
+        return read_text(path, *args, **kwargs)
+
+    def missing_ps(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, returncode, "", "ps: no such process")
+
+    monkeypatch.setattr(Path, "read_text", without_procfs)
+    monkeypatch.setattr(subprocess, "run", missing_ps)
+    assert process_state(pid) == ""
+
+
 class Hosts:
     """Fake host executables in a folder first on PATH, and the notes that they leave."""
 
@@ -120,8 +205,12 @@ class Hosts:
         self.env = {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}
         self.spawned: list[str] = []
 
-    def write(self, host: str, body: str = "") -> None:
+    def write(self, host: str, body: str = "", *, startup_delay: float = 0) -> None:
         prelude = _PRELUDE.format(out=str(self.out), forever=FOREVER, src=str(SRC))
+        if startup_delay:
+            marker = 'note(HOST + ".pid", os.getpid())'
+            assert marker in prelude
+            prelude = prelude.replace(marker, f"time.sleep({startup_delay!r})\n{marker}", 1)
         write_executable(self.bin / host, f"HOST = {host!r}\n{prelude}{body}")
 
     def note(self, name: str) -> object:

@@ -446,7 +446,7 @@ def test_a_waiting_node_under_the_baton_pauses_the_failover_until_it_clears(
     hosts: Hosts, agr: Agr, fake_tmux_bin: Path
 ) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
-    hosts.write("agy", TERM_NOTED + STAY)
+    hosts.write("agy", TERM_NOTED + STAY, startup_delay=4)
     hosts.write("codex")
     code, out, err = run_cli(["coord", "--host", "agy", "--no-attach", "--json"], cwd=hosts.repo, env=hosts.env)
     assert code == 0, err
@@ -464,6 +464,7 @@ def test_a_waiting_node_under_the_baton_pauses_the_failover_until_it_clears(
     ) as loop:
         try:
             wait_until(lambda: "failover paused" in watched.read_text(encoding="utf-8"))
+            wait_until(lambda: hosts.has("agy.staying"))
             assert handoffs(hosts) == [(1, "start", None, "agy")]
             assert alive(hosts.note("agy.pid"))
             code, updated, err = run_cli(
