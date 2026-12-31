@@ -302,7 +302,7 @@
   `portula org done` closes it and `portula org register` adds the right session. A coordinator
   added by `org register` counts as the first; workers that set their own values and successors of
   a finished coordinator still register. See
-  [detached coordinators](docs/detached-coordinators.md#the-first-session-counts).
+  [detached coordinators](https://github.com/xu-hao/portula/blob/main/docs/detached-coordinators.md#the-first-session-counts).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
