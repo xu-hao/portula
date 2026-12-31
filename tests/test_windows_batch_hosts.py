@@ -16,12 +16,13 @@ import sys
 
 import pytest
 
-from portula import coord, process, quota
+from portula import coord, process, quota, win32
 from portula.cli import main
 from portula.config import CoordConfig, load_config
 from portula.store import BatonStore
 from portula.validation import PortulaError
 from test_coord_handoff import init_git_repo, make_agent_usage, make_snapshot
+from test_win32_files import FakeWindows
 from test_zellij_backend import Zellij, cli, zellij  # noqa: F401  (a fixture)
 
 PROMPT = 'go on & echo owned | more ^ %PATH% "quoted" <in >out\nsecond line'
@@ -71,6 +72,7 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(win32, "_ops", FakeWindows().ops)
     batch = functools.partial(process.is_batch_file, platform="win32")
     for module in (coord, quota):
         monkeypatch.setattr(module, "find_executable", fake.find)
@@ -388,6 +390,54 @@ def test_the_quota_probe_follows_the_same_rule(windows: Windows, monkeypatch: py
             assert result["snapshot"] is None and "cmd.exe" in result["refresh"]["detail"]
             assert result["refresh"]["reason"] == "agr_refused"  # found, so not `agr_not_found`
             assert probes == [] and windows.launched == []
+
+
+@pytest.mark.parametrize("operation", ["handoff check", "refresh"])
+def test_batch_quota_launches_away_from_the_start_folder(
+    zellij: Zellij, windows: Windows, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    _store, _config, repo = baton_on(zellij, tmp_path, "codex")
+    (repo / "node.exe").touch()
+    agr = f"{SHIMS}\\agr.cmd"
+    windows.files.remove(f"{NATIVE}\\agr.exe")
+    windows.files.add(agr)
+    windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
+    commands = []
+    directories = []
+    empty_at_launch = []
+    real_run, real_popen = subprocess.run, subprocess.Popen
+
+    def observe(argv, cwd):
+        commands.append(argv[2])
+        directories.append(cwd)
+        empty_at_launch.append(cwd.is_dir() and not list(cwd.iterdir()))
+
+    def run(argv, **options):
+        if argv[0] == agr:
+            observe(argv, options["cwd"])
+        return real_run(argv, **options)
+
+    def popen(argv, **options):
+        if argv[0] != agr:
+            return real_popen(argv, **options)
+        observe(argv, options["cwd"])
+        return real_popen([sys.executable, "-c", "pass"], **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    if operation == "handoff check":
+        code, _, err = cli(zellij, "handoff", "--name", "ops", "--check", "--json", cwd=repo)
+        assert code == 0, err
+        assert commands == ["show"]
+    else:
+        result = quota.refresh_usage_snapshot(CoordConfig(), cwd=repo, env=zellij.env)
+        assert result["refresh"]["outcome"] == "refreshed"
+        assert commands == ["show", "probe", "show"]
+    inherited = [command for command, cwd in zip(commands, directories) if cwd == repo]
+    assert not inherited, "batch quota launches inherited the coordinator's start folder"
+    assert all(empty_at_launch)
+    assert len(set(directories)) == len(commands)
+    assert all(not directory.exists() for directory in directories)
 
 
 def test_a_host_that_cannot_start_never_takes_over_from_an_exhausted_one() -> None:

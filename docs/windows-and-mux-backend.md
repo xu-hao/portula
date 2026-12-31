@@ -19,14 +19,16 @@ Windows](#what-still-needs-a-run-on-windows) lists what that leaves open.
 **Objective:** the number of times portula acts on something it cannot prove is its own
 should be 0. Acting means reusing or stopping a session, trusting a state folder, or
 calling a process the coordinator. The number of prompts that another program may read as
-commands should be 0 too.
+commands should be 0 too. Git discovery and batch-file quota checks should implicitly
+select 0 programs from the coordinator's start folder.
 
 **What it gives up:** availability. A probe that proves nothing answers `unknown`, and a
 folder with an unfamiliar permission is refused, even when both are fine. That costs a
 person 1 manual step. The Windows path also costs 1 extra `zellij --version` call for each
 `coord` or `attach`, and a second one inside the pane when a session starts. A new session has
 15 seconds to show its coordinator. The start command before that and the last listing can add
-up to 30 seconds each.
+up to 30 seconds each. Each Windows batch quota launch needs 1 temporary working directory,
+and batch commands that rely on the project working directory need an explicit file path.
 
 **Assumptions:**
 
@@ -34,6 +36,8 @@ up to 30 seconds each.
 2. Everything that writes portula's state takes its lock first and never deletes the lock file.
 3. A parent process was created no later than its child.
 4. `zellij.exe` keeps the command line and the pane titles that 0.44.0 documents.
+5. The user trusts the executable directories in `PATH`, the system temporary folder
+   and the quota command they installed or configured.
 
 These are the values in the code that the examples below use.
 
@@ -374,11 +378,10 @@ The check comes before the baton, its generation, or its prompt changes, and is 
 
 ### When a batch file is allowed
 
-The danger is text from outside, not the batch file. `agr` only ever gets fixed words:
-`usage show --json` to read the quota, or `usage probe --json` to refresh it, which the loop
-in the pane does for its quota check. So `agr.cmd` may run. The user may set another command as `[coord].quota_cmd`. Either
-one may be a batch file unless `cmd_exe_would_alter` finds a control character or one of these
-in its path or arguments:
+`agr` gets fixed arguments. The loop uses `usage show --json` to read quota and
+`usage probe --json` to refresh it. The user may set another command as `[coord].quota_cmd`.
+A batch file may run if `cmd_exe_would_alter` finds zero control characters and none of the
+following characters in its path or arguments.
 
 `&` `|` `<` `>` `^` `%` `!` `"`
 
@@ -390,6 +393,16 @@ in its path or arguments:
 | Windows | `agr.cmd usage a&b` | refused |
 | Windows | `agr.exe usage a&b` | allowed |
 | Linux | `agr.cmd usage a&b` | allowed |
+
+The **working directory** is the folder Windows gives to the running command as its
+current directory. A batch file may ask `cmd.exe` to start a program by name. Portula
+gives each allowed batch-file invocation its own initially empty, private temporary
+working directory. With 1 `node.exe` in the start folder and 0 programs in the temporary
+working directory, an npm `agr.cmd` shim can still find Node on the configured `PATH`.
+A refresh that needs a probe uses 3 temporary working directories, one each for show,
+probe, and show again. Portula tries to remove each after its invocation. Custom batch commands
+that need a file from the project can use an absolute path. Native quota executables
+keep the caller-selected working directory. [Windows command search](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepatha)
 
 Linux and macOS have no `cmd.exe`, so there the name of a file means nothing and the first
 `claude` on `PATH` is used as before.
@@ -548,8 +561,9 @@ None of these keeps a history. After a failure, the next command starts from a n
 | The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
 | Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. Whether it should refuse is open in [#86](https://github.com/xu-hao/portula/issues/86). |
 | A program's name tells what it is | An `.exe` that itself starts a batch file with its arguments passes the check. | Nothing detects it. |
-| An allowed batch file is harmless | `agr.cmd` runs in the start folder, and `cmd.exe` looks there first for the programs that the file names. | Nothing. A native `agr.exe` avoids it, see [#88](https://github.com/xu-hao/portula/issues/88). |
-| Programs come from `PATH` | portula starts `git` by its bare name, and Windows can look in the current folder first. A `git.exe` in a repository could then run. | Nothing yet, see [#88](https://github.com/xu-hao/portula/issues/88). The hosts, `agr`, `howhard`, and Zellij are looked up on `PATH` only. |
+| A batch file stays in its working directory | A user-installed batch file can change directory or name an executable explicitly. | Portula controls the initial directory. The batch file and the programs on its `PATH` run with the user's permissions. |
+| The temporary folder can be made private | Creating or checking the directory fails. | Portula reports the failure and skips that batch launch. |
+| A batch command releases the working directory | Windows can prevent removing a directory still in use. | Cleanup is best effort and every launch uses a fresh directory. |
 | The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. If the loop ends the host, such a child is spared. |
 | One look finds everything below the host | When the loop ends a host on Windows, a process started after that look, or one that cannot be opened, is not ended. | The host itself is ended in any case, or the loop fails after 10 seconds instead of starting a second one. The rest goes on. |
 | An ended host leaves the console usable | On Windows the loop does not restore the console after it ended a host. | Nothing. The next host may find modes switched on that the old one left. |
@@ -577,7 +591,8 @@ gives that answer. This list has not been run:
 | Ending a host | That a host that stays is ended with its children, that the next host gets a usable console, and which workers go on |
 | Process inspection | That the PEB of a real `codex.exe` can be read, and which origin an ordinary desktop terminal gets |
 | Zellij | That a real `zellij.exe` behaves like the tested Linux builds: start without pipes, stop from inside the pane, and the width of the org chart |
-| Batch files | What `cmd.exe` really does to the prompts above, and that a real `claude.cmd` is refused with the prompt kept |
+| Batch files | Real `cmd.exe` argument handling, refusal of a real `claude.cmd`, and npm `agr.cmd` finding Node from the private working directory |
+| Git discovery | Launching a real `git.exe` from `PATH` with a same-named file in the start folder |
 
 ## Checking this report
 
@@ -587,4 +602,7 @@ probes, starts, key presses, attributes, grants, locks, passes, batch files, cha
 lines, origins, and the ends of hosts and processes. Of the table of operations it checks only the names. It does
 not check the running text, the scenarios, or the limits. Handoff and teardown are tested in
 `tests/test_zellij_backend.py`, the loop in `tests/test_coord_supervisor.py`, and what a refused
-batch file leaves unchanged in `tests/test_windows_batch_hosts.py`.
+batch file leaves unchanged in `tests/test_windows_batch_hosts.py`. The batch tests also record
+working directories for the handoff check and all 3 quota refresh launches.
+`tests/test_win32_files.py` checks the two Git discovery calls when `git.exe` is
+on `PATH` and zero calls when only `git.cmd` is available there.

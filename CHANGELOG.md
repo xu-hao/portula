@@ -276,6 +276,11 @@
 
 ### Fixed
 
+- On Windows, resolve `git.exe` through `PATH` before inspecting a repository. Run
+  batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
+  temporary directory so their commands cannot implicitly pick up programs from
+  the coordinator's start folder (#88).
+
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
   wrapper shell so same-process `/clear` or `/new` conversations are never mistaken for

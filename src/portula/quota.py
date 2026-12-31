@@ -1,16 +1,18 @@
 """Refresh and evaluate quota snapshots from agroute or a configured command."""
 
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 import signal
 import subprocess
 import tempfile
 
+from . import win32
 from .config import CoordConfig
 from .process import cmd_exe_would_alter, find_executable, is_batch_file
 from .validation import (
@@ -212,6 +214,27 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
     }
 
 
+@contextmanager
+def _quota_launch(argv: list[str], cwd: Path | None) -> Iterator[tuple[list[str], Path | None]]:
+    """Give each Windows batch command an initially empty private working directory."""
+    if not is_batch_file(argv[0]):
+        yield argv, cwd
+        return
+
+    command = _refuse_altered_arguments([ntpath.abspath(argv[0]), *argv[1:]])
+    with ExitStack() as stack:
+        try:
+            scratch = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="portula-quota-", ignore_cleanup_errors=True)
+            )
+            working_dir = Path(scratch) / "cwd"
+            # Python 3.11 and 3.12 need an explicit Windows security descriptor.
+            win32.make_private_directory(working_dir)
+        except (OSError, PortulaError) as exc:
+            raise PortulaError(f"quota: cannot prepare a working directory for {argv[0]!r}: {exc}") from exc
+        yield command, working_dir
+
+
 def fetch_usage_snapshot(
     coord: CoordConfig,
     *,
@@ -224,17 +247,18 @@ def fetch_usage_snapshot(
     argv = resolve_quota_cmd(coord, config_dir=config_dir, cwd=cwd, env=env)
     run_env = dict(os.environ if env is None else env)
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            env=run_env,
-            # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        with _quota_launch(argv, cwd) as (command, working_dir):
+            proc = subprocess.run(
+                command,
+                cwd=working_dir,
+                env=run_env,
+                # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired as exc:
         raise PortulaError(f"quota: command {argv[0]!r} timed out after {timeout:g}s") from exc
     except OSError as exc:
@@ -518,14 +542,13 @@ def refresh_usage_snapshot(
             f"quota: already probed within the last {stale_after:g}s",
         )
 
-    # A batch-file agr is as safe here as for a read: resolve_quota_cmd has checked its path,
-    # and these arguments are fixed words too.
-    failure = _run_probe(
-        [agr, *DEFAULT_PROBE_CMD[1:]],
-        cwd=cwd,
-        env=env_map,
-        timeout=float(coord.quota_probe_timeout_seconds),
-    )
+    try:
+        with _quota_launch([agr, *DEFAULT_PROBE_CMD[1:]], cwd) as (command, working_dir):
+            failure = _run_probe(
+                command, cwd=working_dir, env=env_map, timeout=float(coord.quota_probe_timeout_seconds),
+            )
+    except PortulaError as exc:
+        failure = ("probe_failed", str(exc))
     # Read again even after a failure: agroute keeps what the probe reached before it.
     try:
         snapshot = read(snapshot)

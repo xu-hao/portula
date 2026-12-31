@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import stat
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
-from portula import config, files, state, win32
+from portula import config, files, process, state, win32
 from portula.cli import main
 from portula.hooks import _safe_non_symlink_path
 from portula.store import _check_db_symlinks
@@ -449,6 +450,44 @@ def test_cli_state_precedence_and_explicit_config(windows, tmp_path, monkeypatch
     assert shown["config_path"] == str(cfg)
     assert shown["state_root"] == str(tmp_path / {"config": "configured", "env": "environment", "flag": "flag"}[selection])
     assert not Path(shown["state_root"]).exists()
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_cli_git_discovery_uses_only_the_path_exe(windows, tmp_path, monkeypatch, installed):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    planted = repo / "git.exe"
+    planted.touch()
+    monkeypatch.chdir(repo)
+    path = r"C:\Git\bin"
+    native = path + r"\git.exe"
+    executables = {path + r"\git.cmd"}
+    if installed:
+        executables.add(native)
+    resolve = process.resolve_win_executable
+
+    def resolve_from_files(command, **options):
+        return resolve(command, **{**options, "is_file": executables.__contains__})
+
+    monkeypatch.setattr(process, "resolve_win_executable", resolve_from_files)
+    launched = []
+
+    def run(argv, **options):
+        # Model a bare-name launch selecting the local file. Neither file is executed.
+        launched.append(str(planted) if argv[0] == "git" and planted.is_file() else argv[0])
+        output = ".git" if argv[-1] == "--git-common-dir" else str(repo)
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    config_file = tmp_path / "portula.toml"
+    config_file.touch()
+    out, err = io.StringIO(), io.StringIO()
+    assert main(
+        ["config", "show", "--json", "--config", str(config_file), "--state-dir", str(tmp_path / "state")],
+        env={"HOME": str(tmp_path), "PATH": path}, stdout=out, stderr=err,
+    ) == 0, err.getvalue()
+    assert launched == ([native, native] if installed else [])
 
 
 class Function:

@@ -312,10 +312,10 @@ The other programs portula starts on Windows follow the same rule:
 | `codex --help`, `codex queue` | The prompt, for `queue` | Refused as a batch file, like the host |
 | `zellij.exe` | Folder names; the tab title, with the repository name | Only a `.exe` is ever looked up |
 | Pane commands | Folder names | They run `sys.executable`, the native Python |
-| `agr` | None: always `usage show --json` or `usage probe --json` | A batch file is allowed unless its path holds a character that `cmd.exe` acts on (listed below); see [#88](https://github.com/xu-hao/portula/issues/88) |
+| `agr` | None: always `usage show --json` or `usage probe --json` | An allowed batch file starts in a fresh private temporary directory |
 | `[coord].quota_cmd` | Only what the user configured | A batch file is allowed unless its path or an argument holds a character that `cmd.exe` acts on (listed below) |
 | `howhard` | Never started, only looked up | A batch file is allowed |
-| `git` | The repository path | Started by its bare name, which Windows completes with `.exe` only; the folders searched are the subject of [#88](https://github.com/xu-hao/portula/issues/88) |
+| `git` | The repository path | Finds `git.exe` on `PATH` and starts it by absolute path |
 
 Those characters are `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, and control characters.
 `tests/test_windows_batch_hosts.py` asserts the lookup, each refusal with the state
@@ -334,10 +334,9 @@ the outgoing host has already left or been ended by the pane, as after [any
 handoff](baton-protocol.md#ending-the-host-whose-baton-has-left). On Windows it does not restore the console mode of a host it
 ended, so that error can be hard to read, and `Enter` may not close the pane (not verified). Only a
 handoff to `codex` with `--pre-create` checks that the host is installed; for the others
-a missing one is reported in the pane. An
-allowed batch file such as `agr.cmd` runs in the start folder, where `cmd.exe` looks for
-the programs that the file names before it searches `PATH`; a native `agr.exe`
-avoids that, and [#88](https://github.com/xu-hao/portula/issues/88) tracks it.
+a missing one is reported in the pane. Both `agr.cmd` and a custom batch quota command
+start in an initially empty private directory. Their actual execution in `cmd.exe`,
+including the npm shim finding Node, has not been tested on real Windows.
 
 The Zellij backend has been exercised through an injected command runner
 (`tests/test_zellij_backend.py`) and tested on Linux builds of Zellij 0.44.0, 0.45.1,
