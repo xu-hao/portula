@@ -147,12 +147,15 @@ HOSTS = {
 
 def test_every_host_of_the_report_is_checked() -> None:
     assert [row[0] for row in table("Host")] == list(HOSTS)
-    assert (signal.SIGTERM, signal.SIGKILL) == (15, 9)
+    if os.name != "nt":
+        assert (signal.SIGTERM, signal.SIGKILL) == (15, 9)
 
 
 @pytest.mark.parametrize("row", table("Host"), ids=lambda row: row[0])
 def test_endings(tmp_path: Path, row: list[str]) -> None:
     host, baton, ended, status = row
+    if os.name == "nt" and int(status) < 0:
+        pytest.skip("negative child exit statuses identify POSIX signals")
     run = supervise.run_host(
         [sys.executable, "-c", HOSTS[host]], cwd=tmp_path, env=dict(os.environ),
         should_stop=lambda: {"has left": True, "unchanged": False}[baton],
@@ -162,6 +165,7 @@ def test_endings(tmp_path: Path, row: list[str]) -> None:
     assert [run.ended, str(run.returncode)] == [ended, status]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX signal-group kill path")
 def test_a_host_that_cannot_be_killed_fails_the_loop_after_one_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The limits table gives 10 more seconds: one wait after the kill, never a second round."""
     waits: list[float] = []
@@ -364,6 +368,7 @@ def test_recovery_prompt_limits() -> None:
     ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="recomputes the report examples with their literal POSIX paths")
 def test_the_recovery_prompt_of_the_report(repo: Path) -> None:  # noqa: F811
     store = store_for(repo)
     store.start_baton(
@@ -390,6 +395,7 @@ def test_the_recovery_prompt_of_the_report(repo: Path) -> None:  # noqa: F811
     assert f"`{heading}`" in text and len(long) <= failover.RECOVERY_PROMPT_MAX_CHARS
 
 
+@pytest.mark.skipif(os.name == "nt", reason="recomputes the report examples with their literal POSIX paths")
 def test_the_limits_that_the_report_gives_for_one_line(tmp_path: Path) -> None:
     text = REPORT.read_text(encoding="utf-8")
     config = portula_config.load_config(start_dir=tmp_path, state_dir=tmp_path / "state")
