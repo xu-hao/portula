@@ -367,6 +367,7 @@ def test_recovery_prompt_limits() -> None:
     ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="recomputes the report examples with their literal POSIX paths")
 def test_the_recovery_prompt_of_the_report(repo: Path) -> None:  # noqa: F811
     store = store_for(repo)
     store.start_baton(
@@ -393,6 +394,7 @@ def test_the_recovery_prompt_of_the_report(repo: Path) -> None:  # noqa: F811
     assert f"`{heading}`" in text and len(long) <= failover.RECOVERY_PROMPT_MAX_CHARS
 
 
+@pytest.mark.skipif(os.name == "nt", reason="recomputes the report examples with their literal POSIX paths")
 def test_the_limits_that_the_report_gives_for_one_line(tmp_path: Path) -> None:
     text = REPORT.read_text(encoding="utf-8")
     config = portula_config.load_config(start_dir=tmp_path, state_dir=tmp_path / "state")

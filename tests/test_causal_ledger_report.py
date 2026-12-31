@@ -845,6 +845,7 @@ def test_calibration_per_claim_and_aggregate_tables(repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the report scenarios include Linux /proc lineage or PID liveness")
 def test_worked_scenarios_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rows = table("Scenario")
     results: dict[str, tuple[int, int, int, int]] = {}
@@ -1104,6 +1105,7 @@ def test_worked_scenarios_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the report scenarios include Linux /proc lineage or PID liveness")
 def test_prose_invariants_immutability_policy_epochs_and_dead_pid_audit(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

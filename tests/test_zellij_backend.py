@@ -242,6 +242,13 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
     return Zellij(fake, backend, tmp_path / "state", env)
 
 
+@pytest.fixture(autouse=True)
+def windows_mux(request: pytest.FixtureRequest) -> None:
+    """Use the fake native multiplexer in CLI tests that only need a live baton."""
+    if sys.platform == "win32":
+        request.getfixturevalue("zellij")
+
+
 def cli(zellij: Zellij, *argv: str, cwd: Path, stdin: str = "") -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(
@@ -270,8 +277,9 @@ def test_native_windows_selects_zellij_and_every_other_platform_tmux() -> None:
 def test_windows_never_falls_back_to_a_tmux_or_a_script_on_path(tmp_path: Path) -> None:
     """A real PATH lookup: tmux, a .cmd shim, and a POSIX script are not ``zellij.exe``."""
     bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
     for name in ("tmux", "zellij", "zellij.cmd"):
-        write_executable(bin_dir / name, "")
+        (bin_dir / name).write_text("#!/bin/sh\n", encoding="ascii")
     backend = ZellijBackend(platform="win32", runner=FakeZellij())
     with pytest.raises(PortulaError, match=r"coord: zellij\.exe >= 0\.44\.0 is required but was not found on PATH"):
         backend.resolve_target(

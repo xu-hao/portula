@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -410,6 +411,7 @@ def test_batons_do_not_touch_each_other(world: World) -> None:
     assert after == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="launches concurrent POSIX tmux fixture sessions")
 def test_concurrent_coord_calls_from_two_repositories_start_one_coordinator(
     world: World, fake_tmux_bin: Path  # noqa: F811
 ) -> None:
@@ -567,11 +569,12 @@ def test_an_active_0_1_0_baton_is_reported_with_the_command_that_releases_it(
     old = make_v1_store(world.outside / ".portula" if where == "outside" else world.app / ".git/portula", "active")
     argv = OLD_STORE_COMMANDS[command]
     _, _, err = run_cli([*argv] if command == "status" else [*argv, "--name", "w"], cwd=cwd)
-    release = f"portula handoff --release --name default --state-dir {old}"
-    assert f"Release it with: {release}\n" in err
+    release = ["handoff", "--release", "--name", "default", "--state-dir", str(old)]
+    command_text = shlex.join(["portula", *release])
+    assert f"Release it with: {command_text}\n" in err
 
     # The named command works from anywhere, keeps the old store, and ends the notice.
-    assert world.ok(world.lib, *release.split()[1:])["baton"]["status"] == "released"
+    assert world.ok(world.lib, *release)["baton"]["status"] == "released"
     assert json.loads((old / "store.json").read_text())["format"] == "portula-store-v1"
     code, out, err = run_cli(["status", "--json"], cwd=cwd)
     assert (code, err, json.loads(out)["notices"]) == (0, "", [])
@@ -672,11 +675,13 @@ def test_no_command_changes_anything_in_a_0_1_0_store(world: World, command: str
         assert files_of(old) == before
     # The baton is found even when only the write-ahead log has it.
     if command not in ("config", "hook"):
-        assert f"Release it with: portula handoff --release --name default --state-dir {old}" in err
+        assert f"Release it with: portula handoff --release --name default --state-dir {shlex.quote(str(old))}" in err
 
 
 @pytest.mark.parametrize("leftover", ["empty", "lock-only", "unreadable"])
 def test_a_folder_without_a_0_1_0_store_is_not_one(world: World, leftover: str) -> None:
+    if sys.platform == "win32" and leftover == "unreadable":
+        pytest.skip("chmod(0) denies directory access with POSIX permissions")
     folder = world.app / ".git/portula"
     folder.mkdir()
     folder.chmod(0o775)
@@ -698,7 +703,7 @@ def test_a_0_1_0_store_in_the_ignored_configuration_is_found(world: World) -> No
     (world.app / "portula.toml").write_text('state_dir = "state"\n')
     code, _, err = run_cli(["status"], cwd=world.app)
     assert code == 0
-    assert f"--state-dir {old}" in err
+    assert f"--state-dir {shlex.quote(str(old))}" in err
 
 
 def test_a_0_1_0_store_kept_with_state_dir_still_works_but_has_no_start_folder(world: World) -> None:
@@ -787,6 +792,8 @@ def test_the_store_is_created_private(world: World, default_root: Path, umask: i
 def test_an_unsafe_state_directory_is_refused(
     world: World, tmp_path: Path, default_root: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
 ) -> None:
+    if sys.platform == "win32" and (case == "foreign-owner" or case.endswith("-writable")):
+        pytest.skip("simulates POSIX mode bits and effective user IDs")
     default_root.parent.mkdir(parents=True)
     target = tmp_path / "target"
     if case == "symlinked-parent":
@@ -829,7 +836,8 @@ def test_a_symlinked_state_folder_is_refused_with_a_way_out(world: World, tmp_pa
     link.symlink_to(real)
     argv = [] if how == "default" else ["--state-dir", str(link / "portula")]
     err = world.fail(world.app, "status", *argv)
-    assert f"refusing symlink at {link}" in err
+    refusal = "refusing symlink or reparse point" if sys.platform == "win32" else "refusing symlink"
+    assert f"{refusal} at {link}" in err
     assert "--state-dir PATH or PORTULA_STATE_DIR" in err
     assert f"(this one is really {real / 'portula'})" in err
     assert world.ok(world.app, "status", "--state-dir", str(real / "portula"))["coordinator_batons"] == []

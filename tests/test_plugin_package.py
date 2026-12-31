@@ -458,7 +458,8 @@ def write_sdist(sdist, version, missing=None, modes=None, links=None):
                      and "__pycache__" not in p.parts and "_build" not in p.parts)
 
     def set_mode(member):
-        default = 0o755 if member.issym() or member.name == f"{prefix}/scripts/check" else 0o644
+        executable = sys.platform != "win32" and (member.issym() or member.name == f"{prefix}/scripts/check")
+        default = 0o755 if executable else 0o644
         member.mode = modes.pop(member.name, default)
         if member.name in links:
             member.type = tarfile.SYMTYPE
@@ -513,7 +514,7 @@ def test_wheel_verifier_rejects_any_missing_package_file(tmp_path, verifier, mis
     ("/README.md", 0o600, "0644"),
     ("", 0o700, "0755"),
     ("", 0o704, "0755"),
-    ("/scripts/check", 0o644, "0755"),
+    ("/scripts/check", 0o755, "0644") if sys.platform == "win32" else ("/scripts/check", 0o644, "0755"),
     ("/src/portula/config.py", 0o2644, "0644"),
     ("/tests/stray.pyc", 0o644, "untracked"),
 ])

@@ -376,7 +376,7 @@ def test_the_probe_runs_the_program_that_the_shared_lookup_finds(
     agr: FakeAgr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # On Windows that lookup never searches the current folder; the probe must not search by itself.
-    found = str(agr.folder / "agr")
+    found = str(agr.folder / ("agr.exe" if sys.platform == "win32" else "agr"))
     monkeypatch.setattr(quota, "find_executable", lambda command, **_: found)
     agr.show(raw_snapshot(claude=agent(age=900)))
 

@@ -14,6 +14,7 @@ from portula import tui
 from portula.config import load_config
 from portula.store import BatonStore
 from test_coord_handoff import fake_tmux_bin, init_git_repo  # noqa: F401 (autouse fake_tmux_bin)
+from test_zellij_backend import windows_mux, zellij  # noqa: F401 (Windows fixtures)
 from test_org_hierarchy import run_cli, run_json
 
 VERSIONS = ["0.1.0", "0.2.0", "unreleased"]

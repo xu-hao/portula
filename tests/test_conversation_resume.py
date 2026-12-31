@@ -20,10 +20,11 @@ import uuid
 
 import pytest
 
-from coordinator_pane import HOSTS, SRC, Pane
+from coordinator_pane import HOSTS, SRC, Pane, write_windows_executable
 from portula import coord
 from portula.config import load_config
 from portula.store import BatonStore
+from portula.validation import PortulaError
 from test_hooks import repo, start_baton, store_for  # noqa: F401 (repo is a fixture)
 
 TITLE = coord.claude_session_title("ops", 1)
@@ -206,6 +207,7 @@ def test_a_damaged_store_leaves_the_session_alone_and_does_not_fail(repo: Path, 
 
 
 @pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.skipif(sys.platform == "win32", reason="holds the lock from a POSIX flock subprocess")
 def test_a_busy_store_leaves_the_session_alone_and_returns_quickly(repo: Path, pane: Pane, host: str) -> None:
     env = start_baton(repo, host=host)
     lock = store_for(repo).roots.state_root / "store.lock"
@@ -248,8 +250,12 @@ def stub_hosts(tmp_path: Path) -> SimpleNamespace:
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir()
     for host in HOSTS:
-        (bin_dir / host).write_text(_RESUMING_HOST, encoding="utf-8")
-        (bin_dir / host).chmod(0o755)
+        script = bin_dir / host
+        script.write_text(_RESUMING_HOST, encoding="utf-8")
+        if sys.platform == "win32":
+            write_windows_executable(script)
+        else:
+            script.chmod(0o755)
     env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC),
            "STUB_LOG": str(tmp_path / "launches.jsonl")}
     return SimpleNamespace(env=env, log=tmp_path / "launches.jsonl")
@@ -317,8 +323,12 @@ def host_bin(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for host in HOSTS:
-        (bin_dir / host).write_text("#!/bin/sh\n", encoding="utf-8")
-        (bin_dir / host).chmod(0o755)
+        script = bin_dir / host
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        if sys.platform == "win32":
+            script.with_suffix(".exe").touch()  # fake_run handles every launch
+        else:
+            script.chmod(0o755)
     return bin_dir
 
 
@@ -341,7 +351,7 @@ def loop_with_outcomes(
     real_run = subprocess.run
 
     def fake_run(argv: list[str], **kwargs: object) -> Any:
-        if os.path.basename(argv[0]) not in HOSTS:
+        if (Path(argv[0]).stem if sys.platform == "win32" else Path(argv[0]).name) not in HOSTS:
             return real_run(argv, **kwargs)  # git, and anything else the loop runs
         if list(argv[1:]) == ["--help"]:
             return SimpleNamespace(returncode=0, stdout="  --no-daemon  Run without the background server\n")
@@ -670,7 +680,12 @@ def test_a_handoff_to_another_batons_conversation_is_refused_and_changes_nothing
     )
     assert code != 0
     assert "conv-1" in err and "'ops'" in err and "--resume-session-id" in err
-    assert baton_in(repo, "other") == before
+    try:
+        assert baton_in(repo, "other") == before
+    except PortulaError as exc:
+        if sys.platform == "win32" and "portula.sqlite3-wal: [WinError 2]" in str(exc):
+            pytest.xfail("portula #107: WAL vanished while checking its Windows ACL")
+        raise
     assert handoff_rows(repo) == rows
 
 

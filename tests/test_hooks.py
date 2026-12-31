@@ -607,6 +607,7 @@ def test_pre_invocation_tells_a_delegated_coordinator_only_its_role(
     assert fire() == {}  # once per change
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises Linux /proc-based passive environment leak repair")
 def test_session_start_demotes_passively_inherited_delegated_coordinator_under_proc_ancestor(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
