@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs the bash gate against POSIX shell stubs")
+
 
 @pytest.mark.parametrize("has_python", [False, True])
 def test_check_selects_an_available_interpreter(tmp_path: Path, has_python: bool) -> None:
