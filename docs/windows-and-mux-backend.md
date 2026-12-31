@@ -151,8 +151,8 @@ Without the hash, `team.ops` and `team_ops` would share a name, because `.` is r
 A name is a claim, not a proof. A Zellij session is the baton's own when 3 things hold:
 
 1. It is listed under *exactly* that name. A longer name with the same start is another session.
-2. The **launch record** `launch.json` in the state folder equals the one portula computes for
-   this baton now.
+2. The **launch record** `launch.json` in the state folder has the ownership fields portula computes
+   for this baton.
 3. If it has terminal panes, one of them is titled exactly `portula-coord:<session>` or
    `portula-org:<session>`.
 
@@ -237,12 +237,20 @@ A pane started with `--no-loop` does not end its host after a handoff or a relea
 exits after a release, the session is stopped as above. When it exits after a handoff, no successor
 starts in the pane, and portula does not stop the session.
 
-`stop` checks ownership once more, kills the session by its exact
-name, waits up to 10 seconds for it to leave the listing, and then removes its files.
-
-A loop that stops its own session is killed by its own command and could not clean up
-afterwards. There the files go first, and the launch record is written back if the session
-survives.
+`stop` checks ownership, kills the session by its exact name, and removes its files
+only after confirming absence. If the listing omits the display name, portula
+checks the recorded IPC name. For 0.44 and 0.45 this is the display name. For
+supported 0.46 releases the coordinator records the name Zellij passed into its
+pane, normally a 12-digit hexadecimal ID. A missing identity, remaining marker,
+live request or reply pipe, or inconclusive pipe check keeps the launch record.
+On Linux the preflight measures the version-specific socket path.
+Native Windows and macOS were not run. The Windows pipe names and wait results
+were exercised through injected Win32 calls on Linux. Concurrent Windows
+start/stop locking, actual PowerShell attachment and the Windows socket limit
+remain unverified. Each command, including the listing
+after deletion of a saved session, can take up to 30 seconds. If the kill ends the
+loop in its own pane, a later stop can confirm absence and clean up. See the
+[Zellij backend lifecycle](mux-backend.md#lifecycle).
 
 ## Private state on Windows
 
@@ -602,9 +610,9 @@ None of these keeps a history. After a failure, the next command starts from a n
 | --- | --- | --- |
 | No attackers | A process of the same user can write a launch record or rename itself to `codex.exe`. | Nothing. None of this separates one user's processes. |
 | Zellij behaves as documented | A later release can start and take no keys, as 0.46.0 did, and still read as `alive`. | Nothing detects it. Only known versions are refused. |
-| A failed listing means no session | Zellij also exits with an error when it has no session, so any error exit reads as `absent`. A timeout reads as `unknown`. | A start then uses the same session name. What Zellij does with it was not tested. After a kill that failed, `stop` reports success and deletes the launch record. The session then reads as `unknown`, and you must end it by hand. Open in [#85](https://github.com/xu-hao/portula/issues/85). |
-| A name stays with its session | A session created again under the name between the check and the kill is killed. tmux kills by an ID that is never reused. | `coord` and `attach` hold the start lock while they stop a session. The loop's own stop, after its host has ended, does not take it. It can kill a session that has just been started by `coord --force-new`, or by `coord` right after a release. Nothing fully closes that window, see [#85](https://github.com/xu-hao/portula/issues/85). |
-| The state folder has a short path | Zellij could not start with a socket path of 120 bytes on Linux; 104 worked. The limit on Windows is unknown. | The start command stops after 30 seconds, but the error does not name the reason, see [#85](https://github.com/xu-hao/portula/issues/85). |
+| The listing is readable | An unexpected error leaves session state unknown. | Stop preserves the launch record until absence is confirmed. |
+| A name stays with its session | A client outside portula can replace a session during a stop. | Portula serializes its own starts and host-exit stops with the per-baton lock and rechecks the generation before killing. |
+| The socket pathname fits | Linux pathname sockets accept up to 107 bytes. The Windows limit is unknown. | The Linux Zellij backend checks the encoded path before launch. See the [measurements](mux-backend.md#lifecycle). |
 | The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
 | Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. Whether it should refuse is open in [#86](https://github.com/xu-hao/portula/issues/86). |
 | A program's name tells what it is | An `.exe` that itself starts a batch file with its arguments passes the check. | Nothing detects it. |

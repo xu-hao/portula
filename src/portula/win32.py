@@ -26,8 +26,10 @@ FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 LOCKFILE_FAIL_IMMEDIATELY = 1
 LOCKFILE_EXCLUSIVE_LOCK = 2
+ERROR_FILE_NOT_FOUND = 2
 ERROR_LOCK_VIOLATION = 33
 ERROR_SHARING_VIOLATION = 32
+ERROR_SEM_TIMEOUT = 121
 ERROR_DELETE_PENDING = 303
 LOCK_POLL = 0.05
 REPLACE_TIMEOUT = 1.0
@@ -77,6 +79,7 @@ class Win32Ops:
     close: Callable[[int], None]
     lock: Callable[[int, int, int, int], None]
     unlock: Callable[[int, int, int], None]
+    named_pipe_exists: Callable[[str], bool]
     replace: Callable[[str | Path, str | Path], None] = os.replace
     lstat: Callable[[Path], os.stat_result] = os.lstat
     monotonic: Callable[[], float] = time.monotonic
@@ -102,6 +105,7 @@ def get_ops() -> Win32Ops:
             mkdir=native.mkdir, create_file=native.create_file,
             open_lock=native.open_lock, close=native.close,
             lock=native.lock, unlock=native.unlock, drive_type=native.drive_type, volume_root=native.volume_root,
+            named_pipe_exists=native.named_pipe_exists,
         )
     return _ops
 
@@ -339,6 +343,7 @@ class _Native:
             (self.k, "GetFileInformationByHandleEx", _BOOL, [_PTR, ctypes.c_int, _PTR, _DWORD]),
             (self.k, "LockFileEx", _BOOL, [_PTR, _DWORD, _DWORD, _DWORD, _DWORD, _PTR]),
             (self.k, "UnlockFileEx", _BOOL, [_PTR, _DWORD, _DWORD, _DWORD, _PTR]),
+            (self.k, "WaitNamedPipeW", _BOOL, [ctypes.c_wchar_p, _DWORD]),
             (self.a, "OpenProcessToken", _BOOL, [_PTR, _DWORD, _PTR]),
             (self.a, "GetTokenInformation", _BOOL, [_PTR, ctypes.c_int, _PTR, _DWORD, _PTR]),
             (self.a, "ConvertSidToStringSidW", _BOOL, [_PTR, _PTR]),
@@ -370,6 +375,18 @@ class _Native:
 
     def drive_type(self, root: str) -> int:
         return self.k.GetDriveTypeW(root)
+
+    def named_pipe_exists(self, name: str) -> bool:
+        """Check for an available or busy pipe without opening a connection."""
+        # One millisecond bounds the wait. Zero would use the server's configured timeout.
+        if self.k.WaitNamedPipeW(name, 1):
+            return True
+        error = self.last_error()
+        if error == ERROR_FILE_NOT_FOUND:
+            return False
+        if error == ERROR_SEM_TIMEOUT:
+            return True
+        raise self.error(error)
 
     def known_folder(self, variable: str) -> str:
         folder = {"LOCALAPPDATA": "f1b32785-6fba-4fcf-9d55-7b8e7f157091",

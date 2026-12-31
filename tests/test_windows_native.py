@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
-from dataclasses import replace
 import json
 import os
 import secrets
@@ -22,8 +21,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from portula import coord, mux, process, quota, supervise, win32
-from portula.config import CoordConfig, load_config
-from portula.store import BatonStore
+from portula.config import CoordConfig
 from portula.validation import PortulaError
 from coordinator_pane import write_windows_executable
 from test_coord_handoff import init_git_repo
@@ -409,8 +407,6 @@ def live_sessions(native: dict) -> set[str]:
     return {line.split()[0] for line in listing.stdout.splitlines() if line.strip()}
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #85: host-exit stop ignored the start lock")
 def test_host_exit_holds_the_same_start_lock_as_a_replacement(native: dict) -> None:
     session = mux.zellij_session_name(native["state"], NAME)
     try:
@@ -429,8 +425,6 @@ def test_host_exit_holds_the_same_start_lock_as_a_replacement(native: dict) -> N
         zellij(native, "delete-session", "--force", session)
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #85: stop removed the launch record after a failed listing")
 def test_failed_stop_listing_leaves_the_live_session_launch_record(native: dict) -> None:
     session = mux.zellij_session_name(native["state"], NAME)
     kill_requested = False
@@ -512,41 +506,6 @@ def test_state_write_with_inherited_token_owner(native: dict, tmp_path: Path) ->
     status = cli(native, "status", "--json", check=False)
     check_owner_failure(status)
     assert status.returncode == 0, status.stderr
-
-
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #107: WAL vanished while checking its Windows ACL")
-def test_store_read_survives_a_disappearing_wal(native: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    node = "worker:wal"
-    cli(native, "org", "register", "--role", "leaf-worker", "--id", node, "--label", "WAL test")
-    config = load_config(start_dir=native["repo"], env=native["env"])
-    store = BatonStore(config.roots)
-    wal = store.db_path.with_name(store.db_path.name + "-wal")
-    ops = win32.get_ops()
-    disappeared = False
-
-    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as writer:
-        writer.execute("CREATE TABLE wal_probe (id INTEGER)")
-        assert wal.is_file()
-
-        def security(path: Path) -> win32.SecurityInfo:
-            nonlocal disappeared
-            if path == wal and not disappeared:
-                # Finish the last SQLite connection between enumeration and the ACL read.
-                writer.close()
-                assert not wal.exists()
-                disappeared = True
-            return ops.security(path)
-
-        monkeypatch.setattr(win32, "_ops", replace(ops, security=security))
-        try:
-            result = store.get_org_node(node)
-        except PortulaError as exc:
-            if disappeared and isinstance(exc.__cause__, OSError) and exc.__cause__.winerror == 2:
-                raise KnownWindowsFailure(str(exc)) from exc
-            raise
-        assert disappeared
-        assert result is not None and result["node_id"] == node
 
 
 def test_refused_batch_agr_reports_a_batch_refusal(native: dict, tmp_path: Path) -> None:

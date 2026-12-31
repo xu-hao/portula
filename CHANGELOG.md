@@ -4,6 +4,16 @@
 
 ### Changed
 
+- Zellij host-exit cleanup shares the start lock with replacements and closes
+  the session after a handoff followed by release. Managed panes report stop
+  failures. A failed listing or an unlisted session with a remaining socket,
+  marker, or Windows named pipe preserves the launch record for retry. On Linux,
+  Zellij starts measure the display-name path for 0.44–0.45 and the 12-byte ID
+  path for supported 0.46 releases against the 107-byte limit. Stops check the
+  recorded IPC name, including the Windows reply pipe, and retain the record
+  when the identity is unknown. Explicit Windows
+  backend selection uses native `.exe` lookup and PowerShell attach commands (#85).
+
 - Add a GitHub-hosted Windows workflow for Python 3.11 and 3.15. It installs the
   built wheel and checksum-verified Zellij 0.46.2 on Windows Server 2025. The
   portable suite includes coordinator parser and preflight cases, isolated

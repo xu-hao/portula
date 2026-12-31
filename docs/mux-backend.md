@@ -72,13 +72,14 @@ pane binding remains in the generated tmux configuration.
 
 ## The Zellij backend on native Windows
 
-`select_mux_backend(platform)` returns the one multiplexer a platform uses:
-`ZellijBackend` when `sys.platform` is `win32`, and `TmuxBackend` everywhere else,
-MSYS2 and Cygwin Python included. Neither falls back to the other, and there is no
-foreground mode. On Windows the objective is the same as above, refusing reuse and
-stop of a session that is not provably the baton's own, with one more term: never
-create state for a coordinator that cannot start. The cost is one extra
-`zellij --version` subprocess per `coord` or `attach` command.
+`select_mux_backend(platform)` returns `ZellijBackend` for `win32` and `TmuxBackend`
+for every other platform, including MSYS2 and Cygwin. It defaults to `sys.platform`.
+An explicit `win32` selection uses Windows executable lookup and prints PowerShell
+attach commands on any host. Each platform requires its selected backend. On
+Windows the objectives are zero reuse or stop
+operations on unverified sessions and zero launch records discarded while a
+session may still be live. The version check adds one `zellij --version` subprocess
+per `coord` or `attach`. Ambiguous observations can delay cleanup and replacement.
 
 The backend assumes:
 
@@ -87,6 +88,8 @@ The backend assumes:
 2. Only portula writes inside `<state-root>/zellij/`.
 3. A session name that ends in a hash of the state root and baton name is not
    chosen by anything else.
+4. Zellij uses the contract-version-1 discovery directory and supplies its IPC
+   identity to the coordinator pane on releases that generate session IDs.
 
 ### The version gate
 
@@ -141,7 +144,7 @@ and with the caller's `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`,
 its own Zellij cannot redirect it.
 
 A session is the baton's own when it is listed under exactly that name, the
-launch record on disk equals the one recomputed for the target, and, if it has
+ownership fields in the launch record match those recomputed for the target, and, if it has
 terminal panes, at least one is titled exactly `portula-coord:<session>` or
 `portula-org:<session>`, the names the layout and the org key give their panes.
 Only the title is compared. A pane's command is never read, because it holds the
@@ -150,10 +153,32 @@ that mentions `portula-org:<session>`, or a repository under a folder named
 `_org-pane`, leaves the coordinator's pane the coordinator's pane. A
 probe costs one `list-sessions` call when the session is absent and two calls,
 adding `action list-panes --json --state --command`, when it is present.
+When the listing omits the exact name, portula checks
+`<state-root>/zellij/sock/contract_version_1/<ipc_name>`. The launch record
+stores the display name for 0.44 and 0.45. Starting with the supported 0.46
+releases, the coordinator pane records the `ZELLIJ_SESSION_ID` that its server
+supplies. This can also be the display name if Zellij fell back to name-based
+registration. The snapshot excludes the caller’s ID so it cannot replace the
+pane’s own ID. If the pane never recorded its identity, or an older launch
+record lacks it, an omitted session stays `unknown`. On Unix this is the socket
+Zellij uses to contact the server. On Windows it is a discovery marker, a file
+holding the server's process ID. Zellij 0.44.0 can remove an unreadable marker
+while the server's named pipe, the endpoint clients use to talk to that server,
+is still live. For a missing marker on Windows, portula checks the pipe by
+prefixing the marker path with `\\.\pipe\`. It also checks the
+`-reply` endpoint used by paired pipes. Each `WaitNamedPipeW` call requests a
+1 ms wait and opens no connection. A successful wait or error 121
+(`ERROR_SEM_TIMEOUT`, the pipe had no available instance during the wait)
+counts as present. Error 2 (`ERROR_FILE_NOT_FOUND`) counts as missing. Any
+other error preserves uncertainty, including error 5 (`ERROR_ACCESS_DENIED`).
 
 | Observation | State | Decision |
 | --- | --- | --- |
-| Name not listed | `absent` | May start |
+| Name omitted and Unix socket missing | `absent` | May clean up and start |
+| Name omitted but socket or marker remains or cannot be checked | `unknown` | Keep the launch record and refuse replacement |
+| Windows name omitted, marker missing, pipe available or busy | `unknown` | Keep the launch record and refuse replacement |
+| Windows name omitted, marker missing, pipe check denied | `unknown` | Keep the launch record and report the error |
+| Windows name omitted, marker and pipe both missing | `absent` | May clean up and start, including on a first launch |
 | Listed, record matches, coordinator pane running | `alive` | Reattach; never start another |
 | Listed, record matches, coordinator pane gone or exited | `dead` | Stop it, then start a replacement |
 | Listed as exited (a saved entry) | `dead` | Stop deletes the entry |
@@ -164,6 +189,24 @@ adding `action list-panes --json --state --command`, when it is present.
 
 ### Lifecycle
 
+On Linux the complete socket pathname is
+`<state-root>/zellij/sock/contract_version_1/<ipc_name>`. Count its filesystem
+bytes, including separators. A Linux pathname socket needs a terminating zero
+in its 108-byte address field, leaving 107 bytes for the path. A local bind
+probe accepted 104 and 107 bytes and rejected 108 and 120. With Zellij 0.44.0
+on Linux, sessions at both accepted lengths started, reported a live pane, and
+stopped. At the two longer lengths portula reports the measured byte count and
+limit before launching. A shorter state directory leaves more room for the
+session name. The 0.44.0 display name for baton `ops` is 24 ASCII bytes
+(8 for `portula-`, 3 for `ops`, 1 separator and 12 hash digits). In 0.46.2
+the generated ID is 12 hexadecimal digits. With a 92-byte directory prefix
+including its final separator, the old layout needs 116 bytes and the new one
+needs 104. Preflight uses the detected version. If the session index fails and
+Zellij falls back to a longer display name, the launch itself may fail.
+The boundary cases run in `tests/test_zellij_backend.py`.
+Native Windows and macOS were not run. The Windows socket limit is unknown.
+The pathname length check applies only when using the Linux Zellij backend.
+
 `start` writes the three files, then runs
 `zellij --config-dir <dir> --config <config.kdl> --layout <layout.kdl> attach
 --create-background <session>`. This one command gets the null device as its
@@ -173,9 +216,9 @@ handles, so a pipe would stay open for the session's lifetime and reading it to
 its end would never return. The last 4096 bytes of the file become the error
 text, and the file is removed (by `stop` if a server still holds it open). The
 start then polls `list-panes` every 0.1 seconds until the coordinator's pane
-appears. After 15 seconds without one it kills the session and, only once the
-listing confirms the session is gone, removes the three files; if the session
-survives, the files stay so that a retry still recognizes and stops it. `attach` first requires an owned session,
+appears. After 15 seconds without one it kills the session and uses the same
+absence checks as `stop` before removing the three files. If the session survives,
+the files stay so that a retry still recognizes and stops it. `attach` first requires an owned session,
 refuses to run from inside that same session, rewrites `config.kdl` so that a
 session from an earlier release gets current keys, and runs
 `attach <session>` with the terminal's own input and output. The print-only plan
@@ -184,14 +227,25 @@ is one PowerShell line that clears the inherited selectors, sets
 quotes (a `'` inside is doubled). `update_status` renames the coordinator's tab
 with `action rename-tab --tab-id <id>`; the tab bar then shows the baton, role,
 repository, generation, host, an optional `saved chat not reopened` note, and the
-key hints. `stop` checks ownership again, runs `kill-session <session>`, polls
-the listing for up to 10 seconds until the name is gone (deleting a saved entry
-if one is left), and only then removes that session's three files. A stop from
-inside the session's own pane, as on a permanent exit, cannot wait: the kill ends
-the process that asked. There the files are removed first, and the launch record
-is written back if the session, and so the process, survives. Other
-sessions' folders, the socket folder, and the rest of the state root are not
-touched.
+key hints. `stop` checks ownership again and runs `kill-session <session>`.
+The polling deadline is 10 seconds after that command returns. If a listing
+shows a saved entry, portula deletes it and lists again to confirm absence.
+Each command has its own 30-second timeout, including the post-delete listing,
+so an in-flight command can carry the operation past the polling deadline.
+Zellij reports an empty listing with exit code 1 and the diagnostic
+`No active zellij sessions found.`. Before removing the three files, portula
+also needs the Unix socket or both the Windows marker and pipe to be missing. With Zellij
+0.44.0 on Linux, removing access to one live socket produced the empty-list
+diagnostic. Portula kept the launch record. A retry after restoring access
+stopped the session. In the injected Windows regression, one ignored kill was
+followed by a listing that removed the marker and omitted the session. The
+live pipe kept the result `unknown`, kept the same launch record, and blocked
+replacement. Once the pipe and session were gone, a retry started the next
+baton generation. A failed listing also leaves ownership
+intact and surfaces the error. If a kill from inside the pane ends its caller,
+the files survive until a subsequent stop confirms absence or a new launch
+writes them. Other sessions' folders, the socket folder, and the rest of the
+state root are left alone.
 
 The batch `list_states` makes one listing call plus one pane query per owned
 live session, and zero calls for an empty list. A missing or failing
@@ -242,8 +296,11 @@ coordinator loop notices the release and
 [ends the host within seconds](baton-protocol.md#ending-the-host-whose-baton-has-left);
 only with `portula attach --no-loop` do the session, the org chart, and the session's
 files stay until the host exits by itself. When the host has ended after a release, or
-exited without a handoff (`/exit`), the loop stops the session with the exact-name `kill-session` above, which
-closes the org pane too, and the session's files are removed.
+exited without a handoff (`/exit`), the loop stops the session with the exact-name
+`kill-session` above, which closes the org pane too. The files are removed after
+confirmed absence. If stop fails, the loop releases the lock and `_coord-run`
+prints the diagnostic and exits with status 1. In an interactive pane it first
+waits for Enter so the diagnostic can be read.
 
 ### Coordinator wiring
 
@@ -371,11 +428,19 @@ folder and hashed name bound accidents, not a same-user adversary. Zellij kills 
 session by name, and the launch record is the same for every start of a baton, so
 a session re-created under the name between the ownership check and the kill
 would be killed. tmux does not have this gap: it kills by a session ID that is
-never reused. The per-baton start lock keeps portula's own starts out of that
-window when a start stops the old session, but the loop's own stop after its host has
-ended does not take the lock: a `portula coord --force-new` at that moment can lose its
-new session ([#85](https://github.com/xu-hao/portula/issues/85)). The printed PowerShell attach line leaves `ZELLIJ_SOCKET_DIR` set, and
-the inherited Zellij variables cleared, in the shell that runs it.
+never reused. Both replacement and host-exit cleanup take the same
+per-baton start lock. Under that lock, the exiting loop reads the baton again.
+If the host for generation 1 exits after a handoff to generation 2 and that
+baton is still released, the loop stops the session and its org pane. If the
+baton has a newer active generation, the loop skips the kill to protect a
+replacement. An external Zellij client can still replace a session without
+taking portula's lock. The check for an omitted session assumes Zellij's
+contract-version-1 discovery path. Windows pipe naming and wait results were
+tested through injected Win32 calls on Linux. Native Windows and macOS were
+not run. Concurrent Windows start/stop locking, actual PowerShell attachment,
+and the Windows socket limit remain unverified. The printed PowerShell attach line leaves
+`ZELLIJ_SOCKET_DIR` set, and the inherited Zellij variables cleared, in the shell
+that runs it.
 
 The protocol isolates multiplexer behavior behind two implementations. The batch
 listing treats an untagged session with a matching legacy
@@ -396,7 +461,7 @@ replacement on the poll after it starts. An empty store is the cold start.
 
 Run the focused checks with
 `python -m pytest -q tests/test_mux_backend.py tests/test_zellij_backend.py
-tests/test_windows_batch_hosts.py tests/test_coord_tmux.py tests/test_coord_handoff.py
+tests/test_win32_files.py tests/test_windows_batch_hosts.py tests/test_coord_tmux.py tests/test_coord_handoff.py
 tests/test_conversation_resume.py tests/test_tui.py`. The version table, probe
 states, call counts, timeouts, and key bindings above are asserted in
 `tests/test_zellij_backend.py`.

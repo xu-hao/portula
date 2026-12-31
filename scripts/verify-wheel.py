@@ -6,6 +6,7 @@ from email.parser import Parser
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -278,7 +279,20 @@ def test_unpacked_sdist(sdist: Path, expected: str) -> None:
         assert (root / "CLAUDE.md").read_bytes() == (root / "AGENTS.md").read_bytes()
         env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
         env["PYTHONPATH"] = str(root / "src")
-        subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=root, env=env, check=True)
+        # pytest validates every --basetemp as it parses, even one overridden later.
+        # Preserve other inherited options while removing the outer run's base.
+        options = iter(shlex.split(env.get("PYTEST_ADDOPTS", "")))
+        inherited = []
+        for option in options:
+            if option == "--basetemp":
+                next(options, None)
+            elif not option.startswith("--basetemp="):
+                inherited.append(option)
+        env["PYTEST_ADDOPTS"] = shlex.join(inherited)
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", f"--basetemp={Path(directory).resolve() / 'pytest-tmp'}"],
+            cwd=root, env=env, check=True,
+        )
 
 
 def venv_commands(venv_dir: Path, *, platform: str = sys.platform) -> tuple[Path, Path]:
