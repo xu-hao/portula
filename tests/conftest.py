@@ -4,10 +4,10 @@ from collections.abc import Callable
 from dataclasses import replace
 import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 
@@ -15,7 +15,9 @@ from portula import win32
 from portula.process import find_executable
 
 ROOT = Path(__file__).resolve().parents[1]
-_REAL_HOMES = {Path.home(), Path(os.environ.get("HOME") or "/nonexistent")}
+_REAL_HOMES = {Path.home()}
+if os.environ.get("HOME"):
+    _REAL_HOMES.add(Path(os.environ["HOME"]).absolute())
 if sys.platform != "win32":
     import pwd
 
@@ -64,7 +66,7 @@ def real_path_violation(event: str, args: tuple[object, ...]) -> str | None:
             continue
         text = os.fsdecode(raw)
         if event == "sqlite3.connect" and text.startswith("file:"):
-            text = unquote(urlsplit(text).path)
+            text = url2pathname(urlsplit(text).path)
         path = Path(os.path.abspath(text))
         if _within(path, _ALLOWED) or _is_test_path(path):
             continue
@@ -89,7 +91,7 @@ def subprocess_violation(argv: object, env: object, tmp: Path) -> str | None:
     first = os.fsdecode(argv[0]) if isinstance(argv, (list, tuple)) and argv else str(argv)
     name = Path(first).stem.lower() if sys.platform == "win32" else Path(first).name
     if name in _HOSTS:
-        found = shutil.which(first, path=seen.get("PATH"))
+        found = find_executable(first, path=seen.get("PATH"))
         if found is not None and not Path(found).is_relative_to(tmp):
             return f"subprocess {argv!r} runs a real host"
     return None

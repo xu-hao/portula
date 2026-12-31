@@ -60,29 +60,54 @@ the Claude Code and Antigravity validators without installing anything.
 
 ### Windows
 
-There is no Windows machine in the gate. The Windows code is tested on Linux through
-injected Win32 calls, an injected Zellij command runner, and a `platform` argument
-(`tests/test_win32_files.py`, `tests/test_win32_process.py`, and
-`tests/test_zellij_backend.py`). Say in the pull request what was not run on Windows.
+The **Windows** workflow runs on GitHub-hosted `windows-latest` for pull requests
+and pushes to `main`. Open the PR's **Checks** tab and select the suite and native checks for Python 3.11 and 3.13, the oldest and newest
+versions listed in the package metadata.
+The setup step prints the Windows build, architecture and Zellij version. Pytest
+prints a reason with each skip and an issue number with each expected failure.
+An unexpected failure should be investigated before the independent review finishes.
+`agc land` remains the landing gate and the only way to merge.
 
-`scripts/verify-wheel.py` and `scripts/check-plugins.py` have Windows branches of their own.
-Their parts are tested on Linux in `tests/test_plugin_package.py`, but the scripts have not
-been run on Windows:
+To run the same checks from a clean checkout, put Git and the Python version you
+want to test on `PATH` and start an x64 PowerShell 7 session. Use an administrator
+session for the disposable second-account permissions check. The setup script
+verifies the published Zellij 0.46.2 archive and executable hashes, builds the wheel
+and sdist, and installs the wheel into a fresh virtual environment.
 
-- The wheel check uses the virtual environment's `Scripts\python.exe` and
-  `Scripts\portula.exe`, and points `LOCALAPPDATA`, `APPDATA`, and `USERPROFILE` at a
-  temporary folder.
-- It skips the suite of the unpacked sdist and the coordinator smoke test, which need POSIX
-  and tmux, and says so. In their place it checks that `portula coord` refuses a broken
-  `zellij.exe` without creating state.
-- Git for Windows usually has `core.symlinks` set to `false` and then writes the link
-  `CLAUDE.md` as a file containing `AGENTS.md`. The sdist check accepts exactly that file
-  where Git has this setting, and still requires the link everywhere else. The full check on
-  Linux or macOS needs real symlinks (`core.symlinks` not set to `false`): the suite of the
-  unpacked sdist requires `CLAUDE.md` to have the content of `AGENTS.md`. An sdist built on
-  Windows cannot mark `scripts/check` as executable, so build releases on Linux.
-- The plugin check needs native `claude.exe` and `agy.exe` validators. A `.cmd` shim is not
-  used, because `cmd.exe` would interpret characters in the checkout's path.
+```powershell
+'PORTULA_ROLE','PORTULA_PARENT_NODE','PORTULA_PROJECT','PORTULA_LABEL' |
+    ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
+$root = Join-Path $env:TEMP ("portula-win-" + [guid]::NewGuid().ToString('N'))
+$env:PORTULA_WINDOWS_TEST_ROOT = $root
+$env:PORTULA_STATE_DIR = Join-Path $root 'state'
+$env:PYTHONUTF8 = '1'
+./scripts/setup-windows-tests.ps1 -TestRoot $root
+$python = Join-Path $root 'venv/Scripts/python.exe'
+& $python scripts/verify-wheel.py
+& $python -m pytest -ra -o pythonpath= --basetemp "$root/e" tests/test_windows_native.py -k inherited_token_owner
+& $python scripts/run-windows-tests.py -ra -o pythonpath= --basetemp "$root/n" tests/test_windows_native.py -k "not inherited_token_owner"
+& $python scripts/run-windows-tests.py -ra -o pythonpath= --basetemp "$root/p" --ignore=tests/test_windows_native.py tests
+```
+
+The inherited-token check keeps an elevated session's default file owner for
+[#105](https://github.com/xu-hao/portula/issues/105). The other invocations set the
+test process's default owner to its own user SID, the owner identity used in a
+standard Windows session. The coordinator and its stand-ins use disposable state,
+and the permissions check creates and removes one temporary local account.
+The workflow uses a read-only repository token and publishes the job logs without
+uploading test artifacts.
+
+The package check uses a second clean venv to verify the standard-library-only CLI.
+It reports the POSIX sdist suite and tmux smoke check as skipped on Windows, where
+it checks that a broken `zellij.exe` is refused before state creation. Git for Windows
+can check out `CLAUDE.md` as a plain file containing `AGENTS.md` when `core.symlinks`
+is false. The sdist verifier accepts that file under that setting, and otherwise
+checks the symlink target. Build release archives on Linux to retain executable
+mode bits.
+
+The live Claude Code and Antigravity plugin validators and the Linux landing gate
+were left out of the Windows jobs. See [the Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows)
+for the remaining desktop and real-host checks.
 
 ## Land
 

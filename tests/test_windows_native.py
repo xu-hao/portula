@@ -62,8 +62,9 @@ def native(tmp_path: Path) -> dict:
     # Test paths and a few OS settings suffice to start the venv, Git and Zellij.
     # Do not pass the runner's API credentials into the pane's environment snapshot.
     env = {key: os.environ[key] for key in (
-        "APPDATA", "COMSPEC", "HOME", "LOCALAPPDATA", "PATHEXT", "SYSTEMROOT", "TEMP",
-        "TMP", "USERPROFILE", "WINDIR",
+        "APPDATA", "COMSPEC", "COMPUTERNAME", "HOME", "LOCALAPPDATA", "OS", "PATHEXT",
+        "PROCESSOR_ARCHITECTURE", "SYSTEMDRIVE", "SYSTEMROOT", "USERDOMAIN", "USERNAME",
+        "USERPROFILE", "WINDIR",
     ) if key in os.environ}
     bin_dir = tmp_path / "bin"
     out = tmp_path / "out"
@@ -117,6 +118,12 @@ def clients(native: dict, session: str) -> list[str]:
     report = zellij(native, "--session", session, "action", "list-clients")
     assert report.returncode == 0, report.stderr
     return [line for line in report.stdout.splitlines() if line.split() and line.split()[0].isdigit()]
+
+
+def test_zellij_reports_its_version_in_the_fixture_environment(native: dict) -> None:
+    result = zellij(native, "--version")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "zellij 0.46.2"
 
 
 def test_installed_coordinator_detaches_reattaches_hands_off_and_releases(native: dict) -> None:
@@ -389,7 +396,7 @@ def test_windows_starts_with_a_socket_path_longer_than_the_unix_limit(native: di
     native["env"]["PORTULA_STATE_DIR"] = str(state)
     native["mux_env"]["ZELLIJ_SOCKET_DIR"] = str(state / "zellij" / "sock")
     session = mux.zellij_session_name(state, NAME)
-    assert len(str(Path(native["mux_env"]["ZELLIJ_SOCKET_DIR"]) / session)) > 107
+    assert len(str(Path(native["mux_env"]["ZELLIJ_SOCKET_DIR"]) / "contract_version_1" / session)) > 107
     try:
         cli(native, "coord", "--name", NAME, "--host", "claude", "--no-attach")
         assert session in live_sessions(native)
