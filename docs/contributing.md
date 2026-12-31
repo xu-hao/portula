@@ -24,6 +24,7 @@ For bugs, reproduce with a failing behavioral test before changing production co
 ## Run the gate
 
 Run the gate on Linux: the test suite uses POSIX modules and a real tmux server.
+The gate was tested on Linux only and has not been run on macOS or Windows.
 `tmux` must be on `PATH`. The landing host also needs `claude` and `agy` on `PATH`
 for native plugin validation. The checks validate local files without installing
 the plugin or calling a live agent. Run:
