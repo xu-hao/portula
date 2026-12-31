@@ -571,7 +571,9 @@ def test_the_documented_prompt_puts_its_ampersand_outside_quotes_for_cmd_exe() -
     assert not outside("fix it & del notes.txt")
 
 
-def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(tmp_path: Path) -> None:
+def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     files = {f"{SHIMS}\\claude.cmd", f"{SHIMS}\\agr.bat", f"{NATIVE}\\claude.exe"}
     find = functools.partial(process.find_executable, platform="win32", is_file=files.__contains__)
     path = f"{SHIMS};{NATIVE}"
@@ -589,4 +591,5 @@ def test_the_windows_lookup_prefers_an_exe_and_posix_is_unchanged(tmp_path: Path
     script = tmp_path / "usage.cmd"
     script.touch()
     command = (str(script), "a&b")
+    monkeypatch.setattr(quota, "is_batch_file", functools.partial(process.is_batch_file, platform="linux"))
     assert quota.resolve_quota_cmd(CoordConfig(quota_cmd=command), env={}) == list(command)

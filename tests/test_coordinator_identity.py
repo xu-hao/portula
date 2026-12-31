@@ -195,6 +195,7 @@ def test_a_child_cannot_move_the_baton(repo: Path, pane: Pane, action: list[str]
     assert result[0] == 0, result[2]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="starts a POSIX shell-script host")
 def test_a_host_installed_as_a_script_is_the_coordinator(repo: Path, pane: Pane, tmp_path: Path) -> None:  # noqa: F811
     env = start_baton(repo, host="codex")
     launcher = tmp_path / "launcher" / "codex"

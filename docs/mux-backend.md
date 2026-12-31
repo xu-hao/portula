@@ -351,7 +351,10 @@ need a run on real Windows.
 
 The Zellij backend has been exercised through an injected command runner
 (`tests/test_zellij_backend.py`) and tested on Linux builds of Zellij 0.44.0, 0.45.1,
-0.46.1 and 0.46.2 with stand-in hosts; never run on Windows. A difference in a real
+0.46.1 and 0.46.2 with stand-in hosts. Windows CI exercises the installed wheel's
+coordinator lifecycle with Zellij 0.46.2 and stand-ins on Windows Server 2025. See
+the [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows)
+for the remaining checks. A difference in a real
 build is not always a clean failure: the 0.46 setup screen left a session that
 started and read `alive` while its keys did nothing, which is why 0.46.0 is
 refused and the option is set. A later release can change behavior in the same
