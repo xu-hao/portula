@@ -148,6 +148,7 @@ def test_version_gate(zellij: Zellij, row: list[str]) -> None:
 
 
 @rows("Baton")
+@pytest.mark.skipif(sys.platform == "win32", reason="the report hashes canonical POSIX paths in this table")
 def test_session_names(row: list[str]) -> None:
     assert mux.zellij_session_name(Path(row[1]), row[0]) == row[2]
 

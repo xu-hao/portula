@@ -334,6 +334,7 @@ def _parse_anc_pid_desc(desc: str) -> tuple[int, str, bool]:
 
 
 @pytest.mark.parametrize("row", table("Case"), ids=lambda r: r[0])
+@pytest.mark.skipif(os.name == "nt", reason="checks the Linux /proc lineage model")
 def test_proc_lineage_and_env_leak_table(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: list[str]
 ) -> None:
@@ -844,6 +845,7 @@ def test_calibration_per_claim_and_aggregate_tables(repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the report scenarios include Linux /proc lineage or PID liveness")
 def test_worked_scenarios_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rows = table("Scenario")
     results: dict[str, tuple[int, int, int, int]] = {}
@@ -1103,6 +1105,7 @@ def test_worked_scenarios_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the report scenarios include Linux /proc lineage or PID liveness")
 def test_prose_invariants_immutability_policy_epochs_and_dead_pid_audit(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
