@@ -341,7 +341,7 @@ def test_v020_sqlite_store_reads_cleanly_and_migrates_sessions_and_batons_in_pla
 ) -> None:
     store = store_for(repo)
     state_root = store.roots.state_root
-    state_root.mkdir(parents=True, mode=0o700)
+    state_root.mkdir(parents=True, mode=0o777 if os.name == "nt" else 0o700)
     (state_root / "store.json").write_text('{"format": "portula-store-v2"}\n', encoding="utf-8")
     (state_root / "store.json").chmod(0o600)
 
