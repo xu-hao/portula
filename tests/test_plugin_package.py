@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from urllib.parse import unquote, urlsplit
 
 from markdown_it import MarkdownIt
@@ -224,7 +226,10 @@ print(json.dumps({"components": {"skills": count, "hooks": hooks_count}, "findin
 
 
 @pytest.fixture
-def native_check(tmp_path):
+def native_check(tmp_path, request):
+    sandbox = tempfile.TemporaryDirectory(dir=tmp_path)
+    request.addfinalizer(sandbox.cleanup)
+    tmp_path = Path(sandbox.name)
     # Use a disposable package with the real instruction symlink and script.
     package = tmp_path / "portula-ticket-test-package"
     package.mkdir()
@@ -233,35 +238,64 @@ def native_check(tmp_path):
     for file in ("plugin.json", "hooks.json", "AGENTS.md"):
         shutil.copy2(ROOT / file, package / file)
     (package / "CLAUDE.md").symlink_to("AGENTS.md")
-    binaries = tmp_path / "bin"
-    binaries.mkdir()
-    for host in ("claude", "agy"):
-        binary = binaries / host
-        binary.write_text(FAKE_CLIENT)
-        if sys.platform == "win32":
-            write_windows_executable(binary)
-        else:
-            binary.chmod(0o755)
     log = tmp_path / "native-calls.jsonl"
 
-    def run(case, *, without=(), plain_instructions=False):
+    def run(case, *, hosts=("claude", "agy"), without=(), malformed=None, plain_instructions=False,
+            relative_path=None, check_args=None, windows_lookup=False):
+        binaries = tmp_path / "bin" if relative_path is None else package / relative_path
+        binaries.mkdir(exist_ok=True)
+        (binaries / "python3").symlink_to(sys.executable)
         for name in without:
             (package / name).unlink()
+        if malformed is not None:
+            (package / malformed).write_text("{", encoding="utf-8")
         if plain_instructions:  # what Git writes for the link where core.symlinks is false
             (package / "CLAUDE.md").unlink()
             (package / "CLAUDE.md").write_text("AGENTS.md")
+        for host in hosts:
+            binary = binaries / (host + ".exe" if windows_lookup and os.name != "nt" else host)
+            client = FAKE_CLIENT
+            if windows_lookup:
+                client = client.replace("host = Path(sys.argv[0]).name", "host = Path(sys.argv[0]).stem")
+            binary.write_text(client)
+            if os.name == "nt":
+                write_windows_executable(binary)
+            else:
+                binary.chmod(0o755)
         env = {
             **os.environ,
-            "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
+            "PATH": str(binaries) if relative_path is None else relative_path,
             "TMPDIR": str(tmp_path),
             "PORTULA_TEST_LOG": str(log),
             "PORTULA_TEST_CASE": case,
         }
+        if check_args is None:
+            command = [sys.executable, str(package / "scripts" / "check-plugins.py")]
+        else:
+            # Stub the other stages while keeping the shell entry point and plugin stage real.
+            (package / "docs").mkdir()
+            (binaries / "dirname").symlink_to(shutil.which("dirname"))
+            python = binaries / "python"
+            python.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = scripts/check-plugins.py ]; then\n'
+                f'    exec {shlex.quote(sys.executable)} "$@"\n'
+                'fi\n'
+            )
+            python.chmod(0o755)
+            command = [shutil.which("bash"), str(package / "scripts" / "check"), *check_args]
+        if windows_lookup:
+            # Exercise the Windows executable lookup with runnable POSIX stubs.
+            command = [sys.executable, "-c",
+                       "import runpy; "
+                       "m = runpy.run_path('scripts/check-plugins.py'); "
+                       "m['native_command'].__kwdefaults__['platform'] = 'win32'; "
+                       "m['main']()"]
         result = subprocess.run(
-            [sys.executable, str(package / "scripts" / "check-plugins.py")],
-            cwd=package, env=env, capture_output=True, text=True, timeout=30,
+            command, cwd=package if relative_path is None else tmp_path,
+            env=env, capture_output=True, text=True, timeout=30,
         )
-        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         # Validation must never rewrite the checkout or leave a temporary payload.
         if plain_instructions:
             assert not (package / "CLAUDE.md").is_symlink()
@@ -283,6 +317,86 @@ def test_native_check_runs_all_hosts_and_cleans_payload(native_check, plain_inst
     assert "--strict" not in calls[1]["args"]
     assert "--strict" in calls[2]["args"]
     assert not Path(calls[2]["args"][2]).exists()
+
+
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def skipped_validator(host, executable):
+    return (
+        f"Skipped {host} host plugin validation because {executable}{EXE_SUFFIX} is not on PATH. "
+        "The landing gate runs it on the host."
+    )
+
+
+@pytest.mark.parametrize("hosts, expected_calls", [((), []), (("agy",), ["agy", "agy"])])
+def test_plugin_check_succeeds_without_claude(native_check, hosts, expected_calls):
+    result, calls = native_check("success", hosts=hosts)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert skipped_validator("Claude", "claude") in result.stdout.splitlines()
+    assert [call["host"] for call in calls] == expected_calls
+
+
+def test_plugin_check_runs_strict_claude_without_agy(native_check):
+    result, calls = native_check("success", hosts=("claude",))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert skipped_validator("Antigravity", "agy") in result.stdout.splitlines()
+    assert [call["host"] for call in calls] == ["claude"]
+    assert calls[0]["args"][-1] == "--strict"
+
+
+def test_plugin_check_resolves_relative_path_from_checkout(native_check):
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="bin")
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert [call["host"] for call in calls] == ["claude"], output
+    assert "returned non-zero exit status 9" in output
+    assert "Skipped Claude host plugin validation" not in output
+    assert skipped_validator("Antigravity", "agy") in output.splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="empty PATH lookup from the checkout is POSIX-specific")
+def test_plugin_check_resolves_empty_path_from_checkout(native_check):
+    result, calls = native_check("claude-exit", hosts=("claude",), relative_path="")
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert [call["host"] for call in calls] == ["claude"], output
+    assert "returned non-zero exit status 9" in output
+    assert skipped_validator("Antigravity", "agy") in output.splitlines()
+
+
+@pytest.mark.parametrize("hosts, missing", [
+    ((), ("claude", "agy")),
+    (("agy",), ("claude",)),
+    (("claude",), ("agy",)),
+])
+def test_check_requires_host_validators_with_flag(native_check, hosts, missing):
+    result, _ = native_check("success", hosts=hosts, check_args=("--require-host-validators",))
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    names = ", ".join(name + EXE_SUFFIX for name in missing)
+    assert f"Missing required host plugin validators on PATH: {names}" in output.splitlines()
+
+
+def test_plain_check_skips_absent_host_validators(native_check):
+    result, calls = native_check("success", hosts=(), check_args=())
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    for host, executable in (("Claude", "claude"), ("Antigravity", "agy")):
+        assert skipped_validator(host, executable) in output.splitlines(), output
+    assert calls == []
+
+
+@pytest.mark.parametrize("without, malformed, path", [
+    (("hooks.json",), None, "hooks.json"),
+    (("skills/coordinator-handoff/SKILL.md",), None, "SKILL.md"),
+    ((), ".claude-plugin/plugin.json", ".claude-plugin/plugin.json"),
+])
+def test_plugin_check_rejects_invalid_static_payload_without_hosts(native_check, without, malformed, path):
+    result, calls = native_check("success", hosts=(), without=without, malformed=malformed)
+    assert result.returncode != 0
+    assert path in result.stderr, result.stdout + result.stderr
+    assert not calls
 
 
 @pytest.mark.parametrize("case,call_count", [
@@ -311,13 +425,21 @@ def test_native_check_needs_a_native_validator_on_windows(tmp_path):
     (tmp_path / "claude").write_text("a POSIX script")
     for file in tmp_path.iterdir():
         file.chmod(0o755)
-    with pytest.raises(FileNotFoundError, match=r"claude\.exe.*PATH"):
-        checker.native_command("claude", platform="win32", path=str(tmp_path))
+    assert checker.native_command("claude", platform="win32", path=str(tmp_path)) is None
     native = tmp_path / "claude.exe"
     native.write_text("")
     native.chmod(0o755)
-    assert checker.native_command("claude", platform="win32", path=str(tmp_path)) == str(native)
-    assert checker.native_command("claude", platform="linux", path=str(tmp_path)) == "claude"
+    assert checker.native_command("claude", platform="win32", path=str(tmp_path)) == native
+
+
+@pytest.mark.skipif(os.name == "nt", reason="extensionless executable lookup uses POSIX shutil.which")
+def test_native_check_resolves_extensionless_validator_on_posix(tmp_path):
+    checker = script_module("check-plugins")
+    for name in ("claude", "claude.cmd", "claude.exe"):
+        executable = tmp_path / name
+        executable.touch()
+        executable.chmod(0o755)
+    assert checker.native_command("claude", platform="linux", path=str(tmp_path)) == tmp_path / "claude"
 
 
 def test_howhard_description_is_within_the_length_that_howhard_accepts():
@@ -393,23 +515,8 @@ def test_python_build_metadata_contract():
 
 
 @pytest.fixture
-def archive_checkout(tmp_path, private_home):
-    if (ROOT / ".git").exists():
-        return ROOT
-    # The shipped suite has no index. Give its archive fixtures a disposable one.
-    checkout = tmp_path / "archive-index"
-    shutil.copytree(ROOT, checkout, symlinks=True, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "_build", ".pytest_cache"))
-    subprocess.run(["git", "init", "-q", checkout], check=True)
-    subprocess.run(["git", "add", "."], cwd=checkout, check=True)
-    return checkout
-
-
-@pytest.fixture
-def verifier(archive_checkout):
-    module = verifier_module()
-    module.ROOT = archive_checkout
-    return module
+def verifier():
+    return verifier_module()
 
 
 @pytest.mark.parametrize("change", ["python-floor", "test-extra", "docs-extra", "runtime-dependency"])
@@ -607,6 +714,127 @@ def test_committed_build_under_private_umask(tmp_path):
             assert stat.S_IMODE(member.external_attr >> 16) == expected, path
 
 
+def verifier_checkout(tmp_path, *, indexed=False):
+    import tarfile
+
+    has_git = (ROOT / ".git").exists()
+    checkout = tmp_path / "checkout"
+    if indexed:
+        if not has_git:
+            pytest.skip("requires a Git checkout to clone")
+        subprocess.run(["git", "clone", "-q", "--no-local", ROOT, checkout], check=True)
+    elif has_git:
+        exported = tmp_path / "source.tar"
+        subprocess.run(["git", "archive", "--output", exported, "HEAD"], cwd=ROOT, check=True)
+        checkout.mkdir()
+        with tarfile.open(exported) as archive:
+            archive.extractall(checkout, filter="data")
+    else:
+        shutil.copytree(ROOT, checkout, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "dist", "_build"))
+    assert (checkout / ".git").exists() == indexed
+    # Exercise the working verifier even before its changes are committed.
+    shutil.copyfile(ROOT / "scripts/verify-wheel.py", checkout / "scripts/verify-wheel.py")
+    return checkout
+
+
+def build_verifier_artifacts(checkout):
+    # The check runs pytest before building, so the source tree can already contain bytecode.
+    subprocess.run([sys.executable, "-m", "py_compile", "tests/test_plugin_package.py"], cwd=checkout, check=True)
+    subprocess.run([sys.executable, "-m", "build", "--no-isolation"], cwd=checkout, check=True)
+
+
+def run_verifier(checkout):
+    # The verifier runs pytest inside the sdist. Select one shipped test to avoid recursion.
+    return subprocess.run(
+        [sys.executable, "scripts/verify-wheel.py"], cwd=checkout, capture_output=True, text=True,
+        env={**os.environ, "PYTEST_ADDOPTS": "-k test_python_build_metadata_contract"},
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["git-index", "source-copy"])
+@pytest.mark.parametrize("extra_member", [False, True], ids=["valid", "extra-member"])
+def test_wheel_verifier_cli(tmp_path, indexed, extra_member):
+    import zipfile
+
+    checkout = verifier_checkout(tmp_path, indexed=indexed)
+    build_verifier_artifacts(checkout)
+    if extra_member:
+        name = "portula/stray.py"
+        if indexed:
+            # A wheel member also present in the checkout is still invalid if it was never staged.
+            (checkout / "src" / name).touch()
+        wheel, = (checkout / "dist").glob("*.whl")
+        with zipfile.ZipFile(wheel, "a") as archive:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, b"")
+
+    result = run_verifier(checkout)
+    output = result.stdout + result.stderr
+    if extra_member:
+        assert result.returncode == 1, output
+        assert f"{name} (0644 regular file, expected absent (untracked))" in output, output
+    else:
+        assert result.returncode == 0, output
+
+
+def test_git_free_verifier_requires_only_packaged_files_under_src(tmp_path):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        checkout = verifier_checkout(Path(directory))
+        extra = checkout / "src" / "review-notes.txt"
+        extra.write_text("Local notes")
+        build_verifier_artifacts(checkout)
+
+        # Flit excludes the notes from both archives. Inside the package, the same
+        # file would belong in the wheel and must be detected if it is absent.
+        packaged = extra.parent / "portula" / extra.name
+        extra.rename(packaged)
+        result = run_verifier(checkout)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1, output
+        assert "Missing portula/review-notes.txt in wheel" in output, output
+
+        packaged.rename(extra)
+        result = run_verifier(checkout)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_git_free_verifier_reports_missing_directory_symlink(tmp_path):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        checkout = verifier_checkout(Path(directory))
+        build_verifier_artifacts(checkout)
+        (checkout / "docs" / "linked-skills").symlink_to(checkout / "skills", target_is_directory=True)
+
+        result = run_verifier(checkout)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1, output
+        assert "Missing docs/linked-skills in sdist" in output, output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="mode-000 directory permissions require POSIX")
+def test_git_free_verifier_reports_unreadable_directory(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("running as root, which can read a mode-000 directory")
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        checkout = verifier_checkout(Path(directory))
+        build_verifier_artifacts(checkout)
+        unreadable = checkout / "scripts" / "unreadable"
+        unreadable.mkdir()
+        (unreadable / "omitted.txt").write_text("Unarchived file")
+        original_mode = unreadable.stat().st_mode
+        unreadable.chmod(0o000)
+        try:
+            if os.access(unreadable, os.R_OK | os.X_OK):
+                pytest.skip("this user can read a mode-000 directory")
+            result = run_verifier(checkout)
+            output = result.stdout + result.stderr
+            assert result.returncode == 1, output
+            assert "PermissionError" in output and str(unreadable) in output, output
+        finally:
+            unreadable.chmod(original_mode)
+
+
 @pytest.fixture
 def plain_link_checkout(tmp_path):
     """Clone the checkout as Git for Windows does by default: the link is a file naming its target."""
@@ -792,15 +1020,78 @@ def test_source_root_has_no_symlink_component():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX shell gate")
-def test_check_executes_every_required_stage(tmp_path):
-    python = tmp_path / "python"
-    python.write_text(f"#!{sys.executable}\nimport json, os, sys\nwith open(os.environ['CHECK_CALLS'], 'a') as log:\n    log.write(json.dumps(sys.argv[1:]) + '\\n')\n")
-    python.chmod(0o755)
-    log = tmp_path / "calls.jsonl"
-    subprocess.run(["bash", str(ROOT / "scripts/check")], check=True, env={
-        **os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "CHECK_CALLS": str(log),
-    }, capture_output=True, text=True)
-    assert [json.loads(line) for line in log.read_text().splitlines()] == [
-        ["-m", "pytest", "-q"], ["-m", "build"], ["scripts/verify-wheel.py"],
-        ["scripts/check-plugins.py"], ["-m", "sphinx", "-E", "-W", "--keep-going", "-b", "html", "docs", "docs/_build/html"],
-    ]
+@pytest.mark.parametrize("read_only_docs", [False, True], ids=["writable", "read-only"])
+def test_check_executes_every_required_stage(tmp_path, read_only_docs):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        sandbox = Path(directory)
+        scripts = sandbox / "scripts"
+        scripts.mkdir()
+        shutil.copy2(ROOT / "scripts/check", scripts / "check")
+        docs = sandbox / "docs"
+        docs.mkdir()
+        scratch = sandbox / "tmp"
+        scratch.mkdir()
+        python = sandbox / "python"
+        python.write_text(f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+with open(os.environ['CHECK_CALLS'], 'a') as log:
+    log.write(json.dumps(args) + '\\n')
+if args[:2] == ['-m', 'sphinx']:
+    Path(args[-1]).mkdir(parents=True, exist_ok=True)
+""")
+        python.chmod(0o755)
+        log = sandbox / "calls.jsonl"
+        if read_only_docs:
+            docs.chmod(0o555)
+        try:
+            if read_only_docs and os.access(docs, os.W_OK):
+                pytest.skip("this user can write to a mode-0555 directory")
+            result = subprocess.run(["bash", str(scripts / "check")], env={
+                **os.environ, "TMPDIR": str(scratch),
+                "PATH": directory + os.pathsep + os.environ["PATH"], "CHECK_CALLS": str(log),
+            }, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0, result.stdout + result.stderr
+            *stages, sphinx = [json.loads(line) for line in log.read_text().splitlines()]
+            assert stages == [
+                ["-m", "pytest", "-q"], ["-m", "build"],
+                ["scripts/verify-wheel.py"], ["scripts/check-plugins.py"],
+            ]
+            assert sphinx[:-1] == ["-m", "sphinx", "-E", "-W", "--keep-going", "-b", "html", "docs"]
+            if read_only_docs:
+                assert Path(sphinx[-1]).is_relative_to(scratch)
+                assert not (docs / "_build").exists()
+                assert not list(scratch.iterdir())
+            else:
+                assert sphinx[-1] == "docs/_build/html"
+                assert (docs / "_build/html").is_dir()
+        finally:
+            docs.chmod(0o755)
+
+
+@pytest.mark.parametrize("windows_lookup", [False, True], ids=["posix", "windows-mode"])
+def test_native_check_echoes_logical_host_names(native_check, windows_lookup):
+    result, calls = native_check("success", windows_lookup=windows_lookup)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [call["host"] for call in calls] == ["claude", "agy", "agy"]
+    echoes = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("$ ")]
+    assert echoes == ["claude", "agy", "agy"]
+
+
+@pytest.mark.parametrize("component", ["src", "src/portula"])
+def test_git_free_verifier_rejects_linked_package_ancestors(tmp_path, component):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        checkout = verifier_checkout(Path(directory))
+        build_verifier_artifacts(checkout)
+        source = checkout / component
+        moved = Path(directory) / "moved-source"
+        source.rename(moved)
+        source.symlink_to(moved, target_is_directory=True)
+        result = run_verifier(checkout)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1, output
+        assert f"Symlinked package source component: {component}" in output, output

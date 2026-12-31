@@ -24,39 +24,62 @@ For bugs, reproduce with a failing behavioral test before changing production co
 ## Run the gate
 
 Run the gate on Linux: the test suite uses POSIX modules and a real tmux server.
-`tmux`, `claude`, and `agy` must be on `PATH`. The checks validate local files; they
-do not install the plugin or call a live agent. Run:
+The gate was tested on Linux only and has not been run on macOS or Windows.
+`tmux` must be on `PATH`. The landing host also needs `claude` and `agy` on `PATH`
+for native plugin validation. The checks validate local files without installing
+the plugin or calling a live agent. Run:
 
 ```sh
 agc run --label "portula full check" -- bash scripts/check
 ```
 
-For portable `agc run` overflow checks (such as `python -m pytest -q`),
+`agc run --label "Check portula" -- bash scripts/check` can run on an overflow pool.
 `.agcoord/overflow.json` and `.agcoord/Dockerfile` declare a Python 3.12 toolchain image
 with `git`, `procps`, `tmux`, and the `test` and `docs` extras running as non-root user
-`runner`. Portable `sphinx` and `build` overflow runs should write outputs under `/tmp`
-(for example `python -m sphinx -W --keep-going -b html docs /tmp/docs-html` and
-`python -m build --no-isolation -o /tmp/dist`). The full gate (`[gate]` in
-`agcoord.toml`) remains local (`no_overflow = true`) because `scripts/check-plugins.py`
-invokes the workstation `claude` and `agy` validators and `scripts/verify-wheel.py` reads
-the Git index (omitted from overflow source layers).
+`runner`. The wheel and sdist verifier supports source copies without `.git`. The
+plugin check verifies manifest JSON and skill files when a native validator is absent
+and reports which host checks it skipped. It resolves relative `PATH` entries from the
+checkout directory and treats an explicitly empty POSIX `PATH` as the checkout
+directory. It runs the resolved validators from that directory and displays their
+logical host names (`claude` and `agy`), including for Windows executables. The local gate
+configured in `[gate]` in `agcoord.toml` passes `--require-host-validators` to
+`scripts/check` for `agc full` and `agc land`. The flag makes the plugin check fail
+and name any missing validator when `claude` or `agy` is absent.
 
-The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
-`python scripts/check-plugins.py`, and
-`python -m sphinx -E -W --keep-going -b html docs docs/_build/html`. Tests drive the
+For standalone Sphinx and build runs on an overflow pool, put output under `/tmp`,
+for example with `python -m sphinx -E -W --keep-going -b html docs /tmp/docs-html` or
+`python -m build --no-isolation -o /tmp/dist`.
+
+The check runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
+`python scripts/check-plugins.py`, and Sphinx with `-E -W --keep-going -b html`. Sphinx writes
+to `docs/_build/html` when the docs directory is writable. With read-only docs on an
+overflow pool, the gate builds in a temporary directory and removes it afterward. Tests drive the
 `portula` CLI with stub hosts, a stub quota command, and a private tmux server per
 test, and stop everything they start. `tests/conftest.py` gives each test its own `HOME`
-and `XDG_*` folders and fails a test that touches the real ones or runs a real host. Run the release check from the Git checkout used to build both archives.
-It compares members with the Git index. Ordinary files must have mode 0644, executable
-files and directories must have mode 0755, and symlinks must retain the indexed target.
-Every tracked file of the package must be in the wheel.
-Untracked files in the sdist or wheel package (for example, editor backups or bytecode)
-fail the check. Generated distribution metadata is allowed.
+and `XDG_*` folders and fails a test that touches the real ones or runs a real host.
+Run the verifier from the same source tree used to build both archives. For release
+checks, use a Git checkout so the verifier can compare archive members with the index.
+It requires every tracked package file in the wheel and rejects untracked archive
+members. Ordinary files must have mode 0644, executable files and directories must
+have mode 0755, and symlinks must retain the indexed target.
+
+In a copy without `.git`, the verifier inventories `src/portula/`, the directories explicitly
+included by Flit for the sdist, and the shipped top-level paths. Other files under `src/`
+are outside that inventory. Before reading package files, it rejects a symlink at
+`src` or `src/portula`; directory symlinks elsewhere are recorded without descending.
+It ignores generated caches, bytecode, and the Sphinx
+build directory and fails if it cannot traverse an inventoried directory. It checks
+for missing and unexpected archive members and compares modes and symlink targets
+with what is present in the copy. A file within the packaged directories added to
+or lost from both the copy and the archives is invisible to this comparison unless
+it is explicitly required. The copy also cannot reveal executable bits or link
+targets changed before the build. Both modes allow generated distribution metadata
+such as `PKG-INFO`.
+
 The wheel check installs the built wheel without its dependencies in a clean virtual
 environment and smoke-tests the CLI there: every command but `portula tui` must work
 with the standard library alone, and `portula tui` must say that it needs Textual.
-`portula tui` itself is tested headless through Textual's pilot (`tests/test_tui.py`); the plugin check runs
-the Claude Code and Antigravity validators without installing anything.
+`portula tui` itself is tested headless through Textual's pilot (`tests/test_tui.py`).
 
 ### Windows
 
@@ -122,7 +145,13 @@ can check out `CLAUDE.md` as a plain file containing `AGENTS.md` when `core.syml
 is false. In that checkout the sdist must store a regular file containing exactly
 `AGENTS.md`. With a symlink checkout the sdist must store a symlink to
 `AGENTS.md`. The suite verifies the expected archive type and rejects wrong
-link targets. Build release archives on Linux to retain executable mode bits.
+link targets. The Linux sdist suite requires symlink support and a real `CLAUDE.md`
+symlink. With `core.symlinks=false`, it exits 1 at `scripts/verify-wheel.py:336`.
+Build release archives on Linux to retain executable mode bits.
+
+Native plugin validation uses `claude.exe` and `agy.exe` on Windows. The check skips
+native validation for a `.cmd` shim because `cmd.exe` would interpret characters in
+the checkout's path.
 
 This change exercised Linux and Windows. macOS verification remains open.
 The Windows jobs leave physical key delivery, desktop rendering and resizing,

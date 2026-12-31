@@ -296,6 +296,22 @@
 
 ### Fixed
 
+- Verify the wheel and sdist from exported source trees without `.git`, including
+  overflow check copies. The source inventory scans `src/portula/` for Python
+  package files, records directory symlinks without following them, and reports
+  directory traversal errors. It rejects symlinked package source components
+  before reading package files. In a Git checkout the
+  verifier compares the artifacts with the index (#97).
+
+- `scripts/check` reports when a native plugin validator is absent from `PATH`
+  and still checks the plugin manifests and skill files. It resolves and runs
+  validators from the checkout directory, including when POSIX `PATH` is
+  explicitly empty. The landing gate passes `--require-host-validators` and fails
+  if either `claude` or `agy` is missing. If the docs directory is read-only, the
+  check builds the docs in temporary storage and cleans up afterward. Validator
+  command echoes keep the logical host name on every platform. The gate was
+  tested on Linux only and has not been run on macOS or Windows (#97).
+
 - A session that only inherited a detached coordinator's launch values is no longer recorded as a
   second coordinator of the project (#98). The first session counts: the rule holds for sessions
   that arrive after the coordinator, so a helper that arrives first is recorded in its place until
