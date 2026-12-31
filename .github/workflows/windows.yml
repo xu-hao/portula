@@ -37,8 +37,13 @@ jobs:
       - name: Run the test suite
         run: |
           $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" -m pytest -ra -o pythonpath= --basetemp "$root\p" tests
+          & "$root\venv\Scripts\python.exe" -m pytest -ra -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py tests
       - name: Verify the built packages
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           & "$env:PORTULA_WINDOWS_TEST_ROOT\venv\Scripts\python.exe" scripts/verify-wheel.py
+      - name: Exercise the installed CLI and Win32 APIs
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          $root = $env:PORTULA_WINDOWS_TEST_ROOT
+          & "$root\venv\Scripts\python.exe" -m pytest -ra -o pythonpath= --basetemp "$root\n" tests/test_windows_native.py

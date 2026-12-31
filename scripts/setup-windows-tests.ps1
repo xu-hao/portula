@@ -35,6 +35,6 @@ $wheel = Get-ChildItem dist\portula-*-py3-none-any.whl | Select-Object -ExpandPr
 if (@($wheel).Count -ne 1) {
     throw 'Expected one portula wheel in dist/'
 }
-& $python -m pip install "$wheel[test]"
+& $python -m pip install "${wheel}[test]" distlib==0.4.5 pywinpty==3.1.2
 & $python --version
 Write-Host "Windows build $([Environment]::OSVersion.Version) on $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
