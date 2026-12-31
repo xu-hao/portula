@@ -1044,11 +1044,11 @@ parts of it as commands, so portula never starts a host that way:
 - Automatic host selection skips such a host, also with `--force`, and gives the
   reason under `hosts` or in the error.
 
-`agr` may be a batch file, because its arguments are fixed; what such a file can run from
-the current folder is tracked in [#88](https://github.com/xu-hao/portula/issues/88). `[coord].quota_cmd` may be
-one unless its path or an argument holds a character that `cmd.exe` acts on. Windows CI
-checks refusal of an `agr.cmd` with such a path. Tests with an injected Windows lookup
-cover the custom quota command rules. See the [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows).
+Windows allows a batch `agr` or custom `[coord].quota_cmd` when its path and
+arguments pass the checks for characters interpreted by `cmd.exe`. Each invocation
+runs in a fresh, initially empty, user-only directory under `portula-quota` in
+Local AppData. If portula cannot prepare and verify that directory, the command
+does not run. See the [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows).
 
 ### Conversations
 
@@ -1107,7 +1107,9 @@ or implicit host selection runs, `portula` invokes `[coord].quota_cmd` (or
 `agroute-usage-snapshot-v1`. For `--auto` and `--check` the command runs in the
 baton's start folder, so the answer does not depend on where you run portula; if that
 folder is gone, and when `portula coord` chooses a host for a new baton, it runs in the
-current folder:
+current folder. On Windows, a batch quota command always uses the private scratch
+directory described under [hosts on Windows](#hosts-on-windows). Use absolute
+paths for project files because relative paths resolve inside that empty directory.
 
 - The active host is low-credit when `eligible_as_host_native` is `false` or
   `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`

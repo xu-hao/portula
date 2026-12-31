@@ -24,14 +24,17 @@ describe the scope of the native job and the remaining limits.
 **Objective:** the number of times portula acts on something it cannot prove is its own
 should be 0. Acting means reusing or stopping a session, trusting a state folder, or
 calling a process the coordinator. The number of prompts that another program may read as
-commands should be 0 too.
+commands should be 0 too. Git discovery and batch-file quota checks should implicitly
+select 0 programs from the coordinator's start folder.
 
 **What it gives up:** availability. A probe that proves nothing answers `unknown`, and a
 folder with an unfamiliar permission is refused, even when both are fine. That costs a
 person 1 manual step. The Windows path also costs 1 extra `zellij --version` call for each
 `coord` or `attach`, and a second one inside the pane when a session starts. A new session has
 15 seconds to show its coordinator. The start command before that and the last listing can add
-up to 30 seconds each.
+up to 30 seconds each. Each Windows batch quota launch needs 1 temporary working directory
+under a verified local scratch root. Batch commands that rely on the project working directory
+need an explicit file path.
 
 **Assumptions:**
 
@@ -39,6 +42,8 @@ up to 30 seconds each.
 2. Everything that writes portula's state takes its lock first and never deletes the lock file.
 3. A parent process was created no later than its child.
 4. `zellij.exe` keeps the command line and the pane titles that 0.44.0 documents.
+5. The user trusts the executable directories in `PATH`, the system temporary folder
+   and the quota command they installed or configured.
 
 These are the values in the code that the examples below use.
 
@@ -239,10 +244,9 @@ supported 0.46 releases the coordinator records the name Zellij passed into its
 pane, normally a 12-digit hexadecimal ID. A missing identity, remaining marker,
 live request or reply pipe, or inconclusive pipe check keeps the launch record.
 On Linux the preflight measures the version-specific socket path.
-Native Windows and macOS were not run. The Windows pipe names and wait results
-were exercised through injected Win32 calls on Linux. Concurrent Windows
-start/stop locking, actual PowerShell attachment and the Windows socket limit
-remain unverified. Each command, including the listing
+Windows pipe names and wait results were exercised through injected Win32 calls on Linux. On Windows, host-exit cleanup waits for the replacement start lock to be released
+before stopping the session. Other start/stop interleavings, PowerShell attachment
+and the Windows socket limit remain unverified. macOS was not run. Each command, including the listing
 after deletion of a saved session, can take up to 30 seconds. If the kill ends the
 loop in its own pane, a later stop can confirm absence and clean up. See the
 [Zellij backend lifecycle](mux-backend.md#lifecycle).
@@ -387,11 +391,10 @@ The check comes before the baton, its generation, or its prompt changes, and is 
 
 ### When a batch file is allowed
 
-The danger is text from outside, not the batch file. `agr` only ever gets fixed words:
-`usage show --json` to read the quota, or `usage probe --json` to refresh it, which the loop
-in the pane does for its quota check. So `agr.cmd` may run. The user may set another command as `[coord].quota_cmd`. Either
-one may be a batch file unless `cmd_exe_would_alter` finds a control character or one of these
-in its path or arguments:
+`agr` gets fixed arguments. The loop uses `usage show --json` to read quota and
+`usage probe --json` to refresh it. The user may set another command as `[coord].quota_cmd`.
+A batch file may run if `cmd_exe_would_alter` finds zero control characters and none of the
+following characters in its path or arguments.
 
 `&` `|` `<` `>` `^` `%` `!` `"`
 
@@ -403,6 +406,62 @@ in its path or arguments:
 | Windows | `agr.cmd usage a&b` | refused |
 | Windows | `agr.exe usage a&b` | allowed |
 | Linux | `agr.cmd usage a&b` | allowed |
+
+The **working directory** is the folder Windows gives to the running command as its
+current directory. A batch file may ask `cmd.exe` to start a program by name. The goal
+is 0 implicit launches from the checkout. With 1 `node.exe` in the start folder and 0
+programs in the prepared directory, the configured `PATH` can still supply Node to an
+npm `agr.cmd` shim. Portula trades availability for that guarantee. A batch launch
+requires a verified local directory and can fail on a redirected or shared profile.
+Custom batch commands can use absolute paths to project files. Native quota executables
+keep the caller-selected working directory. [Windows command search](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepatha)
+
+1. Portula checks for a **UNC path**, a Windows network path such as
+   `\\server\share\temp`. `cmd.exe` can discard a UNC working directory and use the Windows
+   directory. A UNC or device path in `TEMP` prevents the batch launch. Portula asks Windows
+   for the Local AppData known folder and requires a drive-letter path on a fixed local drive.
+   `GetDriveTypeW` returns `3` for a fixed drive and `4` for a network drive, even when the
+   network drive has a drive letter. [Windows drive types](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
+   A substituted drive can also return `3` while hiding the ancestors above its target.
+   Portula requests the volume GUID path, a drive-letter-independent name for the volume
+   root. The drive root and GUID root must have the same filesystem identity (device and
+   file identifier). If the lookup fails or the identifiers differ, the walk stops before
+   accepting any permissions. [Volume mount point lookup](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolumenameforvolumemountpointw)
+2. Portula checks every ancestor from the volume root through Local AppData. The
+   **discretionary access control list** (DACL) describes which Windows identities may
+   access an object. A grant of `0x40` (`FILE_DELETE_CHILD`) can let another user delete
+   a child even if its own DACL is private. The checks therefore require trusted owners
+   and rule out permissions that let other users replace an ancestor. The volume root
+   may grant `0x4` (`FILE_ADD_SUBDIRECTORY`) for creating unrelated siblings. Portula
+   also refuses reparse points (filesystem entries that can redirect a path) and scratch
+   under a Git checkout. The trusted identities for ancestor owners are the current user,
+   Windows System, the built-in Administrators group, and the Windows TrustedInstaller
+   service. TrustedInstaller commonly owns the system volume root; trusting its owner SID
+   does not exempt its DACL grants from the checks. Other identities' grants remain limited
+   to the same read/traverse rights, plus `0x4` at the volume root. [Windows file access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+3. On the first invocation, Portula creates `portula-quota` under Local AppData with a
+   user-only DACL. It compares both Local AppData and the scratch root with the process
+   and coordinator start folders by filesystem identity. An 8.3 short name or a junction
+   can spell the same directory differently and still match. It checks the root on every invocation, then creates and verifies a fresh,
+   initially empty user-only working directory under it. A simple read uses 1 directory. A
+   refresh that needs a probe uses 3 directories, for show, probe, and show again. After each
+   invocation Portula tries to remove the directory. A later launch starts with a fresh one.
+
+| Scenario | Batch launches |
+| --- | --- |
+| Local `TEMP`, verified Local AppData, quota refresh needs a probe | 3, each in its own directory |
+| TrustedInstaller owns the volume root, with only read/traverse and `0x4` granted to other users | 1 for a single read, if all other checks pass |
+| TrustedInstaller owns the volume root, but another user has `0x40` there | 0 |
+| A substituted drive hides even 1 ancestor, or a start-folder alias identifies the scratch root | 0 |
+| Local AppData is the current folder, or grants another user permission to create a subdirectory | 0 |
+| An ancestor grants another user `FILE_DELETE_CHILD`, even with a private leaf | 0 |
+| `TEMP` is UNC, even with a local scratch candidate | 0 |
+
+There is no failure counter or history. Correcting the location or permissions lets the
+next invocation check the path again. Portula assumes a trusted Windows installation,
+trusted configured `PATH` entries and batch contents, and stable permissions against
+other accounts. Existing privileged processes and processes of the same user are outside
+the protection offered by the DACL checks.
 
 Linux and macOS have no `cmd.exe`, so there the name of a file means nothing and the first
 `claude` on `PATH` is used as before.
@@ -561,8 +620,9 @@ None of these keeps a history. After a failure, the next command starts from a n
 | The key is pressed once | Two presses within a moment can close each other's chart. | The coordinator's pane is not touched. Press again. |
 | Parents are still running | A desktop whose first process has ended answers `unknown` where Linux says `outside`. | `handoff` then relies on role, session ID, and generation. Whether it should refuse is open in [#86](https://github.com/xu-hao/portula/issues/86). |
 | A program's name tells what it is | An `.exe` that itself starts a batch file with its arguments passes the check. | Nothing detects it. |
-| An allowed batch file is harmless | `agr.cmd` runs in the start folder, and `cmd.exe` looks there first for the programs that the file names. | Nothing. A native `agr.exe` avoids it, see [#88](https://github.com/xu-hao/portula/issues/88). |
-| Programs come from `PATH` | portula starts `git` by its bare name, and Windows can look in the current folder first. A `git.exe` in a repository could then run. | Nothing yet, see [#88](https://github.com/xu-hao/portula/issues/88). The hosts, `agr`, `howhard`, and Zellij are looked up on `PATH` only. |
+| A batch file stays in its working directory | A user-installed batch file can change directory or name an executable explicitly. | Portula controls the initial directory. The batch file and the programs on its `PATH` run with the user's permissions. |
+| The scratch path can be verified on a fixed local drive | Local AppData is shared, missing, redirected or in a checkout, or `TEMP` is UNC. | Portula reports the failure and skips that batch launch. |
+| A batch command releases the working directory | Windows can prevent removing a directory still in use. | Cleanup is best effort and every launch uses a fresh directory. |
 | The clock is not set back | A real parent looks newer than its child. | The chain gets shorter, and the origin `unknown`. If the loop ends the host, such a child is spared. |
 | One look finds everything below the host | When the loop ends a host on Windows, a process started after that look, or one that cannot be opened, is not ended. | The host itself is ended in any case, or the loop fails after 10 seconds instead of starting a second one. The rest goes on. |
 | An ended host leaves the console usable | On Windows the loop does not restore the console after it ended a host. | Nothing. The next host may find modes switched on that the old one left. |
@@ -592,7 +652,7 @@ and derives origin from the live parent chain.
 | Ending a host | Switch hosts, check the outgoing host and its child are gone, and verify the successor has a console. A detached-worker regression covers [#92](https://github.com/xu-hao/portula/issues/92). | Real hosts and their helpers. |
 | Process inspection | Read a native stand-in's process identity and command line. A descendant of the hosted process reports its launched origin. Managed hook subprocesses use the installed wheel even if `PYTHONPATH` points to a different copy. | Origin from interactive desktop and launcher combinations. |
 | Zellij | Start without attaching, reattach, release and stop. Separate cases exercise the start lock, failed listing, and a Windows socket path longer than 107 characters for [#85](https://github.com/xu-hao/portula/issues/85). | Limits of longer paths and other Zellij versions on Windows. |
-| Batch files and executable lookup | Refuse a real `claude.cmd`. Temp repositories contain harmless sentinel executables for the [#88](https://github.com/xu-hao/portula/issues/88) Git and batch `agr` cases. | Real installer shims and hosts. |
+| Batch files and executable lookup | Refuse a real `claude.cmd`. Quota checks use the volume GUID root with its trailing backslash when verifying private scratch. The [#88](https://github.com/xu-hao/portula/issues/88) native cases ran Git from `PATH` despite a repository-local `git.exe` sentinel, and ran a batch `agr.cmd` with a repository-local program sentinel from a private profile folder with its ACL on the runner. | npm installer shims finding Node, real hosts, additional profile layouts, substituted drives, and junctions on a real volume. macOS was not run for this change. |
 
 See [Contributing](contributing.md#windows) for run commands and the location of
 the verdicts. A test with an expected failure includes its issue number in the job
@@ -606,4 +666,9 @@ probes, starts, key presses, attributes, grants, locks, passes, batch files, cha
 lines, origins, and the ends of hosts and processes. Of the table of operations it checks only the names. It does
 not check the running text, the scenarios, or the limits. Handoff and teardown are tested in
 `tests/test_zellij_backend.py`, the loop in `tests/test_coord_supervisor.py`, and what a refused
-batch file leaves unchanged in `tests/test_windows_batch_hosts.py`.
+batch file leaves unchanged in `tests/test_windows_batch_hosts.py`. Run
+`python -m pytest -q tests/test_windows_batch_hosts.py` to check the batch launch table. The tests
+record working directories for the handoff check and all 3 quota refresh launches and confirm
+that unsafe ancestors and UNC `TEMP` produce 0 launches.
+`tests/test_win32_files.py` checks the two Git discovery calls when `git.exe` is
+on `PATH` and zero calls when only `git.cmd` is available there.
