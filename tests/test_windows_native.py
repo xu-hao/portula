@@ -112,6 +112,12 @@ def native(tmp_path: Path) -> dict:
             "state": tmp_path / "s", "mux_env": mux_env, "zellij": zellij}
 
 
+@pytest.fixture(scope="session")
+def real_local_appdata() -> str:
+    # Resolve before private_home redirects USERPROFILE for individual tests.
+    return win32._Native().known_folder("LOCALAPPDATA")
+
+
 def cli(native: dict, *argv: str, check: bool = True) -> subprocess.CompletedProcess:
     result = subprocess.run(
         [str(CLI), *argv], env=native["env"], cwd=native["repo"],
@@ -356,7 +362,9 @@ def test_repository_local_git_is_never_executed(native: dict) -> None:
     assert Path(json.loads(result.stdout)["capture_root"]) == native["repo"]
 
 
-def test_batch_agr_does_not_start_programs_from_the_repo(native: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_batch_agr_does_not_start_programs_from_the_repo(
+    native: dict, monkeypatch: pytest.MonkeyPatch, real_local_appdata: str
+) -> None:
     (native["bin"] / "agr.exe").unlink()
     (native["bin"] / "agr.cmd").write_text("@win-ci-tool.exe\n", encoding="ascii")
     standin(native["repo"], "win-ci-tool")
@@ -367,9 +375,8 @@ def test_batch_agr_does_not_start_programs_from_the_repo(native: dict, monkeypat
     write_windows_executable(benign)
     # The runner's test temp drive has an untrusted root owner. Use a disposable
     # profile directory and keep private_home's isolated child environment.
-    local_appdata = win32._Native().known_folder("LOCALAPPDATA")
     ops = win32.get_ops()
-    with tempfile.TemporaryDirectory(prefix="portula-test-", dir=local_appdata) as scratch:
+    with tempfile.TemporaryDirectory(prefix="portula-test-", dir=real_local_appdata) as scratch:
         monkeypatch.setattr(win32, "_ops", replace(
             ops, known_folder=lambda name: scratch if name == "LOCALAPPDATA" else ops.known_folder(name),
         ))
