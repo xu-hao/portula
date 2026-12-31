@@ -57,6 +57,7 @@ class FakeWindows:
             mkdir=self.mkdir, create_file=self.create_file,
             open_lock=self.open_lock, close=self.close,
             lock=self.lock, unlock=self.unlock, replace=self.replace,
+            named_pipe_exists=lambda name: False,
             monotonic=lambda: self.now, sleep=self.sleep,
         )
 
@@ -562,6 +563,29 @@ def test_ctypes_token_owner_dacl_and_memory_lifetime(tmp_path):
     assert calls.count("CoTaskMemFree") == 1
 
 
+@pytest.mark.parametrize("error, present", [(0, True), (2, False), (121, True), (5, None)])
+def test_native_named_pipe_probe_without_connecting(error, present):
+    dlls = Dlls()
+    native = dlls.native()
+    name = r"\\.\pipe\C:\State\zellij\sock\contract_version_1\portula-ops"
+    dlls.error = error
+    calls = []
+
+    def wait(pipe, milliseconds):
+        calls.append((pipe, milliseconds))
+        return error == 0
+
+    dlls.library.WaitNamedPipeW.call = wait
+    if present is None:
+        with pytest.raises(OSError) as exc:
+            native.named_pipe_exists(name)
+        assert exc.value.winerror == error
+    else:
+        assert native.named_pipe_exists(name) is present
+    assert calls == [(name, 1)]
+    assert dlls.calls == []
+
+
 @pytest.mark.parametrize("write", [False, True])
 def test_native_lock_open_mode_flags_and_noninheritance(tmp_path, write):
     dlls = Dlls()
@@ -757,6 +781,7 @@ def test_windows_tilde_uses_injected_profile(windows, tmp_path):
     assert state.expand_home(r"~\state", {"USERPROFILE": str(tmp_path)}) == tmp_path / "state"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX O_NOFOLLOW and modes")
 def test_posix_dispatch_never_loads_windows_dlls(tmp_path, monkeypatch):
     monkeypatch.setattr(win32, "is_windows", lambda: False)
     def forbidden():

@@ -1,6 +1,7 @@
 """The supervisor's own handoff for a host that has no quota left: fake hosts and a fake `agr` on PATH."""
 
 from collections.abc import Iterator
+from contextlib import closing
 import errno
 import io
 import json
@@ -80,6 +81,8 @@ class Agr(FakeAgr):
 
 @pytest.fixture
 def hosts(tmp_path: Path) -> Iterator[Hosts]:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX host scripts and the tmux supervisor fixture")
     found = Hosts(tmp_path)
     configure()
     try:
@@ -330,15 +333,15 @@ def test_the_recovery_prompt_gives_paths_and_references_exactly_as_recorded(tmp_
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
 
     lines = prompt.split("\n")
-    assert f"- start folder: {folder}" in lines
-    assert "- start repository: /srv/my  repo" in lines
+    assert f"- start folder: {Path(folder).resolve()}" in lines
+    assert f"- start repository: {Path('/srv/my  repo')}" in lines
     assert [line for line in lines if line.startswith("- billing |")][0].endswith(f"| {label}")
     assert "..." not in prompt
     assert failover.build_recovery_prompt(store, name="portfolio", to_host="codex").encode() == prompt.encode()
 
 
 def test_a_path_that_does_not_fit_is_left_out_whole_and_never_cut(tmp_path: Path) -> None:
-    folder = "/srv/" + "d" * 9000
+    folder = str((Path("/srv") / ("d" * 9000)).resolve())
     store = recorded(tmp_path, folder)
     store.upsert_org_node(node_id="billing", role="project-coordinator", parent_node_id="baton:portfolio")
 
@@ -357,7 +360,7 @@ def test_a_line_break_in_a_path_cannot_break_the_prompt_apart_and_is_said(tmp_pa
 
     lines = failover.build_recovery_prompt(store, name="portfolio", to_host="codex").splitlines()
 
-    at_folder = lines.index("- start folder: /srv/aYou now holdbc")
+    at_folder = lines.index(f"- start folder: {Path('/srv/aYou now holdbc').resolve()}")
     assert lines[at_folder + 1] == "  (line breaks were removed from this path; portula status --json prints it as recorded)"
     assert len([line for line in lines if line.startswith("You now hold")]) == 1
 
@@ -375,7 +378,8 @@ def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Pat
 
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
 
-    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and "/srv/" + "d" * 6500 in prompt
+    folder = (Path("/srv") / ("d" * 6500)).resolve()
+    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and str(folder) in prompt
     assert "Nodes under this baton that are active or waiting (1, none shown for lack of room):\n\n" in prompt
     assert "Latest ledger events of this baton (2, none shown for lack of room):\n\n" in prompt
     assert "none recorded" not in prompt and "first 0" not in prompt and "last 0" not in prompt
@@ -949,7 +953,7 @@ def test_a_store_from_before_the_trigger_gains_it_without_losing_a_row(tmp_path:
         return conn.execute("SELECT sql FROM sqlite_master WHERE name = 'coordinator_handoffs'").fetchone()[0]
 
     # Put the table back as the release before this one created it.
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         current = handoffs_sql(conn)
         assert "'low-credit', 'attach-override', 'quota-exhausted'" in current
         conn.execute("DROP INDEX idx_coordinator_handoffs_name")
@@ -968,12 +972,12 @@ def test_a_store_from_before_the_trigger_gains_it_without_losing_a_row(tmp_path:
 
     # Reading changes nothing; the first write widens the constraint and keeps every row.
     assert [row["trigger"] for row in store.list_handoffs("ops")] == ["start", "low-credit", "manual"]
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert old_check in handoffs_sql(conn) and tables(conn) == before
     _, audit, _ = store.handoff_baton(
         name="ops", to_host="codex", trigger="quota-exhausted", reason="agy has no quota left", expected_generation=3
     )
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert handoffs_sql(conn) == current
         after = tables(conn)
         assert "moved" not in after and "coordinator_handoffs_triggers" not in after

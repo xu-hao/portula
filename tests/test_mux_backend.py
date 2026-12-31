@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="exercises the POSIX tmux backend with shell stubs")
+
 from portula.cli import main
 from portula.config import load_config
 from portula.coord import resolve_tmux_target, tmux_session_state, tmux_session_states

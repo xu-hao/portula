@@ -6,6 +6,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 
 import pytest
@@ -15,6 +16,7 @@ from portula import tui
 from portula.config import load_config
 from portula.store import BatonStore
 from test_coord_handoff import fake_tmux_bin, init_git_repo  # noqa: F401 (autouse fake_tmux_bin)
+from test_zellij_backend import windows_mux, zellij  # noqa: F401 (Windows fixtures)
 from test_org_hierarchy import run_cli, run_json
 
 VERSIONS = ["0.1.0", "0.2.0", "unreleased"]
@@ -217,7 +219,7 @@ def test_only_a_0_1_0_store_in_the_repository_is_reported(tmp_path: Path, versio
     for command in (["status"], ["coord", "--host", "codex", "--no-attach"]):
         code, _, err = run_cli(command, cwd=repo)
         assert code == 0, err
-        release = f"Release it with: portula handoff --release --name ops --state-dir {old}"
+        release = f"Release it with: portula handoff --release --name ops --state-dir {shlex.quote(str(old))}"
         assert (release in err) is (version == "0.1.0")
         assert (err == "") is (version != "0.1.0")
     assert database.read_bytes() == before

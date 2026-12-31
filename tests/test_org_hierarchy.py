@@ -18,6 +18,7 @@ from portula.coord import build_baton_env_vars
 from portula.org import build_org_view
 from portula.store import BatonStore
 from test_coord_handoff import fake_tmux_bin, init_git_repo  # noqa: F401 (autouse fake_tmux_bin)
+from test_zellij_backend import windows_mux, zellij  # noqa: F401 (Windows fixtures)
 
 _STRIP_PREFIXES = ("PORTULA_", "CLAUDE", "CODEX_", "AGY_", "ANTIGRAVITY_")
 
@@ -340,7 +341,7 @@ def test_v020_sqlite_store_reads_cleanly_and_migrates_sessions_and_batons_in_pla
 ) -> None:
     store = store_for(repo)
     state_root = store.roots.state_root
-    state_root.mkdir(parents=True, mode=0o700)
+    state_root.mkdir(parents=True, mode=0o777 if os.name == "nt" else 0o700)
     (state_root / "store.json").write_text('{"format": "portula-store-v2"}\n', encoding="utf-8")
     (state_root / "store.json").chmod(0o600)
 

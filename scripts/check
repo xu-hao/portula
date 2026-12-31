@@ -10,4 +10,5 @@ fi
 "$python_cmd" -m build
 "$python_cmd" scripts/verify-wheel.py
 "$python_cmd" scripts/check-plugins.py
-"$python_cmd" -m sphinx -W --keep-going -b html docs docs/_build/html
+# Re-read every page so cached warnings cannot disappear on a repeated check.
+"$python_cmd" -m sphinx -E -W --keep-going -b html docs docs/_build/html
