@@ -1282,8 +1282,18 @@ def run_coord_loop(
 
     if tmux_target is not None and exited_reason in ("exited", "released"):
         # Close any sibling org-chart split pane with the session on permanent exit or release.
-        with contextlib.suppress(PortulaError):
-            tmux_kill_session(tmux_target, env=env)
+        if isinstance(tmux_target, ZellijTarget):
+            with _session_start_lock(config.roots.state_root, norm_name):
+                current = store.get_baton(norm_name)
+                if (
+                    current is None
+                    or current["status"] == "released"
+                    or current["generation"] == attached_gen
+                ):
+                    tmux_kill_session(tmux_target, env=env)
+        else:
+            with contextlib.suppress(PortulaError):
+                tmux_kill_session(tmux_target, env=env)
     final_baton = store.get_baton(norm_name)
     attach_hint = (
         _attach_hint(norm_name)

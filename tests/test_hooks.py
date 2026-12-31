@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 
 import pytest
 
@@ -103,6 +104,13 @@ def test_an_ordinary_session_is_not_recorded_and_gets_no_role(
 @pytest.mark.parametrize("host", ["claude", "codex", "agy"])
 def test_a_session_started_by_coord_is_recorded_and_told_its_baton(repo: Path, tmp_path: Path, host: str) -> None:
     env = start_baton(repo, host=host)
+    if sys.platform == "win32":
+        shadow = tmp_path / "shadow"
+        (shadow / "portula").mkdir(parents=True)
+        (shadow / "portula" / "__init__.py").write_text(
+            'raise RuntimeError("hook imported portula from PYTHONPATH")\n', encoding="utf-8",
+        )
+        env["PYTHONPATH"] = str(shadow)
     key = "conversationId" if host == "agy" else "session_id"
     outside = tmp_path / "elsewhere"
     outside.mkdir()
@@ -659,6 +667,8 @@ def test_inherited_project_launch_does_not_register_second_coordinator(
 
 @pytest.fixture
 def delegation_process_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name == "nt":
+        pytest.skip("exercises Linux /proc-based process lineage")
     proc = tmp_path / "proc"
     for pid, ppid in ((1, 0), (100, 1), (200, 100), (300, 200)):
         entry = proc / str(pid)

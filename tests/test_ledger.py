@@ -401,6 +401,7 @@ def test_baton_and_fiber_lifecycle_events_cascade_cause_seq_and_wall_seconds(rep
     assert w1_retire["step_wall_seconds"] == 60.0
 
 
+@pytest.mark.skipif(os.name == "nt", reason="includes Linux /proc-based environment leak repair")
 def test_all_nine_anomaly_codes_including_live_hook_env_leak(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
