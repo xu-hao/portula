@@ -29,13 +29,13 @@ def write_windows_executable(path: Path) -> Path:
         encoding="utf-8",
     )
     maker = ScriptMaker(str(path.parent), str(path.parent))
-    maker.executable = sys.executable
+    maker.force = True  # source and target share a directory
     maker.clobber = True
     try:
-        maker.make(launcher.name)
+        (executable,) = maker.make(launcher.name)
     finally:
         launcher.unlink()
-    return path.with_suffix(".exe")
+    return Path(executable)
 
 # A host runs the steps it reads from stdin, at once if told so, and prints their results.
 _HOST = f"""#!{sys.executable}

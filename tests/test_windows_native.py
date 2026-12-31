@@ -18,6 +18,7 @@ import pytest
 from portula import coord, mux, process, quota, supervise, win32
 from portula.config import CoordConfig
 from portula.validation import PortulaError
+from coordinator_pane import write_windows_executable
 from test_coord_handoff import init_git_repo
 
 TEST_ROOT = os.environ.get("PORTULA_WINDOWS_TEST_ROOT")
@@ -39,17 +40,10 @@ def wait_until(condition: Callable[[], object], description: str, *, timeout: fl
 
 
 def standin(folder: Path, name: str) -> Path:
-    # The same native console launcher used by a wheel's Windows entry points.
-    from distlib.scripts import ScriptMaker
-
     folder.mkdir(exist_ok=True)
-    script = folder / f"{name}.py"
+    script = folder / name
     script.write_bytes(b"#!python\n" + STANDIN.read_bytes())
-    maker = ScriptMaker(str(folder), str(folder))
-    maker.executable = sys.executable
-    maker.make(script.name)
-    script.unlink()
-    return folder / (name + ".exe")
+    return write_windows_executable(script)
 
 
 @contextmanager
