@@ -2006,6 +2006,9 @@ async def test_left_and_right_keep_scrolling_the_batons_and_shift_scrolls_the_or
         for name, right, left in (("org", "shift+right", "shift+left"), ("batons", "right", "left")):
             table = app.query_one(f"#{name}", DataTable)
             assert table.has_focus and table.max_scroll_x > 0
+            # The table publishes its virtual width before Textual lays out its scrollbar.
+            # The row-cursor scroll action accepts a key only once horizontal scrolling is enabled.
+            await until(pilot, lambda: table.allow_horizontal_scroll, what=f"{name} scroll layout")
             before = keys(app, name)
             await pilot.press(right)
             await until(pilot, lambda: table.scroll_x > 0, what=f"{name} to scroll right")
