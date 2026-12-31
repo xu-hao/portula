@@ -18,6 +18,7 @@ from test_coord_failover import (  # noqa: F401 (hosts and agr are fixtures)
     log_lines,
     register,
     run_loop,
+    store_of,
 )
 from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixture)
     fake_tmux_bin,
@@ -344,6 +345,39 @@ def test_an_exhausted_host_waits_and_fails_over_to_a_host_just_under_its_limit(
     assert handoffs(hosts)[1:] == [(2, "quota-exhausted", "codex", "claude")]
     assert notes(fake_tmux_bin)[1].startswith(f"codex out of quota: waiting for claude (resets {at(86400)})")
     assert ends(result)[-1] == ("claude", "self-exit")
+
+
+def test_a_damaged_request_does_not_keep_an_exhausted_host_from_failing_over(
+    hosts: Hosts, agr: Agr  # noqa: F811
+) -> None:
+    agr.show(raw_snapshot(codex=limited(95.0), **FULL))
+    hosts.write("codex", STAY)
+    hosts.write("claude")
+    pane = started(hosts)
+    assert run_cli(["handoff", "--auto", "--now", NOW], cwd=hosts.repo, env=hosts.env)[0] == 0
+    (request,) = store_of(hosts).roots.state_root.glob("handoff-request-*.json")
+    request.write_text("{", encoding="utf-8")
+    agr.show(raw_snapshot(codex=limited(100.0), agy=limited(99.0), claude=limited(0.0)))
+
+    run_loop(hosts, *pane)
+
+    assert handoffs(hosts)[1:] == [(2, "quota-exhausted", "codex", "claude")]
+
+
+def test_a_requested_handoff_still_waits_for_the_cooldown(
+    hosts: Hosts, agr: Agr, fake_tmux_bin: Path  # noqa: F811
+) -> None:
+    agr.show(raw_snapshot(codex=limited(95.0), **FULL))
+    hosts.write("codex", "time.sleep(3.5)\nsys.exit(7)\n")
+    pane = started(hosts)
+    assert run_cli(["handoff", "--to", "codex", "--now", at(-600)], cwd=hosts.repo, env=hosts.env)[0] == 0
+    assert run_cli(["handoff", "--auto", "--now", NOW], cwd=hosts.repo, env=hosts.env)[0] == 0
+    agr.show(raw_snapshot(codex=limited(95.0), agy=limited(99.0), claude=limited(0.0)))
+
+    run_loop(hosts, *pane)
+
+    assert len(handoffs(hosts)) == 2
+    assert notes(fake_tmux_bin)[-1] == f"codex at its host limit: handoff to claude not before {at(1200)}"
 
 
 def test_a_host_past_its_limit_stays_refused_when_agroute_loses_its_figure(

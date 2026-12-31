@@ -20,7 +20,7 @@ import time
 from typing import TextIO
 
 from .config import Config
-from .files import atomic_write, refuse_symlink
+from .files import atomic_write
 from .process import find_executable
 from .quota import RULE_HOST_LIMIT, evaluate_handoff, evaluate_hard_exhaustion, refresh_usage_snapshot
 from .store import BatonStore
@@ -69,17 +69,17 @@ def save_request(
 
 
 def load_request(state_root: Path, baton: Mapping[str, object]) -> dict[str, object] | None:
-    """Return the request that is waiting for *baton*, unless it was made by an earlier holder."""
+    """Return the request that is waiting for *baton*, unless it was made by an earlier holder.
+
+    One that cannot be read is no request: it must not keep an exhausted host from failing over.
+    """
     path = _request_path(state_root, str(baton["name"]))
-    refuse_symlink(path)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+        payload = None if path.is_symlink() else json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
-    except (OSError, ValueError) as exc:
-        raise PortulaError(f"handoff: cannot read the waiting request {path}: {exc}") from exc
     if not isinstance(payload, dict) or payload.get("format") != REQUEST_FORMAT:
-        raise PortulaError(f"handoff: {path} is not a waiting request")
+        return None
     if any(payload.get(key) != baton[key] for key in ("name", "generation", "host")):
         return None
     return payload
