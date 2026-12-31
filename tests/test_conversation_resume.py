@@ -21,7 +21,7 @@ import uuid
 
 import pytest
 
-from coordinator_pane import HOSTS, SRC, Pane
+from coordinator_pane import HOSTS, SRC, Pane, write_windows_executable
 from portula import coord
 from portula.config import load_config
 from portula.store import BatonStore
@@ -207,6 +207,7 @@ def test_a_damaged_store_leaves_the_session_alone_and_does_not_fail(repo: Path, 
 
 
 @pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.skipif(sys.platform == "win32", reason="holds the lock from a POSIX flock subprocess")
 def test_a_busy_store_leaves_the_session_alone_and_returns_quickly(repo: Path, pane: Pane, host: str) -> None:
     env = start_baton(repo, host=host)
     lock = store_for(repo).roots.state_root / "store.lock"
@@ -249,20 +250,32 @@ def stub_hosts(tmp_path: Path) -> SimpleNamespace:
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir()
     for host in HOSTS:
-        (bin_dir / host).write_text(_RESUMING_HOST, encoding="utf-8")
-        (bin_dir / host).chmod(0o755)
-    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC),
+        script = bin_dir / host
+        script.write_text(_RESUMING_HOST, encoding="utf-8")
+        if sys.platform == "win32":
+            write_windows_executable(script)
+        else:
+            script.chmod(0o755)
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
            "STUB_LOG": str(tmp_path / "launches.jsonl")}
+    if sys.platform != "win32":
+        env["PYTHONPATH"] = str(SRC)
     return SimpleNamespace(env=env, log=tmp_path / "launches.jsonl")
 
 
 def run_loop(repo: Path, world: SimpleNamespace, *, steps: tuple = (), gone: tuple = (), fail: bool = False) -> subprocess.CompletedProcess:
     """Run one pane loop (portula _coord-run) in a real process, and wait for it."""
     env = {**os.environ, **world.env, "STUB_GONE": json.dumps(list(gone)), "STUB_FAIL": "1" if fail else "0"}
+    python = [sys.executable]
+    encoding = None
+    if sys.platform == "win32":
+        # Isolated mode ignores PYTHONUTF8, so set UTF-8 for the two ends of the pipe.
+        python.extend(("-I", "-X", "utf8"))
+        encoding = "utf-8"
     proc = subprocess.run(
-        [sys.executable, "-m", "portula", "_coord-run", "--name", "ops"],
+        [*python, "-m", "portula", "_coord-run", "--name", "ops"],
         cwd=repo, env=env, input=json.dumps({"steps": list(steps)}),
-        capture_output=True, text=True, timeout=120, check=False,
+        capture_output=True, text=True, encoding=encoding, timeout=120, check=False,
     )
     assert proc.returncode == 0, proc.stderr
     return proc
@@ -318,8 +331,12 @@ def host_bin(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for host in HOSTS:
-        (bin_dir / host).write_text("#!/bin/sh\n", encoding="utf-8")
-        (bin_dir / host).chmod(0o755)
+        script = bin_dir / host
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        if sys.platform == "win32":
+            script.with_suffix(".exe").touch()  # fake_run handles every launch
+        else:
+            script.chmod(0o755)
     return bin_dir
 
 
@@ -342,7 +359,7 @@ def loop_with_outcomes(
     real_run = subprocess.run
 
     def fake_run(argv: list[str], **kwargs: object) -> Any:
-        if os.path.basename(argv[0]) not in HOSTS:
+        if (Path(argv[0]).stem if sys.platform == "win32" else Path(argv[0]).name) not in HOSTS:
             return real_run(argv, **kwargs)  # git, and anything else the loop runs
         if list(argv[1:]) == ["--help"]:
             return SimpleNamespace(returncode=0, stdout="  --no-daemon  Run without the background server\n")

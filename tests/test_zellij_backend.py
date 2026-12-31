@@ -233,12 +233,21 @@ def zellij(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Zellij:
         "ZELLIJ": "0", "ZELLIJ_SESSION_NAME": "someone-elses", "ZELLIJ_PANE_ID": "7",
         "ZELLIJ_SOCKET_DIR": "/elsewhere", "ZELLIJ_CONFIG_DIR": "/their/config",
     }
+    if sys.platform == "win32":
+        env.update({key: os.environ[key] for key in ("APPDATA", "LOCALAPPDATA", "SYSTEMROOT")})
     # Every coordinator and CLI path in this test now runs as it does on native Windows.
     monkeypatch.setattr(mux, "ZELLIJ_BACKEND", backend)
     monkeypatch.setattr(mux, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(coord, "select_mux_backend", lambda platform=None: backend)
     monkeypatch.setattr(tui, "select_mux_backend", lambda platform=None: backend)
     return Zellij(fake, backend, tmp_path / "state", env)
+
+
+@pytest.fixture(autouse=True)
+def windows_mux(request: pytest.FixtureRequest) -> None:
+    """Use the fake native multiplexer in CLI tests that only need a live baton."""
+    if sys.platform == "win32":
+        request.getfixturevalue("zellij")
 
 
 def cli(zellij: Zellij, *argv: str, cwd: Path, stdin: str = "") -> tuple[int, str, str]:
@@ -259,7 +268,8 @@ def test_native_windows_selects_zellij_and_every_other_platform_tmux() -> None:
     assert isinstance(select_mux_backend("win32"), ZellijBackend)
     for platform in ("linux", "darwin", "cygwin", "msys"):
         assert isinstance(select_mux_backend(platform), TmuxBackend)
-    assert isinstance(select_mux_backend(), TmuxBackend)  # these tests run on POSIX
+    expected = ZellijBackend if sys.platform == "win32" else TmuxBackend
+    assert isinstance(select_mux_backend(), expected)
     backend: MuxBackend[ZellijTarget] = ZellijBackend()
     assert (backend.name, TmuxBackend().name) == ("zellij", "tmux")
     assert TmuxBackend.list is TmuxBackend.list_states
@@ -268,8 +278,9 @@ def test_native_windows_selects_zellij_and_every_other_platform_tmux() -> None:
 def test_windows_never_falls_back_to_a_tmux_or_a_script_on_path(tmp_path: Path) -> None:
     """A real PATH lookup: tmux, a .cmd shim, and a POSIX script are not ``zellij.exe``."""
     bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
     for name in ("tmux", "zellij", "zellij.cmd"):
-        write_executable(bin_dir / name, "")
+        (bin_dir / name).write_text("#!/bin/sh\n", encoding="ascii")
     backend = ZellijBackend(platform="win32", runner=FakeZellij())
     with pytest.raises(PortulaError, match=r"coord: zellij\.exe >= 0\.44\.0 is required but was not found on PATH"):
         backend.resolve_target(
@@ -358,7 +369,12 @@ def test_the_start_command_gets_no_pipes_and_returns_while_its_server_lives(tmp_
     assert elapsed < 20
     assert proc.returncode == 3 and proc.stdout == ""
     assert "to stdout" in proc.stderr and "server said no" in proc.stderr
-    assert list(output_dir.iterdir()) == []  # the output file is removed
+    if sys.platform == "win32":
+        # Windows can keep the file while the background server holds the handle.
+        # Its eventual removal by ZellijBackend.stop() has its own test below.
+        assert all(path.match(".start.*.log") for path in output_dir.iterdir())
+    else:
+        assert list(output_dir.iterdir()) == []
 
 
 def test_the_start_command_is_given_the_null_device_and_one_file(
@@ -437,9 +453,9 @@ def test_windows_never_runs_a_host_or_agr_from_the_repository(tmp_path: Path, mo
         )
     assert not (tmp_path / "state").exists()
 
-    # POSIX keeps its own lookup, which never searched the current folder.
-    assert process.find_executable("claude.cmd", path=str(tmp_path / "none"), platform="linux") is None
-    assert process.find_executable("sh", path=os.environ["PATH"]) == __import__("shutil").which("sh")
+    if sys.platform != "win32":
+        assert process.find_executable("claude.cmd", path=str(tmp_path / "none"), platform="linux") is None
+        assert process.find_executable("sh", path=os.environ["PATH"]) == __import__("shutil").which("sh")
 
 
 # ---------------------------------------------------------------------------
@@ -507,7 +523,7 @@ def test_layout_runs_the_coordinator_under_a_tab_bar_with_windows_paths_escaped(
     assert 'plugin location="zellij:tab-bar"' in layout
     assert (
         f'pane command="C:\\\\Python\\\\python.exe" name="portula-coord:{target.session}" '
-        'cwd="/work dir" focus=true close_on_exit=true {'
+        + f'cwd={mux._kdl(str(Path("/work dir")))} focus=true close_on_exit=true {{'
     ) in layout
     assert 'args "-m" "portula" "say \\"hi\\"" "C:\\\\Users\\\\A B\\\\repo"' in layout
     assert "floating" not in layout
@@ -833,6 +849,7 @@ def test_a_prompt_or_path_that_names_the_org_pane_leaves_a_healthy_session_alive
     assert zellij.fake.commands("kill-session") == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the literal colon in this repository name is invalid on Windows")
 def test_coord_starts_in_a_repository_whose_path_names_the_org_pane(zellij: Zellij, tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "_org-pane" / "portula-org:repo")
     prompt = f"portula-org:{zellij.target().session} _org-pane"
@@ -1192,6 +1209,7 @@ def test_the_session_start_lock_is_an_exclusive_lockfileex_on_windows(tmp_path: 
             raise AssertionError("a junction was locked")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX tmux backend or its flock lock")
 def test_the_session_start_lock_stays_flock_on_posix(tmp_path: Path) -> None:
     with coord._session_start_lock(tmp_path, "ops"):
         with pytest.raises(PortulaError, match="timed out after 0.1s waiting for the session-start lock"):
@@ -1345,6 +1363,7 @@ async def test_the_batons_table_shows_zellij_sessions(zellij: Zellij, tmp_path: 
         assert test_tui.column(app, "batons", "ZELLIJ") == ["—", "—", "—"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX tmux backend or its flock lock")
 def test_posix_views_and_results_keep_their_tmux_names() -> None:
     assert [label for label, _, _ in tui._baton_columns()][6] == "TMUX"
     assert tui._baton_columns() is tui._BATON_COLUMNS

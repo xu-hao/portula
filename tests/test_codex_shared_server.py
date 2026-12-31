@@ -151,6 +151,8 @@ class Codex:
 
 @pytest.fixture
 def codex(tmp_path: Path) -> Iterator[Codex]:
+    if sys.platform == "win32":
+        pytest.skip("requires the POSIX tmux fixture and the stand-in's Unix-socket server")
     stand_in = Codex(tmp_path / "codex-bin", init_git_repo(tmp_path / "repo"))
     try:
         yield stand_in
@@ -257,6 +259,7 @@ def test_a_codex_that_cannot_be_asked_is_not_launched_and_keeps_the_prompt(codex
     ("case", "expected"),
     [("system", "outside"), ("container", "outside"), ("sandbox", "unknown"), ("unreadable", "unknown")],
 )
+@pytest.mark.skipif(os.name == "nt", reason="requires Linux /proc and its PID namespace")
 def test_no_pane_above_is_certain_only_if_nothing_is_hidden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: str
 ) -> None:

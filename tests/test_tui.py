@@ -581,6 +581,7 @@ sys.exit(1)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", SIZES)
+@pytest.mark.skipif(os.name == "nt", reason="expects tmux session states from a POSIX script")
 async def test_batons_view_lists_every_baton_with_its_tmux_session_and_handoffs(
     store: BatonStore, repo: Path, fake_tmux_bin: Path, size: tuple[int, int]  # noqa: F811
 ) -> None:

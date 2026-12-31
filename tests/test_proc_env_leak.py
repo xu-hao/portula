@@ -10,6 +10,8 @@ import subprocess
 
 import pytest
 
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="exercises Linux /proc lineage and process metadata")
+
 from coordinator_pane import Pane
 from portula import hooks, process
 from portula.cli import main as cli_main

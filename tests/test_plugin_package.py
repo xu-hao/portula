@@ -13,6 +13,8 @@ from markdown_it import MarkdownIt
 import pytest
 import yaml
 
+from coordinator_pane import write_windows_executable
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = {"coordinator-handoff", "portfolio-coordinator"}
@@ -158,7 +160,11 @@ def test_markdown_link_check_observes_missing_files_and_ignores_code(tmp_path):
 
 def test_contributor_symlink_resolves_to_canonical_instructions():
     link = ROOT / "CLAUDE.md"
-    assert link.is_symlink()
+    if not link.is_symlink():
+        assert verifier_module().links_are_plain_files()
+        assert link.read_bytes() == b"AGENTS.md"
+        assert (ROOT / "AGENTS.md").is_file()
+        return
     assert link.readlink() == Path("AGENTS.md")
     assert link.resolve() == ROOT / "AGENTS.md"
     assert link.read_bytes() == (ROOT / "AGENTS.md").read_bytes()
@@ -232,7 +238,10 @@ def native_check(tmp_path):
     for host in ("claude", "agy"):
         binary = binaries / host
         binary.write_text(FAKE_CLIENT)
-        binary.chmod(0o755)
+        if sys.platform == "win32":
+            write_windows_executable(binary)
+        else:
+            binary.chmod(0o755)
     log = tmp_path / "native-calls.jsonl"
 
     def run(case, *, without=(), plain_instructions=False):
@@ -453,7 +462,8 @@ def write_sdist(sdist, version, missing=None, modes=None, links=None):
                      and "__pycache__" not in p.parts and "_build" not in p.parts)
 
     def set_mode(member):
-        default = 0o755 if member.issym() or member.name == f"{prefix}/scripts/check" else 0o644
+        executable = sys.platform != "win32" and (member.issym() or member.name == f"{prefix}/scripts/check")
+        default = 0o755 if executable else 0o644
         member.mode = modes.pop(member.name, default)
         if member.name in links:
             member.type = tarfile.SYMTYPE
@@ -508,7 +518,7 @@ def test_wheel_verifier_rejects_any_missing_package_file(tmp_path, verifier, mis
     ("/README.md", 0o600, "0644"),
     ("", 0o700, "0755"),
     ("", 0o704, "0755"),
-    ("/scripts/check", 0o644, "0755"),
+    ("/scripts/check", 0o755, "0644") if sys.platform == "win32" else ("/scripts/check", 0o644, "0755"),
     ("/src/portula/config.py", 0o2644, "0644"),
     ("/tests/stray.pyc", 0o644, "untracked"),
 ])
@@ -521,13 +531,19 @@ def test_sdist_member_contract(tmp_path, verifier, suffix, mode, expected):
         verifier.check_sdist(sdist, version)
 
 
-@pytest.mark.parametrize(("path", "expected"), [("CLAUDE.md", "AGENTS.md"), ("README.md", "regular file")])
-def test_sdist_rejects_unexpected_symlink(tmp_path, verifier, path, expected):
+@pytest.mark.parametrize("path", ["CLAUDE.md", "README.md"])
+def test_sdist_rejects_unexpected_symlink(tmp_path, verifier, path):
+    expected = "regular file"
+    if path == "CLAUDE.md" and (ROOT / path).is_symlink():
+        expected = "symlink to 'AGENTS.md'"
     version = verifier.read_checkout_version()
     name = f"portula-{version}/{path}"
     sdist = tmp_path / "test.tar.gz"
     write_sdist(sdist, version, links={name: "LICENSE"})
-    with pytest.raises(AssertionError, match=rf"{re.escape(name)}.*{expected}"):
+    with pytest.raises(
+        AssertionError,
+        match=rf"{re.escape(name)} \(\d{{4}} symlink to 'LICENSE', expected \d{{4}} {re.escape(expected)}\)",
+    ):
         verifier.check_sdist(sdist, version)
 
 
@@ -553,6 +569,7 @@ def test_sdist_verifier_rejects_any_missing_package_file(tmp_path, missing, veri
 
 
 @pytest.mark.skipif(not (ROOT / ".git").exists(), reason="requires the committed source checkout")
+@pytest.mark.skipif(os.name == "nt", reason="checks POSIX umask and executable modes")
 def test_committed_build_under_private_umask(tmp_path):
     import stat
     import tarfile
@@ -614,6 +631,12 @@ def test_sdist_of_a_checkout_without_symlinks(tmp_path, plain_link_checkout, cha
     version = verifier.read_checkout_version(clone)
     sdist, = (clone / "dist").glob("*.tar.gz")
     if change == "none":
+        import tarfile
+
+        with tarfile.open(sdist) as archive:
+            member = archive.getmember(f"portula-{version}/CLAUDE.md")
+            assert member.isreg()
+            assert archive.extractfile(member).read() == b"AGENTS.md"
         verifier.check_sdist(sdist, version)
     else:
         with pytest.raises(AssertionError, match="CLAUDE.md"):
@@ -657,10 +680,11 @@ def test_verifier_isolates_the_installed_command_from_the_real_user(tmp_path, mo
     # PureWindowsPath.is_absolute needs a drive, so the Windows branch gets one.
     monkeypatch.setattr(win32, "is_windows", lambda: platform == "win32")
     if platform == "win32":
-        drive = {**env, **{name: "C:" + env[name].replace("/", "\\") for name in ("LOCALAPPDATA", "APPDATA")}}
-        wanted_state = "C:" + str(state_root).replace("/", "\\")
+        prefix = "" if sys.platform == "win32" else "C:"
+        drive = {**env, **{name: prefix + env[name].replace("/", "\\") for name in ("LOCALAPPDATA", "APPDATA")}}
+        wanted_state = prefix + str(state_root).replace("/", "\\")
         assert str(user_directory(drive, "XDG_STATE_HOME", ".local/state")) == wanted_state
-        assert str(user_config_path(drive)).startswith("C:" + str(tmp_path).replace("/", "\\"))
+        assert str(user_config_path(drive)).startswith(prefix + str(tmp_path).replace("/", "\\"))
     else:
         assert user_directory(env, "XDG_STATE_HOME", ".local/state") == state_root
         assert user_config_path(env).is_relative_to(tmp_path)
@@ -756,6 +780,7 @@ def test_source_root_has_no_symlink_component():
     assert list(symlinked_tmpdir.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX shell gate")
 def test_check_executes_every_required_stage(tmp_path):
     python = tmp_path / "python"
     python.write_text(f"#!{sys.executable}\nimport json, os, sys\nwith open(os.environ['CHECK_CALLS'], 'a') as log:\n    log.write(json.dumps(sys.argv[1:]) + '\\n')\n")
