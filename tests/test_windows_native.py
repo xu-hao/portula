@@ -118,9 +118,9 @@ def real_local_appdata() -> str:
     return win32._Native().known_folder("LOCALAPPDATA")
 
 
-def cli(native: dict, *argv: str, check: bool = True) -> subprocess.CompletedProcess:
+def cli(native: dict, *argv: str, check: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess:
     result = subprocess.run(
-        [str(CLI), *argv], env=native["env"], cwd=native["repo"],
+        [str(CLI), *argv], env=native["env"], cwd=cwd or native["repo"],
         capture_output=True, encoding="utf-8", errors="replace", timeout=75,
     )
     # Do not dump full CLI invocations or output from an environment snapshot.
@@ -354,8 +354,10 @@ def test_batch_host_refuses_the_prompt_before_state_changes(native: dict) -> Non
 
 
 def test_repository_local_git_is_never_executed(native: dict) -> None:
-    standin(native["repo"], "git")
-    result = cli(native, "status", "--json", check=False)
+    # Without Git, status falls back to its working directory.
+    start = native["repo"] / "nested"
+    standin(start, "git")
+    result = cli(native, "status", "--json", cwd=start, check=False)
     if (native["out"] / "unexpected-git").exists():
         raise KnownWindowsFailure("the repository-local git.exe wrote its sentinel")
     assert result.returncode == 0, result.stderr

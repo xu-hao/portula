@@ -390,15 +390,17 @@ the restrictions on ACL grants.
 
 ## Limits
 
-The Windows workflow verified Git lookup and launch with a repository-local
-`git.exe` sentinel, a batch quota sentinel, and a private profile folder with
-its ACL on the runner. Native `cmd.exe` behavior with npm installer shims, real
-hosts, additional profile layouts, substituted drives, and junctions on a real
-Windows volume remain unverified. macOS was not run for this change.
+On Windows, the installed CLI reports the repository root when started in a
+child folder containing a sentinel `git.exe`. The sentinel stays unused.
+A batch `agr.cmd` obtains a quota snapshot from a helper on `PATH` while a
+repository-local helper stays unused. This case uses private scratch under a
+disposable profile folder with the runner's ACL. A separate case refuses
+`claude.cmd` before creating state. Another places `agr.cmd` in a path
+containing `&` and checks that refresh reports `agr_refused`.
+Real hosts, npm installer shims finding Node, additional profile layouts,
+substituted drives and junctions in the scratch path still need native coverage.
+macOS was not run for this change.
 
-The batch file rule was derived from how Windows starts batch files. The Windows
-workflow exercised the repository-local batch program sentinel and private
-scratch launch; other cases inject lookup and record what would have been started.
 Only the file name is judged, so a
 native `.exe` that itself starts a batch file with its arguments (as some shim
 generators produce) is not detected, and nothing bounds that case. A handoff judges the
@@ -408,9 +410,7 @@ the outgoing host has already left or been ended by the pane, as after [any
 handoff](baton-protocol.md#ending-the-host-whose-baton-has-left). On Windows it does not restore the console mode of a host it
 ended, so that error can be hard to read, and `Enter` may not close the pane (not verified). Only a
 handoff to `codex` with `--pre-create` checks that the host is installed; for the others
-a missing one is reported in the pane. The Linux tests inject process launches. Native Git
-startup, quota batch execution in `cmd.exe`, and npm `agr.cmd` finding Node on `PATH` still
-need a run on real Windows.
+a missing one is reported in the pane. Linux tests also exercise injected process launches.
 
 The Zellij backend has been exercised through an injected command runner
 (`tests/test_zellij_backend.py`) and tested on Linux builds of Zellij 0.44.0, 0.45.1,
@@ -442,9 +442,9 @@ baton has a newer active generation, the loop skips the kill to protect a
 replacement. An external Zellij client can still replace a session without
 taking portula's lock. The check for an omitted session assumes Zellij's
 contract-version-1 discovery path. Windows pipe naming and wait results were
-tested through injected Win32 calls on Linux. Native Windows and macOS were
-not run. Concurrent Windows start/stop locking, actual PowerShell attachment,
-and the Windows socket limit remain unverified. The printed PowerShell attach line leaves
+tested through injected Win32 calls on Linux. On Windows, host-exit cleanup waits for the replacement start lock to be released
+before stopping the session. Other start/stop interleavings, PowerShell attachment
+and the Windows socket limit remain unverified. macOS was not run. The printed PowerShell attach line leaves
 `ZELLIJ_SOCKET_DIR` set, and the inherited Zellij variables cleared, in the shell
 that runs it.
 

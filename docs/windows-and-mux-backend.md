@@ -244,10 +244,9 @@ supported 0.46 releases the coordinator records the name Zellij passed into its
 pane, normally a 12-digit hexadecimal ID. A missing identity, remaining marker,
 live request or reply pipe, or inconclusive pipe check keeps the launch record.
 On Linux the preflight measures the version-specific socket path.
-Native Windows and macOS were not run. The Windows pipe names and wait results
-were exercised through injected Win32 calls on Linux. Concurrent Windows
-start/stop locking, actual PowerShell attachment and the Windows socket limit
-remain unverified. Each command, including the listing
+Windows pipe names and wait results were exercised through injected Win32 calls on Linux. On Windows, host-exit cleanup waits for the replacement start lock to be released
+before stopping the session. Other start/stop interleavings, PowerShell attachment
+and the Windows socket limit remain unverified. macOS was not run. Each command, including the listing
 after deletion of a saved session, can take up to 30 seconds. If the kill ends the
 loop in its own pane, a later stop can confirm absence and clean up. See the
 [Zellij backend lifecycle](mux-backend.md#lifecycle).
