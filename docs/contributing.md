@@ -43,7 +43,7 @@ the Git index (omitted from overflow source layers).
 
 The gate runs `python -m pytest -q`, `python -m build`, `python scripts/verify-wheel.py`,
 `python scripts/check-plugins.py`, and
-`python -m sphinx -W --keep-going -b html docs docs/_build/html`. Tests drive the
+`python -m sphinx -E -W --keep-going -b html docs docs/_build/html`. Tests drive the
 `portula` CLI with stub hosts, a stub quota command, and a private tmux server per
 test, and stop everything they start. `tests/conftest.py` gives each test its own `HOME`
 and `XDG_*` folders and fails a test that touches the real ones or runs a real host. Run the release check from the Git checkout used to build both archives.
