@@ -9,6 +9,11 @@ fi
 "$python_cmd" -m pytest -q
 "$python_cmd" -m build
 "$python_cmd" scripts/verify-wheel.py
-"$python_cmd" scripts/check-plugins.py
+"$python_cmd" scripts/check-plugins.py "$@"
+docs_output=docs/_build/html
+if [[ ! -w docs ]]; then
+    docs_output=$(mktemp -d "${TMPDIR:-/tmp}/portula-docs.XXXXXXXX")
+    trap 'rm -rf -- "$docs_output"' EXIT
+fi
 # Re-read every page so cached warnings cannot disappear on a repeated check.
-"$python_cmd" -m sphinx -E -W --keep-going -b html docs docs/_build/html
+"$python_cmd" -m sphinx -E -W --keep-going -b html docs "$docs_output"

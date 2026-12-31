@@ -50,4 +50,5 @@ def test_check_requires_host_validators_when_requested(tmp_path: Path, missing: 
         env={**os.environ, "PATH": str(bin_dir)}, capture_output=True, text=True, check=False,
     )
     assert result.returncode != 0
-    assert f"'{missing}'" in result.stderr
+    named = "claude, agy" if missing == "claude" else "agy"
+    assert f"Missing required host plugin validators on PATH: {named}\n" in result.stderr
