@@ -407,8 +407,6 @@ def live_sessions(native: dict) -> set[str]:
     return {line.split()[0] for line in listing.stdout.splitlines() if line.strip()}
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #85: host-exit stop ignored the start lock")
 def test_host_exit_holds_the_same_start_lock_as_a_replacement(native: dict) -> None:
     session = mux.zellij_session_name(native["state"], NAME)
     try:
@@ -427,8 +425,6 @@ def test_host_exit_holds_the_same_start_lock_as_a_replacement(native: dict) -> N
         zellij(native, "delete-session", "--force", session)
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #85: stop removed the launch record after a failed listing")
 def test_failed_stop_listing_leaves_the_live_session_launch_record(native: dict) -> None:
     session = mux.zellij_session_name(native["state"], NAME)
     kill_requested = False
