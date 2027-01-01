@@ -35,6 +35,11 @@ class Scenario:
         project = scope
         while self.parents[project] is not None:
             project = self.parents[project]
+        if role in ("project-coordinator", "epic-coordinator", "leaf-worker", "reviewer"):
+            identity.setdefault("host", "claude")
+            identity.setdefault("session_id", f"session-{node}")
+            if role in ("leaf-worker", "reviewer"):
+                identity.setdefault("agent_id", f"agent-{node}")
         register(self.folder, self.state, node, role, parent=parent, project=project, **identity)
 
     def dispatch(self, ticket, parent):
@@ -274,6 +279,56 @@ def test_c6_resume_keeps_claude_agent_identity_for_in_flight_worker(tmp_path):
     print("C6 worker identity", err.strip() or out.strip())
     assert code == 1, (code, out, err)
     assert "WT: lost in-flight leaf-worker" in err
+
+
+def test_c6_resume_keeps_project_coordinator_identity(tmp_path):
+    s = Scenario(tmp_path)
+    s.unit("T", "ticket", "P")
+    s.dispatch("T", "PC")
+    s.remember()
+
+    s.move("PC", "--status", "done")
+    s.add("PC2", "project-coordinator", "P", s.portfolio)
+    s.move("WT", "--parent", "PC2")
+
+    code, out, err = s.check()
+    print("C6 project coordinator identity", err.strip() or out.strip())
+    assert code == 1, (code, out, err)
+    assert "P: in-flight project coordinator changed from PC to PC2" in err
+
+
+def test_c6_resume_fails_closed_for_worker_missing_checkpoint_agent_id(tmp_path):
+    s = Scenario(tmp_path)
+    s.unit("T", "ticket", "P")
+    s.add("WT", "leaf-worker", "T", "PC", host="claude", session_id="worker-root", agent_id=None)
+    s.add("RT", "reviewer", "T", "WT")
+    s.remember()
+
+    s.add("WT", "leaf-worker", "T", "PC", host="claude", session_id="worker-root", agent_id="worker-a")
+
+    code, out, err = s.check()
+    print("C6 missing checkpoint worker identity", err.strip() or out.strip())
+    assert code == 1, (code, out, err)
+    assert "WT: in-flight leaf-worker identity indeterminate: checkpoint missing agent_id" in err
+
+
+@pytest.mark.parametrize("missing_field", ["host", "session_id"])
+def test_c6_resume_fails_closed_for_coordinator_missing_checkpoint_identity(tmp_path, missing_field):
+    s = Scenario(tmp_path)
+    s.unit("T", "ticket", "P")
+    s.dispatch("T", "PC")
+    s.remember()
+
+    s.add("PC", "project-coordinator", "P", s.portfolio, host="claude", session_id="project-root")
+    events = s.events()
+    for event in events["events"]:
+        if event["node_id"] == "PC" and event["seq"] <= s.checkpoint:
+            event[missing_field] = None
+
+    code, out, err = s.check(events)
+    print("C6 missing checkpoint coordinator identity", err.strip() or out.strip())
+    assert code == 1, (code, out, err)
+    assert f"P: in-flight project coordinator identity indeterminate: checkpoint missing {missing_field}" in err
 
 
 @pytest.mark.parametrize(("step", "expected", "owner"), [

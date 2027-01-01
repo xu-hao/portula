@@ -1235,9 +1235,13 @@ def test_passive_env_leak_cycle_failure_rolls_back_session_and_succeeds_on_retry
     assert (unchanged["parent_node_id"], unchanged["label"]) == (None, "existing label")
     assert not env_file.exists()
 
-    # Break the cycle by moving claude:mid under baton:portfolio, then retry session-start.
+    # Break the cycle by moving claude:mid under a different project coordinator.
+    store.upsert_org_node(
+        node_id="proj:repair", role="project-coordinator", parent_node_id="baton:portfolio",
+        now="2026-12-29T09:31:00Z",
+    )
     code, _, err = run_cli(
-        ["org", "update", "claude:mid", "--parent", "baton:portfolio"],
+        ["org", "update", "claude:mid", "--parent", "proj:repair"],
         cwd=repo,
     )
     assert (code, err) == (0, "")

@@ -4,18 +4,24 @@
 
 ### Changed
 
-- Require portfolio work to pass through its project coordinator, and reject direct
-  registration or re-parenting of a leaf-worker or reviewer under any active or
-  waiting portfolio, including custom IDs. The native launch workflow registers
-  the Claude or Antigravity project by host identity and verifies its row before dispatch.
-  Replace the old proportional epic rule with immediate-child ownership that preserves
-  tracker ancestry and in-flight coordinator and worker identities; add the work-tree
-  report and CLI checks for the nested counts and counterexamples.
-  `portula org check-ownership` compares tracker ancestry with an org event export and identifies
-  incorrect dispatch, changed ancestry, coordinator substitution, host/session/agent
-  identity changes, and lost or relaunched work during a handoff. The portfolio docs
-  now scope launches by role and require the resolved route plan. Not run on Windows
-  (#132).
+- Require portfolio work to pass through its project coordinator, and reject every
+  other role under an active or waiting portfolio on registration, re-parenting or
+  role change, including custom portfolio IDs. Keep the same project coordinator
+  across each live project's checkpoint and fail closed when an in-flight coordinator
+  or worker lacks the identity needed to prove continuity. Older incomplete
+  checkpoints now report indeterminate continuity; operators must confirm and record
+  the existing identity before establishing a fresh checkpoint. The native launch
+  workflow registers Claude or Antigravity projects by host identity and verifies
+  their rows before dispatch. The immediate-child rule preserves tracker ancestry
+  and in-flight coordinator and worker identities; the work-tree report covers its
+  nested counts, controls and counterexamples. The checker compares tracker ancestry
+  with an org event export and identifies incorrect dispatch, changed ancestry,
+  coordinator substitution, unknown or changed host/session/agent identity, and lost
+  or relaunched work. The portfolio skill also requires a resolved route plan. At
+  reviewed head `1ee66bd2`, Windows run 53093292184 passed native and suite jobs on
+  Python 3.11 and 3.15; both then-existing identity regressions passed in both suite
+  jobs. macOS was not run. The current round's additional tests were not run on
+  Windows or macOS (#132).
 
 - Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
   when that is worth more) instead of portula's own percentages. The active host is left when

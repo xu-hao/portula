@@ -112,9 +112,9 @@ def done(cwd: Path, state_dir: Path, node_id: str, *options: str) -> dict[str, o
 @pytest.mark.parametrize(
     ("portfolio", "status"), [("baton:portfolio", "active"), ("pf:other", "active"), ("pf:other", "waiting")],
 )
-@pytest.mark.parametrize("role", ["leaf-worker", "reviewer"])
-@pytest.mark.parametrize("operation", ["register", "reparent"])
-def test_active_portfolio_does_not_register_leaf_or_reviewer_as_child(
+@pytest.mark.parametrize("role", ["portfolio-coordinator", "epic-coordinator", "leaf-worker", "reviewer"])
+@pytest.mark.parametrize("operation", ["register", "reparent", "role-change"])
+def test_active_portfolio_only_registers_project_coordinators_as_children(
     tmp_path: Path, portfolio: str, status: str, role: str, operation: str
 ) -> None:
     state_dir = tmp_path / "state"
@@ -129,6 +129,10 @@ def test_active_portfolio_does_not_register_leaf_or_reviewer_as_child(
     if operation == "register":
         argv = ["org", "register", "--id", node_id, "--role", role,
                 "--parent", portfolio, "--project", "release-24", "--json"]
+    elif operation == "role-change":
+        node_id = "project:release-24"
+        register(tmp_path, state_dir, node_id, "project-coordinator", parent=portfolio)
+        argv = ["org", "update", node_id, "--role", role, "--json"]
     else:
         register(tmp_path, state_dir, "project:release-24", "project-coordinator", parent=portfolio)
         register(tmp_path, state_dir, node_id, role, parent="project:release-24")
@@ -147,6 +151,9 @@ def test_active_portfolio_does_not_register_leaf_or_reviewer_as_child(
     assert isinstance(events, list)
     if operation == "register":
         assert all(event.get("node_id") != node_id for event in events)
+    elif operation == "role-change":
+        row_events = [event for event in events if event.get("node_id") == node_id]
+        assert row_events and row_events[-1]["to_role"] == "project-coordinator"
 
 
 def test_standalone_project_coordinator_keeps_direct_leaf_routing(tmp_path: Path) -> None:
@@ -214,6 +221,26 @@ def test_portfolio_launch_instructions_require_a_resolved_plan() -> None:
         assert "without agroute it is the host's headless cli" not in text
         assert "without agroute, the host's headless cli" not in text
         assert re.search(r"\bdetach\s+(?:claude|codex|agy)\b", text) is None
+
+
+def test_portfolio_skill_body_fits_antigravity_load_limit() -> None:
+    skill = (_ROOT / "skills" / "portfolio-coordinator" / "SKILL.md").read_text(encoding="utf-8")
+    lines = skill.splitlines(keepends=True)
+    assert lines and lines[0].strip() == "---", "portfolio skill must start with YAML frontmatter"
+    end = next((index for index in range(1, len(lines)) if lines[index].strip() == "---"), None)
+    assert end is not None, "portfolio skill frontmatter must close"
+    body_bytes = len("".join(lines[end + 1:]).encode("utf-8"))
+    assert body_bytes <= 24_000, f"portfolio skill body is {body_bytes} bytes; Antigravity limit is 24000"
+
+
+def test_work_tree_report_records_reviewed_windows_coverage() -> None:
+    report = _REPORT.read_text(encoding="utf-8")
+    assert "Windows run 53093292184 at reviewed head `1ee66bd2` passed" in report
+    assert "`test_c6_resume_keeps_epic_coordinator_identity`" in report
+    assert "`test_c6_resume_keeps_claude_agent_identity_for_in_flight_worker`" in report
+    assert "Python 3.11 and 3.15 suite jobs" in report
+    assert "macOS was not run" in report
+    assert "The new identity-continuity regressions were not run on" not in report
 
 
 def test_diagram_checker_accepts_shipped_report_and_rejects_structural_errors(tmp_path: Path) -> None:

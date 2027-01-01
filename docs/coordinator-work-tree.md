@@ -223,23 +223,33 @@ sessions yet. For a handoff, save the tracker parent map, org-to-tracker binding
 `head_seq` before the move. Supply them as `previous_parents`, `previous_bindings` and `checkpoint`
 alongside the current tracker. At N2, the checker compares the pre-move WS1,
 WS2 and WS3 identities with the final rows and checks for replacement forks
-during the move. For every currently dedicated epic with a live coordinator at
-the checkpoint, it also requires that same coordinator row to remain live and
-compares any recorded host, session ID and agent ID. In-flight workers and
-reviewers keep their fiber ID, role and recorded host, session ID and agent ID;
-Claude's agent ID distinguishes subagents sharing one root session. A transfer
+during the move. Every project coordinator live at the checkpoint must remain
+the same row for its project; a project does not short-circuit its coordinator.
+For every currently dedicated epic with a live coordinator at the checkpoint,
+the checker also requires that same coordinator row to remain live. In-flight
+coordinators require a recorded host and session ID. In-flight workers and
+reviewers keep their fiber ID, role, host and session ID; a Claude worker or
+reviewer also requires an agent ID because Claude subagents can share one root
+session. If a required field is missing at the checkpoint, the checker reports
+identity as indeterminate and fails closed. A transfer
 blocked by quota keeps the original worker under its live coordinator. Its row
 label records `transfer pending to S (quota exhausted)`,
 where S is the destination tracker scope. Use `(routing unavailable)` for a route
 failure. The verdict lists each pending worker and destination.
 
-The checker trusts the supplied tracker identities, bindings and checkpoint. A
-missing historical snapshot or missing host-specific field limits what it can
-establish about earlier ancestry and dispatch; it cannot reconstruct an absent
-agent ID. It checks the exported state at the chosen boundary. It cannot certify
-a tracker's accuracy, inspect a running host or launch a replacement. A scope
-that no longer requires an epic coordinator can still short-circuit to its parent
-coordinator.
+The checker trusts the supplied tracker identities, bindings and checkpoint. It
+cannot reconstruct an identity omitted from an older checkpoint. Such a
+checkpoint remains readable, but an in-flight coordinator with no host or
+session ID, or an in-flight Claude worker or reviewer with no agent ID, now
+returns an indeterminate error. To resume, inspect the complete org event export
+and confirm the still-running identity with its host; reconcile the same org row
+with its known host, session ID and, for Claude workers or reviewers, agent ID;
+then save a fresh tracker checkpoint at that event's `head_seq`. Keep the
+existing node binding and do not treat moving the checkpoint alone as evidence.
+If the old identity cannot be confirmed, stop and resolve the ambiguous owner
+before resuming. The checker cannot certify a tracker's accuracy, inspect a
+running host or launch a replacement. A scope that no longer requires an epic
+coordinator can still short-circuit to its parent coordinator.
 A tracker outage, unavailable route or exhausted quota requires the coordinator
 to stop and show the owner the error.
 
@@ -252,7 +262,11 @@ count row with a particular export, run
 with the N2 snapshots. The ten rows are checked against their corresponding
 exports in the test suite.
 
-Windows native and suite jobs passed on Python 3.11 and 3.15 with Zellij 0.46.2
-at the reviewed revision. The new identity-continuity regressions were not run on
+Windows run 53093292184 at reviewed head `1ee66bd2` passed native and suite jobs
+on Python 3.11 and 3.15 with Zellij 0.46.2. Both
+`test_c6_resume_keeps_epic_coordinator_identity` and
+`test_c6_resume_keeps_claude_agent_identity_for_in_flight_worker` passed in the
+Python 3.11 and 3.15 suite jobs. macOS was not run. The current round's new
+project-coordinator continuity and indeterminate-identity tests were not run on
 Windows or macOS. Coverage excludes visual browser rendering of the Mermaid
-diagrams and real host or live quota sessions on all platforms, including Windows.
+diagrams and real host or live quota sessions on all platforms.

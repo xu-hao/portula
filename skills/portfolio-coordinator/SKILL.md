@@ -229,125 +229,49 @@ never dispatches a leaf worker or reviewer:
 
 ## 3. Self-contained child brief
 
-Because a background `project-coordinator` starts without the portfolio chat's
-history, make every launch brief self-contained:
+Give each project coordinator its locked charter, repositories, verified project
+node ID, immediate-parent ownership rules, ticket scope, completion criteria,
+repository constraints, and live-approval gates. Keep its work inside that
+charter. Assign each ticket before work starts, use one worktree per ticket, and
+leave a ticket owned by someone else alone.
 
-- **Assigned project scope:** confine all edits, worktrees, issues, and PRs to
-  the behavior and tickets `<project>` owns, in the repositories its charter
-  lists. A repository may hold other live projects: never change their tickets,
-  worktrees, or owned behavior.
-- **Ticket ownership:** give each ticket its own worktree and assign it before
-  starting; leave a ticket assigned to someone else alone. Several coordinators
-  may act as the same tracker account, so name `<project>` in the claim comment.
-  - **Delegation and work-tree ownership:** include both rules from above—never
-    run long or multi-turn work inline (delegate research, design,
-    implementation, fixes, and reviews, or return the brief to the parent if
-    nested delegation is unavailable); preserve tracker ancestry and use the
-    immediate-child rule at each parent. State the exact coordinator counts,
-    transfer identity rule, and quota stop behavior. Copy the full brief clauses
-    from the [child brief template](references/project-charter-and-relay.md).
-- **Autonomous coordination:** drive `<project>` toward **Done when** by
-  maintaining tickets/epics and dispatching execution, verification, review,
-  and landing under each repository's rules (using installed `agroute` and
-  `howhard` skills, with `agrein` optional).
-- **Route and gate where the worker edits:** give each worker one repository;
-  `cd <repo-dir>` before `agr candidates` → `howhard` → `agr plan`, run gates,
-  and close/record the route there so `.git/agroute` and `.git/howhard` bind to
-  the edited checkout. Across repositories, land prerequisites first.
-- **Worker registration in both modes:** confirm `<project_node_id>` exists in
-  `portula org --json` with `project=<project>` before dispatch. For each ticket,
-  resolve `<owner_node_id>` from its immediate tracker parent: use the project
-  coordinator for a project-level ticket or sole epic it carries, and use the
-  owning epic coordinator for a ticket beneath an epic with its own coordinator.
-  Register a needed epic coordinator under the nearest coordinator above its
-  epic. Register each reviewer under the worker it reviews. Never register a
-  worker or reviewer directly under any active portfolio node. Rows attached under the
-  resolved owner inherit its project; omit redundant `PORTULA_PROJECT` /
-  `--project`.
-  - **CLI workers:** export `PORTULA_ROLE="<sub-worker-role>"`,
-    `PORTULA_PARENT_NODE="<owner_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"`
-    wrapping `agr exec`.
-  - **Native workers:** they take no per-call `env`; hooks attach some of them,
-    and Codex needs an explicit `portula org register`. Verify worker parents in
-    `portula org --json` before relying on
-    `portula org done <project_node_id> --recursive`. Copy the host-by-host rules,
-    and the `/proc` repair of leaked variables, from the
-    [child brief template](references/project-charter-and-relay.md).
-- **Detached sessions:** a detached coordinator has no parent turn to return to.
-  On any trigger below it marks its own row `waiting` and comments on the owning
-  ticket before it exits (the brief template has the wording).
-- **Strict wakeup triggers:** emit no periodic progress chatter; wake or return
-  to `portfolio-coordinator` **only** on:
-  1. an unsettled product or policy decision not covered by the charter;
-  2. an operation requiring explicit per-operation live owner approval;
-  3. a bug or prerequisite inside another live project's scope (active, waiting, or paused), or otherwise
-     outside `<project>`'s charter (including an unlisted repository);
-  4. an unrecoverable external blocker (missing credentials, service outage); or
-  5. charter completion (with landed PR/commit summary and any residual notes).
+Apply the work-tree invariant above at each parent. The project coordinator owns
+project tickets and any sole epic; an epic coordinator owns tickets beneath its
+epic when the immediate-child rule requires one. Register reviewers beneath the
+workers they review. Never attach a worker or reviewer to a portfolio row. Give
+each worker one repository, route and run its gate from that checkout, and close
+the route there with its measured outcome. Verify project and worker rows in
+`portula org --json` before dispatch or recursive cleanup.
+
+Use the resolved plan from section 2 exactly. CLI workers receive their
+`PORTULA_ROLE`, `PORTULA_PARENT_NODE` and `PORTULA_LABEL` in the wrapping command.
+Native tools receive only the plan's exact parameters; register or repair their
+org rows explicitly when hooks omit a parent. A detached coordinator marks its
+row `waiting` and comments on the owning ticket before it exits on an owner
+question, live approval, cross-project or out-of-charter blocker, external
+blocker, or completion. Do not emit periodic status chatter. See the
+[self-contained child brief and host-specific registration rules](references/project-charter-and-relay.md#2-self-contained-project-coordinator-brief-template)
+for complete copy-ready instructions.
 
 ## 4. Bubble-up Q&A relay, cross-project routing, and org-chart hygiene
 
-- **No status spam:** never post recurring status banners while projects run.
-- **Owner question & approval relay:**
-  1. When a `project-coordinator` wakes you with a question or live-approval
-     gate, mark its org node `waiting` (a detached one already has):
-     `portula org update <node_id> --status waiting --label "<project>: awaiting owner input on <topic>"`
-  2. Ask the owner concisely in chat, stating the project, context, and options
-     (batching questions cleanly by project when more than one project is
-     waiting).
-  3. Once the owner answers, flip the node back to `active`:
-     `portula org update <node_id> --status active --label "<project>: <goal>"`
-     and forward/resume the `project-coordinator` in the background (detached:
-     `agr send` or a resume, as the reference shows; native: a subagent message),
-     ending your turn immediately.
-- **Cross-project bugs & dependencies:** `<project-A>` does not take on an
-  unexpected prerequisite that another live project owns (active, waiting, or
-  paused) or that its own
-  charter does not cover; it wakes you. Sharing a repository changes nothing.
-  - **`<project-B>` owns it:** record the dependency edge (`<project-A>` waiting
-    on `<project-B>`), send the need to `<project-B>`'s existing
-    `project-coordinator` if active or waiting. If paused, resume that same
-    project from its saved charter and state before relaying the need; never
-    launch a competing owner. Preserve any pending owner-approval gate, and ask
-    the owner before resuming if the pause reflects an unsettled scope or priority
-    decision. Resume `<project-A>` once `<project-B>` lands the prerequisite.
-  - **Nobody owns it, and it is part of `<project-A>`'s feature or fix:** amend
-    that charter (for example, add the repository) and tell its coordinator.
-  - **Nobody owns it, and it is separate work:** launch a single
-    `project-coordinator` for it and record the edge as above.
+Do not post recurring status banners. When a project coordinator needs an owner
+ruling or live approval, mark its row `waiting`, ask the owner concisely, then
+mark it `active`, forward the answer, and end the turn.
 
-  Before widening or creating a charter, check all live charters, including
-  paused ones, for overlap. Ask the owner first only if scope or priority is
-  unsettled; resolve overlaps using the intake rules before dispatch.
-- **On completion or stop**, return to the checkout that planned each route and
-  record the truthful route outcome and measured usage with `howhard` and
-  `agr close` per both skills alongside org cleanup. Never count an interruption
-  as a success.
-- **Completion & on-demand inspection:** when a project finishes its charter,
-  close its subtree with `portula org done <node_id> --recursive --outcome completed`
-  and report the outcome concisely. **Record the outcome at every closing step**
-  (`completed`, `stopped`, `paused`, or `handed-over`), on the `project-coordinator` row and
-  never on a worker's: `portula tui` lists a project as completed only from this record, never
-  from the label. When a coordinator session ends because another one takes its project over,
-  close the old row with
-  `portula org done <old_node_id> --outcome handed-over`, without `--recursive` while its
-  workers go on. Close every earlier or leftover session of the project as `handed-over` too, and
-  record `completed` last: a session that ends after it without an outcome takes the project off
-  the completed list. For a row that is already `done`, use
-  `portula org update <node_id> --outcome <outcome>`, which keeps its finish time. Answer *"what's running?"* or org-chart requests on demand
-  with `portula org --format mobile` (fenced as `text` for narrow phone screens
-  such as Claude Mobile), `markdown`, or `mermaid` (plus `--all` when history is
-  requested). For one project, use `portula org --project <project>` (combinable
-  with those formats and `--all`); matching rows keep their connecting ancestors.
-  In `Ctrl+] o` / `portula tui`, press `p` to select a project filter.
-- **Project diagnostics & tag hygiene:** use `portula org events --project <project>`
-  to inspect the causal ledger, including lineage-repair provenance, and
-  `portula org audit --project <project>` for a read-only summary of structure,
-  cost and calibration residuals, including stale dead-PID rows. Inspection
-  does not change the store or retire workers. Correct membership with
-  `portula org update <node_id> --project "<project>"`, or remove an unwanted tag
-  with `portula org update <node_id> --clear-project`. Clearing leaves the row
-  unassigned; a later registration, helper hook or reparent can inherit again.
+Keep a project's work inside its charter. Record cross-project dependencies and
+send them to the owning project's existing coordinator. Resume the same paused
+project from its saved state, preserving any approval gate; do not launch a
+competing owner. If nobody owns an in-charter prerequisite, amend the charter. If
+it is separate work, launch one project coordinator. Check every active, waiting,
+and paused charter for overlap before widening or creating one; ask the owner
+when scope or priority is unsettled.
+
+On completion or stop, record the truthful outcome on the project-coordinator
+row and close its non-baton subtree under repository rules. Record route outcome
+and measured usage with `howhard` and `agr close` from the checkout that planned
+the route. For on-demand org views, ledger and project diagnostics, membership
+repair, and worked relay examples, see [bubble-up and org-chart procedures](references/project-charter-and-relay.md#4-bubble-up-qa-cross-project-relay-and-pause-stop-hygiene).
 
 ## 5. Stop vs. pause a project from chat
 

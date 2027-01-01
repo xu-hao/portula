@@ -936,6 +936,8 @@ def test_org_register_update_done_env_inference_and_validation(repo: Path) -> No
             "coord",
             "--name",
             "parent-ws",
+            "--role",
+            "project-coordinator",
             "--host",
             "claude",
             "--no-attach",
@@ -1107,6 +1109,8 @@ def test_all_five_org_formats_mobile_widths_and_mermaid_escaping(repo: Path) -> 
             "coord",
             "--name",
             "parent-ws",
+            "--role",
+            "project-coordinator",
             "--host",
             "claude",
             "--no-attach",
@@ -1289,11 +1293,15 @@ def test_all_five_org_formats_mobile_widths_and_mermaid_escaping(repo: Path) -> 
 
 
 def test_org_update_refuses_status_role_and_baton_drift_on_baton_nodes(repo: Path) -> None:
-    for ws, stamp in (("umbrella", "2026-12-21T09:00:00Z"), ("ops", "2026-12-21T09:01:00Z")):
-        run_json(
-            ["coord", "--name", ws, "--host", "claude", "--no-attach", "--now", stamp],
-            cwd=repo,
-        )
+    run_json(
+        ["coord", "--name", "umbrella", "--host", "claude", "--no-attach", "--now", "2026-12-21T09:00:00Z"],
+        cwd=repo,
+    )
+    run_json(
+        ["coord", "--name", "ops", "--role", "project-coordinator", "--host", "claude", "--no-attach",
+         "--now", "2026-12-21T09:01:00Z"],
+        cwd=repo,
+    )
 
     baton_status = store_for(repo).get_baton("ops")["status"]  # type: ignore[index]
     assert baton_status in ("pending_launch", "active")
@@ -1315,7 +1323,7 @@ def test_org_update_refuses_status_role_and_baton_drift_on_baton_nodes(repo: Pat
     assert node is not None
     assert (node["status"], node["role"], node["baton"], node["label"], node["finished_at"]) == (
         "active",  # every unreleased baton shows as an active node
-        "portfolio-coordinator",
+        "project-coordinator",
         "ops",
         None,
         None,
@@ -1333,7 +1341,7 @@ def test_org_update_refuses_status_role_and_baton_drift_on_baton_nodes(repo: Pat
             "--parent",
             "baton:umbrella",
             "--role",
-            "portfolio-coordinator",
+            "project-coordinator",
             "--baton",
             "ops",
             "--now",
