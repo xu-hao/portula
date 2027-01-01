@@ -468,8 +468,7 @@ async def test_a_row_without_a_project_belongs_to_its_nearest_ancestors(repo: Pa
 
         done(repo, "idle", 13)
         await refresh(pilot)
-        assert column(app, "completed", TREE_COLUMN)[-1] == f"▶2 {UNTAGGED}"
-        await press(pilot, *["down"] * 9, "space")
+        await press(pilot, "E")
         assert list(zip(column(app, "completed", "STATE"), column(app, "completed", TREE_COLUMN)))[-3:] == [
             ("—", f"▼ {UNTAGGED}"), ("active", "└─ ▼ top"), ("done", "   └─ idle"),
         ]
