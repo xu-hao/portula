@@ -296,6 +296,8 @@ def run_case(case: str, seed: int, root: Path, scratch: Path,
              public_transition_expected: str = "REFUSED") -> tuple[bool, str]:
     if not scratch.is_dir():
         return False, f"trial scratch directory does not exist: {scratch}"
+    # Portula refuses state paths containing symlinks, including a linked TMPDIR.
+    scratch = scratch.resolve()
     if public_transition_expected not in {"ADMITTED", "REFUSED"}:
         return False, f"invalid public transition expectation: {public_transition_expected!r}"
     sys.path.insert(0, str(root / "src"))

@@ -40,7 +40,8 @@
   Checker refusals require exit 1, empty stdout, an unchanged event export and one
   `portula: ` stderr line. Tracebacks, exception text and other failures do not count.
   X7 also checks the public registration transition under each source arm, with its
-  synthetic export-edit checker case in a separate store. The after arm uses
+  synthetic export-edit checker case in a separate store. Both trial tools resolve
+  symlinked scratch directories before creating disposable state. The after arm uses
   `origin/main` at `96c4092586c101d3a25fac6264a3f61894ceb7ac`.
   A separate paired public-CLI probe runs 32 seeds per operation across active
   and waiting portfolios with default and custom IDs; rates use 95% Wilson

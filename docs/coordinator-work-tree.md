@@ -357,7 +357,7 @@ python -m portula org register --id probe-register-leaf-worker-20270101 --role l
 portula: org: portfolio coordinator may dispatch only to project-coordinator; cannot assign leaf-worker directly to 'PF' (active)
 ```
 
-Run the paired probe with `python tests/portfolio_transition_probe.py BEFORE_ROOT AFTER_ROOT --scratch SCRATCH --exports SCRATCH/transition-exports.jsonl`. The JSONL records each seed, command, exit status, and full before/after event export. The probe runs Linux only in this verification; it was not run on Windows or macOS.
+Run the paired probe with `python tests/portfolio_transition_probe.py BEFORE_ROOT AFTER_ROOT --scratch SCRATCH --exports SCRATCH/transition-exports.jsonl`. The JSONL records each seed, command, exit status, and full before/after event export. Both trial tools resolve their scratch directory before creating disposable state, so a symlinked temporary directory still gives the CLI a state path without symlink ancestors. The probe runs Linux only in this verification; it was not run on Windows or macOS.
 
 The owner-scoped checker matrix remains C1–C8, N1–N5 and X1–X8. N0 is the initial nested state, not a transition; it remains covered by deterministic snapshot tests but is not counted as a repeated checker trial. The deterministic suite also checks the N0 count row against the public ownership checker.
 

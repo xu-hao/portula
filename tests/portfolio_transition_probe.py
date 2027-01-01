@@ -267,6 +267,8 @@ def run_pair(before_root: Path, after_root: Path, scratch: Path, exports: Path,
     if trials <= 0 or trials % 4:
         raise ValueError("trials must be a positive multiple of four for balanced status/ID coverage")
     scratch.mkdir(parents=True, exist_ok=True)
+    # Use the real directory so the isolated state path contains no symlink.
+    scratch = scratch.resolve()
     exports.parent.mkdir(parents=True, exist_ok=True)
 
     outcomes: dict[str, dict[str, list[str]]] = {
