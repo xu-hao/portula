@@ -257,7 +257,7 @@ to stop and show the owner the error.
 
 **Evidence objective.** Measure the fraction of semantically equivalent seeded fixtures for which the public ownership check returns the expected verdict. Each trial records the tracker tree as `tracker.json` and the ordered runtime org export as `events.json`; these inputs stay separate. The trial also reads `portula org tree`, then checks the exported ownership with `portula org check-ownership`.
 
-**Tradeoff.** Each case runs 32 times, which takes longer than a single deterministic check. The 80% lower-bound gate gives the suite room for a small number of fixture variations to fail, while separating the observed 0/32 pre-fix result from the 32/32 post-fix result. The reported fractions measure these seeded fixtures; they do not estimate live-host reliability.
+**Tradeoff.** Each case runs 32 times, which takes longer than a single deterministic check. The 80% lower-bound gate gives the suite room for a small number of fixture variations to fail. Both arms measured 32/32 expected verdicts per case, with a Wilson lower bound of 89.3%, above that gate. The reported fractions measure these seeded fixtures; they do not estimate live-host reliability.
 
 For $x$ successful checks in $n$ trials, the observed pass fraction is $\hat p=x/n$. A 95% Wilson score interval is obtained by solving the binomial score inequality $|\hat p-p| \le z\sqrt{p(1-p)/n}$ for the unknown pass rate $p$, using $z=1.96$. Its center and half-width are
 
@@ -274,39 +274,39 @@ The assumptions for this trial evidence are:
 2. Both comparison arms use the same case definitions, trial count and seed ranges.
 3. Seed changes preserve the active tracker tree and runtime event order; only inactive descendants and JSON collection order vary.
 
-The interval is $[m-h,m+h]$, clipped to $[0,1]$. The correction terms keep an all-fail or all-pass sample from claiming certainty: for 0/1, the interval is [0%, 79.3%]; for 0/32 it is [0%, 10.7%]; and for 32/32 it is [89.3%, 100%]. These values were computed with `pytest-probability` 0.3.1's Wilson implementation. A case passes its rate gate only when the entire interval is above 80%.
+The interval is $[m-h,m+h]$, clipped to $[0,1]$. The correction terms keep an all-fail or all-pass sample from claiming certainty: for 0/1, the interval is [0%, 79.3%], and for 32/32 it is [89.3%, 100%]. These values were computed with `pytest-probability` 0.3.1's Wilson implementation. A case passes its rate gate only when the entire interval is above 80%.
 
 The seed for case ordinal $j$ and run ordinal $r$ is `20270101 + 1000*j + r`, with cases ordered C1–C8, N1–N5, X1–X8 and $r$ from 0 through 31. The seed selects zero to three inactive tracker tickets and shuffles tracker JSON key order and active-list order. This varies irrelevant ancestry and serialization details while keeping the active work tree and runtime event order fixed. `--prob-seed=20270101` separately makes the plugin's aggregate resampling repeatable.
 
 | Case | Trial seeds | Before #132 | After #132 |
 |---|---:|---:|---:|
-| C1 | 20270101–20270132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| C2 | 20271101–20271132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| C3 | 20272101–20272132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| C4 | 20273101–20273132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| C5 | 20274101–20274132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| C6 | 20275101–20275132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| C7 | 20276101–20276132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| C8 | 20277101–20277132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| N1 | 20278101–20278132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| N2 | 20279101–20279132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| N3 | 20280101–20280132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| N4 | 20281101–20281132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| N5 | 20282101–20282132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X1 | 20283101–20283132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X2 | 20284101–20284132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X3 | 20285101–20285132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X4 | 20286101–20286132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X5 | 20287101–20287132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X6 | 20288101–20288132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X7 | 20289101–20289132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
-| X8 | 20290101–20290132 | 0/32 [0%, 10.7%] | 32/32 [89.3%, 100%] |
+| C1 | 20270101–20270132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| C2 | 20271101–20271132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| C3 | 20272101–20272132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| C4 | 20273101–20273132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| C5 | 20274101–20274132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| C6 | 20275101–20275132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| C7 | 20276101–20276132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| C8 | 20277101–20277132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| N1 | 20278101–20278132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| N2 | 20279101–20279132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| N3 | 20280101–20280132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| N4 | 20281101–20281132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| N5 | 20282101–20282132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X1 | 20283101–20283132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X2 | 20284101–20284132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X3 | 20285101–20285132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X4 | 20286101–20286132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X5 | 20287101–20287132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X6 | 20288101–20288132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X7 | 20289101–20289132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
+| X8 | 20290101–20290132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
 
-The before arm used the first parent of the #132 merge (`073184970cf7e27d0aa2954142401f8f384a58f1`); all 672 trials failed because that CLI did not provide `org check-ownership`. The after arm used `326f64edd727edec7ab0ba5e674d64fb87979975`; all 672 trials passed. The repeated harness uses synthetic Claude host/session/agent identifiers only as org data. It launches no host process and makes no model calls.
+The before arm used source revision `073184970cf7e27d0aa2954142401f8f384a58f1` for the public org operations that construct each disposable ledger. It issued `portula org register`, `update` and `done`, checked `portula org tree --json`, and exported the ordered ledger with `portula org events --json`; tracker ancestry remained a separate generated input. The after arm used the public org operations at `96c4092586c101d3a25fac6264a3f61894ceb7ac`. Both arms passed those tracker and event exports to the same public `portula org check-ownership --tracker tracker.json --events events.json --json` command from the after checkout. The checker reads only those files, so checker availability is not scored as ownership. The before examples include C2 seed 20271101 passing with `epics={"A":"EA"}`, and X5 seed 20287101 failing with `portula: A: multiple epic coordinators EA, EA2`. Each arm passed all 672 expected verdicts. The repeated harness uses synthetic Claude host/session/agent identifiers only as org data. It launches no host process and makes no model calls.
 
 The owner-scoped transition matrix is C1–C8, N1–N5 and X1–X8. N0 is the initial nested state, not a transition; it remains covered by the deterministic snapshot tests but is not counted as a repeated transition trial. The deterministic suite also checks the N0 count row against the public ownership checker. This matrix and its Wilson intervals describe only the generated fixtures. Seeded runs share the same implementation and transition definitions, so their outcomes are not independent samples from production; do not read these intervals as a probability that a real host dispatch will succeed.
 
-Run the repeated suite with `python -m pytest -q tests/bench_portfolio_dispatch.py --prob-runs=32 --prob-method=wilson --prob-confidence=0.95 --prob-seed=20270101`. Set `PORTULA_TRIAL_SOURCE` to a checkout root to run the same harness against another revision; a missing ownership command counts as a failed trial. `pytest-probability` is included in the test and development extras only; it is not a runtime dependency. The harness and diagrams were not rendered in a browser. The new seeded suite was run on Linux and was not run on Windows or macOS.
+Run the repeated suite with `python -m pytest -q tests/bench_portfolio_dispatch.py --prob-runs=32 --prob-method=wilson --prob-confidence=0.95 --prob-seed=20270101`. Set `PORTULA_TRIAL_SOURCE` to a checkout root to run the same harness against another revision; the harness checkout supplies the shared public checker for both arms. `pytest-probability` is included in the test and development extras only; it is not a runtime dependency. The harness and diagrams were not rendered in a browser. The new seeded suite was run on Linux and was not run on Windows or macOS.
 
 Run `python -m pytest -q tests/test_work_tree.py tests/test_portfolio_dispatch.py`
 to exercise deterministic controls C1–C8, N0–N5 and X1–X8. The fixtures export org events, with

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import random
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -23,11 +24,13 @@ def shuffled_mapping(values: dict[str, Any], rng: random.Random) -> dict[str, An
 
 
 class Trial:
-    def __init__(self, root: Path, work: Path, state: Path, seed: int) -> None:
+    def __init__(self, root: Path, work: Path, state: Path, seed: int,
+                 checker_root: Path) -> None:
         self.root = root
         self.work = work
         self.state = state
         self.seed = seed
+        self.checker_root = checker_root
         self.portfolio = "PF"
         self.parents: dict[str, str | None] = {"P": None}
         self.kinds: dict[str, str] = {"P": "project"}
@@ -142,16 +145,31 @@ class Trial:
         event_payload = self.events() if events is None else events
         (self.work / "tracker.json").write_text(json.dumps(payload), encoding="utf-8")
         (self.work / "events.json").write_text(json.dumps(event_payload), encoding="utf-8")
-        return self.command(["org", "check-ownership", "--tracker", "tracker.json",
-                             "--events", "events.json"])
+        argv = ["org", "check-ownership", "--tracker", "tracker.json", "--events", "events.json"]
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(STRIP_PREFIXES)}
+        env["PORTULA_STATE_DIR"] = str(self.state)
+        env["HOME"] = str(self.work / "home")
+        env["XDG_CONFIG_HOME"] = str(self.work / "xdg-config")
+        env["XDG_STATE_HOME"] = str(self.work / "xdg-state")
+        env["PYTHONPATH"] = str(self.checker_root / "src")
+        proc = subprocess.run(
+            [sys.executable, "-m", "portula", *argv, "--json"],
+            cwd=self.work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        result = (proc.returncode, proc.stdout, proc.stderr)
+        self.commands.append({"argv": argv, "code": result[0], "stdout": result[1], "stderr": result[2]})
+        return result
 
     def tree(self) -> dict[str, Any]:
         return self.json_command(["org", "tree"])
 
     def trace(self, code: int, out: str, err: str) -> str:
-        missing = "unrecognized arguments" in err or "invalid choice" in err
-        tag = "missing public command" if missing else "ownership check"
-        return (f"{tag}: seed={self.seed} exit={code}; command=portula org check-ownership "
+        return (f"ownership check: seed={self.seed} exit={code}; command=portula org check-ownership "
                 f"--tracker tracker.json --events events.json\nstdout={out.strip()}\nstderr={err.strip()}")
 
 
@@ -222,14 +240,16 @@ def audited(trial: Trial, expected_code: int, expected_epics: dict[str, str] | N
     return code, out, err
 
 
-def run_case(case: str, seed: int, root: Path, scratch: Path) -> tuple[bool, str]:
+def run_case(case: str, seed: int, root: Path, scratch: Path,
+             checker_root: Path | None = None) -> tuple[bool, str]:
     if not scratch.is_dir():
         return False, f"trial scratch directory does not exist: {scratch}"
     sys.path.insert(0, str(root / "src"))
     try:
         with tempfile.TemporaryDirectory(prefix="trial-", dir=scratch) as raw:
             work = Path(raw)
-            trial = Trial(root, work, work / "state", seed)
+            checker = checker_root or Path(__file__).resolve().parents[1]
+            trial = Trial(root, work, work / "state", seed, checker)
             if case in {"C1", "C2", "C3", "C4", "C6", "C7", "X2", "X3", "X4", "X5", "X7"}:
                 flat(trial)
             elif case.startswith("N") or case == "X6":
@@ -390,8 +410,9 @@ def run_case(case: str, seed: int, root: Path, scratch: Path) -> tuple[bool, str
 
 
 def main(argv: list[str]) -> int:
-    root, case, seed_text, scratch_text = argv
-    passed, trace = run_case(case, int(seed_text), Path(root), Path(scratch_text))
+    root, case, seed_text, scratch_text = argv[:4]
+    checker_root = Path(argv[4]) if len(argv) > 4 else None
+    passed, trace = run_case(case, int(seed_text), Path(root), Path(scratch_text), checker_root)
     print(json.dumps({"case": case, "seed": int(seed_text), "passed": passed, "trace": trace}))
     return 0
 

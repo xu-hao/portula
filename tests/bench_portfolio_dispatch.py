@@ -36,7 +36,7 @@ def bench_portfolio_dispatch(case: str) -> None:
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("PORTULA_", "CLAUDE_", "CODEX_", "AGY_", "ANTIGRAVITY_"))}
     proc = subprocess.run(
-        [sys.executable, str(WORKER), str(source), case, str(seed), str(scratch)],
+        [sys.executable, str(WORKER), str(source), case, str(seed), str(scratch), str(ROOT)],
         cwd=source,
         env=env,
         capture_output=True,

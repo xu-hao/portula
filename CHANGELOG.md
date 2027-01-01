@@ -27,9 +27,11 @@
 
 - Add a repeatable fake-host trial harness for portfolio dispatch transitions.
   Controls C1–C8, nested transitions N1–N5 and counterexamples X1–X8 each run
-  32 seeded trials through the public ownership and org-tree commands. Against
-  the pre-#132 CLI all cases scored 0/32; against #132 all scored 32/32, with
-  95% Wilson intervals recorded in the coordinator work-tree report. The
+  32 seeded trials. The before arm uses the pre-#132 public org commands to
+  construct and export each ledger; both arms score the separate tracker and
+  event exports with the same public `portula org check-ownership` command from
+  the after checkout. All 21 cases scored 32/32 expected verdicts in both arms,
+  with 95% Wilson intervals recorded in the coordinator work-tree report. The
   `pytest-probability` dependency is test and development only. The new trial
   suite was not run on Windows or macOS (#133).
 
