@@ -4,6 +4,13 @@
 
 ### Changed
 
+- On Windows, each supervised host now starts suspended and is assigned to a per-host job
+  object before it can create children. Handoff and release end the job, so a detached
+  worker can survive while its launcher remains active when it was created with
+  `CREATE_BREAKAWAY_FROM_JOB`. The detached CLI launch remains POSIX-only; Linux and macOS
+  process-group behavior is unchanged. Native Windows job APIs were not run for this
+  change (#92).
+
 - Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
   when that is worth more) instead of portula's own percentages. The active host is left when
   agroute no longer allows it, and a target is accepted exactly when agroute does.

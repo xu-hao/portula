@@ -553,37 +553,44 @@ go on beside the successor. After a release there is no successor, and the loop 
 session, which may also end processes that still use its pane. Only a host that stays is ended,
 together with what is still below it.
 
-| Host after the baton has left | Recorded as | The loop's effect on processes below it |
+| Host after the baton has left | Recorded as | Windows job action |
 | --- | --- | --- |
-| leaves within the grace window | `self-exit` | none |
-| stays | `supervisor-terminated` | ended |
+| leaves within the grace window | `self-exit` | no job termination |
+| stays | `supervisor-terminated` | terminate job |
 
 Linux and macOS end a host that stays with process groups and signals, which [the baton
 protocol](baton-protocol.md) explains. On Windows portula does not start the host in a process
-group of its own, so it has no signal that would reach only the host. There
-`terminate_win32_tree` ends the host and the processes below it directly.
+group of its own, so it has no signal that would reach only the host. The Windows supervisor
+instead creates a per-host **job object**, a kernel container that tracks its member processes
+even after parent links change. The host starts with `CREATE_SUSPENDED`; portula assigns it to
+the job and resumes its primary thread only after assignment. This prevents the host from
+creating an untracked child before the job is in place.
 
-With the defaults, a host that stays is ended about 0.5 + 5 = 5.5 seconds after the handoff at the
-latest. That assumes that the baton can be read at once: a read may wait for the store, and one
-that fails is repeated 0.5 seconds later. The host gets no further warning, and
-`handoff_terminate_seconds` has no effect on Windows.
+The job enables `JOB_OBJECT_LIMIT_BREAKAWAY_OK`. A child created with
+`CREATE_BREAKAWAY_FROM_JOB` is outside this job; `TerminateJobObject` ends every other member.
+With host PID 456, ordinary child PID 457, and breakaway worker PID 458, the call ends 2
+processes and leaves 1 worker. The worker survives even while its launcher is still alive.
+Without the creation flag it inherits the job and ends with the host. The Windows stand-in
+test requests this flag for its intentionally detached worker.
 
-The walk down follows the same rule as the walk up: a child must not be older than its parent. An
-older process under the same parent PID was started by an earlier process with that number. Just
-before it ends a process, portula compares the creation time once more, on the handle that it then
-uses, so a PID that was reused in between is spared.
+When the baton is read promptly, the normal path with the defaults takes about 0.5 + 5 = 5.5
+seconds from handoff to job termination. A read may wait for the store, and one that fails is
+repeated 0.5 seconds later. The host gets no further warning, and `handoff_terminate_seconds`
+has no effect on Windows. If the kernel does not report the host gone after termination, the
+loop waits up to 10 more seconds and fails instead of starting a second host beside it. Windows
+does not restore console mode after killing the job. If `TerminateJobObject` itself fails, the
+loop reports the error without starting a successor; job members may remain because the job
+does not use kill-on-close.
 
-| Processes from the host down, as PID:creation time | Ended |
-| --- | --- |
-| `200:20 → 300:30 → 400:40` | `200, 300, 400` |
-| `200:20 → 300:20` | `200, 300` |
-| `200:20 → 300:5 → 400:40` | `200` |
-| `200:20 → 300:gone → 400:40` | `200` |
+The PID-tree helper still checks process creation times, but host supervision no longer calls it.
+That walk could lose a detached worker when the worker's launcher remained alive; job membership
+does not depend on that live parent chain. A host that exits by itself does not call
+`TerminateJobObject`, so children can continue beside the successor as they do on POSIX.
 
-In the last row, the process that started 400 has already ended. The chain is broken, and 400 goes
-on. So when a host that stayed is ended on Windows, a background worker whose starter still runs
-below the host is normally ended with it. On Linux and macOS a worker with a session of its own is
-spared.
+The Windows detached CLI launch template is not implemented yet. The host job now provides the
+Win32 breakaway contract for a deliberate detached child, and the Windows native test exercises
+it with a stand-in. This change's Win32 job assignment, thread-resume, and termination calls were
+not run on Windows here; the test is added to the Windows workflow for its next run.
 
 ## Scenarios
 
@@ -646,6 +653,7 @@ and derives origin from the live parent chain.
 | Area | Automated check on Windows | Desktop or release check still needed |
 | --- | --- | --- |
 | ConPTY and keys | An attached pseudo-console client detaches twice while the same coordinator stays alive. | Physical `Ctrl+]` delivery in Windows Terminal and in the older console. Screen layout, resizing, colors and the org chart split. |
+| Supervisor cleanup | A native stand-in keeps a child created with `CREATE_BREAKAWAY_FROM_JOB` alive while its launcher and an ordinary child are ended with the host job. | Native job-object behavior in the Windows workflow; this change was not run on Windows. |
 | Permissions | Inspect the state folder and an inheriting file for a single user ACE. A temporary second local user can read a control file and is denied access to the private folder and file. The [#105](https://github.com/xu-hao/portula/issues/105) check sets the token's default owner to Administrators and verifies that a SQLite file receives that owner. The [#107](https://github.com/xu-hao/portula/issues/107) check closes the last SQLite connection just before the write-ahead log's ACL is inspected, reproducing its disappearance at a known point. | Other file systems, account policies and profile layouts. |
 | Reparse points | Create a directory junction and confirm the installed CLI refuses state through it. | Reparse tags used by file-sync providers. |
 | Locks | One process holds a byte-range lock, a second process times out, and the second process acquires it after Windows terminates the first. | Long-running contention workloads. |

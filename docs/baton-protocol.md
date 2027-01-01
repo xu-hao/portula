@@ -197,9 +197,11 @@ coordinator.
 
 **Assumptions:**
 
-5. The host and what it starts stay in the host's process group, except what is meant to
-   outlive it.
-6. A host that gets `SIGTERM` leaves, or can be killed.
+5. On Linux and macOS, the host and what it starts stay in the host's process group,
+   except what is meant to outlive it. On Windows, the host is assigned to a job before
+   its primary thread resumes, and children inherit the job unless they request breakaway.
+6. On Linux and macOS, a host that gets `SIGTERM` leaves or can be killed. On Windows,
+   the kernel can end the assigned job.
 7. The store can be read again a moment after a failed read.
 
 ### The three bounds
@@ -210,12 +212,14 @@ The baton *has left* when its generation is higher than the one the host was att
 
 1. The host has the **grace window** to finish and leave by itself. Without it, a host that
    prints one more line after `portula handoff` returns would lose that line every time.
-2. Then the supervisor sends `SIGTERM`, the signal that asks a process to leave, to the
-   host's **process group**: the host and every process it started that did not move away.
-   Sending it to the host alone would leave its children holding the terminal.
-3. After the **termination bound** it sends `SIGKILL`, which no process can refuse, to
-   whatever is left of the group. Without it, a host that ignores `SIGTERM` would block the
-   successor for ever.
+2. On Linux and macOS, the supervisor sends `SIGTERM`, the signal that asks a process to
+   leave, to the host's **process group**: the host and every process it started that did
+   not move away. Sending it to the host alone would leave its children holding the terminal.
+   On Windows, the supervisor ends the host's job object after the grace window.
+3. On Linux and macOS, after the **termination bound** it sends `SIGKILL`, which no process
+   can refuse, to whatever is left of the group. Without it, a host that ignores `SIGTERM`
+   would block the successor for ever. Windows has no cooperative signal phase; it ends all
+   job members in one call, so `handoff_terminate_seconds` does not add time there.
 
 | Bound | Default | Lowest | Highest |
 | --- | --- | --- | --- |
@@ -223,8 +227,9 @@ The baton *has left* when its generation is higher than the one the host was att
 | `handoff_terminate_seconds` | 5 | 0.1 | 60 |
 | poll interval | 0.5 | 0.5 | 0.5 |
 
-The two settings live under `[coord]`; the poll interval is fixed. The worst case is the sum
-of the three, because each step starts only when the one before it has run out:
+The two settings live under `[coord]`; the poll interval is fixed. On Linux and macOS, the
+worst case is the sum of the three, because each step starts only when the one before it has
+run out:
 
 | Settings | Poll | Grace | Termination | Longest time to end the host |
 | --- | --- | --- | --- | --- |
@@ -235,7 +240,10 @@ of the three, because each step starts only when the one before it has run out:
 So with the defaults the successor starts at most about 10.5 seconds after the handoff, and
 a host that leaves by itself is noticed within 0.05 seconds, which is how often the
 supervisor looks at its child. The simplest alternative, waiting for the host to exit, has
-no bound at all.
+no bound at all. On Windows the job ends after the poll and grace phases: the defaults give
+a 5.5-second normal path, and the lowest and highest settings give 0.5 and 60.5 seconds.
+If Windows does not report the host gone after termination, the loop waits up to 10 more
+seconds and fails instead of starting a second host beside it.
 
 ### What ending the host looks like
 
@@ -249,7 +257,9 @@ no bound at all.
 
 A negative status is the number of the signal that ended the host: 15 is `SIGTERM` and 9 is
 `SIGKILL`. Each attachment that `portula _coord-run --json` reports carries this as `ended`.
-In the last row the host is never signalled; it exits when its own work is done.
+Those signal statuses are for Linux and macOS. Windows ends the job with exit code 1 after
+the grace window; the `handoff_terminate_seconds` phase is not used. In the last row the
+host is never signalled; it exits when its own work is done.
 
 ### What the supervisor leaves alone
 
@@ -268,6 +278,32 @@ the baton. A host that suspends itself (`Ctrl+Z`) is resumed at once, because th
 no shell that could resume it. A host that is stopped for reading a keyboard that the
 supervisor does not own either (a loop started in the background of a shell) stays
 stopped, as any background job does, until the supervisor ends it.
+
+On Windows, ending the job does not restore console mode. A host that leaves full-screen
+mode or changes console settings can leave those settings behind for the next host.
+
+### Windows job boundary
+
+Windows has no POSIX process groups or sessions for this cleanup. The supervisor creates a
+per-host **job object**, a kernel container that tracks the host and its descendants
+independently of live parent links. It creates the host with `CREATE_SUSPENDED`, assigns it
+to the job, and resumes its primary thread only after assignment. This order prevents a
+fast-starting host from making a child outside the job before the supervisor can attach it.
+At handoff or release, one `TerminateJobObject` call ends every ordinary job member.
+
+The job enables `JOB_OBJECT_LIMIT_BREAKAWAY_OK`. A process that deliberately creates a
+child with `CREATE_BREAKAWAY_FROM_JOB` makes that child a breakaway worker outside the job.
+For example, if host PID 456 and ordinary child PID 457 are members while worker PID 458
+was started with the breakaway flag, ending this job ends 2 processes and leaves 1 worker.
+Without that creation flag, PID 458 would inherit the job and end with the host. The
+worker may still be constrained by a surrounding job. The injected Win32 test checks those
+exact membership counts and verifies assignment precedes resume. [Windows process identity
+and launch origin](win32-process.md) documents the API boundary and its failure cases.
+
+The detached CLI launch template is POSIX-only today, so Windows does not yet have a
+detached CLI path that requests breakaway. Native Windows job assignment, thread resume,
+and termination were not run on Windows for this change; only the injected Win32 boundary
+was exercised. Linux and macOS continue to use the existing process-group behavior.
 
 ## Failing over when the holder has no quota left
 
@@ -577,10 +613,10 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | Visible processes | A sandbox can hide `/proc`. | portula then relies on the environment and session ID. |
 | Callers act at once | B may read *after* A's handoff, and then moves the baton on to generation 3. | This is allowed. `--expected-generation 1` refuses it. |
 | The host's processes stay in its group | A child that starts its own session survives, wanted or not. One that stays in the group is ended, also when it was meant to outlive the host. | Start what must survive detached. Nothing ends a leftover detached process. |
-| `SIGTERM` or `SIGKILL` ends the host | A process that the kernel cannot end blocks the pane. | After 10 more seconds the loop fails with an error instead of starting a second host next to it. |
+| The OS can end the host | A process that the kernel cannot end blocks the pane. | POSIX sends `SIGTERM` and then `SIGKILL`; Windows ends the job. If Windows rejects `TerminateJobObject`, the loop errors without starting a successor and job members may remain. If a successful termination still leaves the host, either platform waits at most 10 more seconds before failing. |
 | The store can be read again | While every read fails, a handoff is not noticed. | The host can still exit by itself, and the loop then follows the baton as before. |
 | The grace window is long enough | A host that needs more than 5 seconds loses the end of its answer. | `handoff_grace_seconds`, up to 60. The state is on the tickets, not in the answer. |
-| A terminal on Linux or macOS | Windows has no process groups or sessions, and no signal that asks one console program to leave. After the grace window the host and every live process below it are ended at once; the termination bound is not used, and the console mode is not restored. A detached worker survives only if the process that started it has exited, which breaks the chain of parents. | Only the [verified process tree](win32-process.md) is ended, never a process that reused a PID. |
+| A Windows host stays in its job unless a child deliberately breaks away | A child with `CREATE_BREAKAWAY_FROM_JOB` survives this job's termination; an ordinary child is ended with the host. An outer job can still constrain a breakaway worker. | The host starts suspended and assignment failure stops startup. Breakaway requires `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; Windows job assignment and termination were tested through the injected boundary only, not on Windows. |
 
 | The snapshot is right about the holder | A snapshot that wrongly shows 100% ends a host that was working, in the middle of its turn. One that wrongly shows room, or nothing, leaves an exhausted host in the pane. | The first: one wrong move per minimum interval, 1800 seconds. The second: nothing automatic; `portula handoff --to HOST` from a plain terminal moves the baton. |
 | Approvals are recorded as `waiting` nodes | An approval that was only asked in the chat does not pause the failover, and the successor does not know of it. A node stays `waiting` until its coordinator sets it back, and an exhausted holder cannot do that: the pause then lasts until a person acts. | The prompt tells the successor to reconcile the tickets first, and an approval is asked again. Nothing ends the pause by itself. The status bar names the node; `portula org update NODE --status active` ends the pause, and `portula handoff --to HOST` from a plain terminal moves the baton at once. |

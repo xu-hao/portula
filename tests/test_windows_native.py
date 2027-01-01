@@ -397,8 +397,6 @@ def test_batch_agr_does_not_start_programs_from_the_repo(
     assert snapshot["format"] == "agroute-usage-snapshot-v1"
 
 
-@pytest.mark.xfail(strict=True, raises=KnownWindowsFailure,
-                   reason="portula #92: detached worker died with the outgoing host tree")
 def test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive(native: dict) -> None:
     marker = native["out"] / "claude"
     run = supervise.run_host(
@@ -412,8 +410,7 @@ def test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive(native:
         assert run.ended == supervise.ENDED_SUPERVISOR
         assert not process.is_pid_alive(host["exe_pid"])
         assert not process.is_pid_alive(host["child_pid"])
-        if not process.is_pid_alive(worker):
-            raise KnownWindowsFailure("the detached worker died")
+        assert process.is_pid_alive(worker), "the detached worker died with the outgoing host"
     finally:
         if process.is_pid_alive(worker):
             process.terminate_win32_tree(worker)

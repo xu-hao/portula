@@ -1,7 +1,4 @@
-"""The constants, names, and tables of docs/windows-and-mux-backend.md are what the code does.
-
-Nothing here needs Windows or Zellij: both are the in-memory stand-ins of the other tests.
-"""
+"""Check the Windows process and backend report values against in-memory stand-ins."""
 
 import ast
 import functools
@@ -17,15 +14,16 @@ import pytest
 from portula import mux, process, quota, state, supervise, win32
 from portula.validation import PortulaError
 from test_win32_files import OTHER, PRIVATE, SID, FakeWindows, windows  # noqa: F401 (windows is a fixture)
-from test_win32_process import FakeProcessOps
+from test_win32_process import FakeProcessOps, NativeWin32Job
 from test_zellij_backend import EXE, PYTHON, FakeZellij, Zellij
 
 REPORT = Path(__file__).resolve().parents[1] / "docs" / "windows-and-mux-backend.md"
+WIN32_REPORT = Path(__file__).resolve().parents[1] / "docs" / "win32-process.md"
 
 
-def table(header: str) -> list[list[str]]:
+def table(header: str, report: Path = REPORT) -> list[list[str]]:
     """The rows below the table header that starts with *header*, without code marks."""
-    lines = iter(REPORT.read_text(encoding="utf-8").splitlines())
+    lines = iter(report.read_text(encoding="utf-8").splitlines())
     next(line for line in lines if line.startswith(f"| {header} |"))
     next(lines)
     rows = []
@@ -36,8 +34,8 @@ def table(header: str) -> list[list[str]]:
     return rows
 
 
-def rows(header: str):
-    return pytest.mark.parametrize("row", table(header), ids=lambda row: row[0])
+def rows(header: str, report: Path = REPORT):
+    return pytest.mark.parametrize("row", table(header, report), ids=lambda row: row[0])
 
 
 @pytest.fixture
@@ -374,13 +372,41 @@ def test_only_linux_drops_a_trailing_empty_argument() -> None:
 
 
 @rows("Host after the baton has left")
-def test_what_the_end_of_a_host_does_to_processes_below_it(
+def test_windows_supervisor_uses_job_action_from_the_report(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, row: list[str]
 ) -> None:
-    host, recorded, below = row
-    walks: list[int] = []
+    host, recorded, job_action = row
+    real_popen = subprocess.Popen
+    launched: dict[str, subprocess.Popen[bytes]] = {}
+    terminated_jobs: list[int] = []
+
+    class Job:
+        def assign_process(self, pid: int) -> None:
+            pass
+
+        def resume_process(self, pid: int) -> None:
+            pass
+
+        def terminate(self, exit_code: int = 1) -> None:
+            terminated_jobs.append(exit_code)
+            child = launched["process"]
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+        def close(self) -> None:
+            pass
+
+    def launch(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        kwargs.pop("creationflags", None)  # The fake Windows branch runs on POSIX.
+        child = real_popen(argv, **kwargs)  # type: ignore[arg-type]
+        launched["process"] = child
+        return child
+
     monkeypatch.setattr(supervise, "_WINDOWS", True)
-    monkeypatch.setattr(process, "terminate_win32_tree", walks.append)
+    monkeypatch.setattr(process, "Win32JobObject", Job)
+    monkeypatch.setattr(supervise.subprocess, "Popen", launch)
+    monkeypatch.setattr(process, "terminate_win32_tree", lambda _: pytest.fail("PID tree cleanup used"))
     leaves = host.startswith("leaves")
     # The host's program waits for a file, so it is running when the baton leaves it.
     left = tmp_path / "left"
@@ -396,18 +422,25 @@ def test_what_the_end_of_a_host_does_to_processes_below_it(
         grace_seconds=30 if leaves else 0, terminate_seconds=5, poll_seconds=0,
     )
     assert run.ended == recorded
-    assert len(walks) == {"none": 0, "ended": 1}[below]
+    assert len(terminated_jobs) == {"no job termination": 0, "terminate job": 1}[job_action]
 
 
-@rows("Processes from the host down, as PID:creation time")
-def test_ended_processes(row: list[str]) -> None:
-    ops = FakeProcessOps()
-    links = [link.split(":") for link in row[0].split(" → ")]
-    pids = [int(pid) for pid, _ in links]
-    ops.times = {int(pid): int(created) for pid, created in links if created != "gone"}
-    ops.parents = {pid: above for pid, above in zip(pids, [100, *pids]) if pid in ops.times}
-    ended = process.terminate_win32_tree(pids[0], win32_ops=ops)
-    assert ended == ops.ended and ", ".join(map(str, ended)) == row[1]
+@rows("Process | Creation | Job member | Result when the host's job ends", report=WIN32_REPORT)
+def test_win32_job_report_membership_matches_the_injected_boundary(row: list[str]) -> None:
+    name, _creation, member, result = row
+    pid = int(name.rsplit(" ", 1)[1])
+    native = NativeWin32Job()
+    job = native.ops()
+    if name.startswith("Host"):
+        job.assign_process(pid)
+    else:
+        flags = 0 if member == "Yes" else process.WIN32_CREATE_BREAKAWAY_FROM_JOB
+        native.spawn_child(pid, creation_flags=flags)
+
+    job.terminate()
+
+    assert (pid in native.terminated_members) == (result == "Ended")
+    assert (pid in native.breakaways) == (member == "No")
 
 
 @rows("Processes above the caller")

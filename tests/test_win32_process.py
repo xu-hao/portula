@@ -240,6 +240,119 @@ class FakeProcessOps(process.Win32ProcessOps):
         return True
 
 
+class NativeWin32Job:
+    """DLL-shaped job/thread fake for host assignment, resumption, breakaway, and cleanup."""
+
+    def __init__(self):
+        self.error = 0
+        self.limit_flags = None
+        self.limit_size = None
+        self.members = set()
+        self.breakaways = set()
+        self.terminated_members = set()
+        self.closed = []
+        self.events = []
+        self.rows = [(700, 456)]
+        self.position = 0
+        self.set_ok = True
+        self.resume_count = 1
+        self.kernel = SimpleNamespace(**{
+            name: Function(implementation) for name, implementation in {
+                "CreateJobObjectW": self.create_job,
+                "SetInformationJobObject": self.set_job,
+                "OpenProcess": self.open_process,
+                "AssignProcessToJobObject": self.assign,
+                "TerminateJobObject": self.terminate,
+                "CreateToolhelp32Snapshot": self.snapshot,
+                "Thread32First": self.first,
+                "Thread32Next": self.next,
+                "OpenThread": self.open_thread,
+                "ResumeThread": self.resume,
+                "CloseHandle": self.close,
+            }.items()
+        })
+
+    def ops(self):
+        return process.Win32JobObject(
+            dll_loader=lambda name: self.kernel if name == "kernel32.dll" else pytest.fail(name),
+            get_last_error=lambda: self.error,
+        )
+
+    def create_job(self, security, name):
+        assert security is None and name is None
+        self.events.append("create-job")
+        return 800
+
+    def set_job(self, job, information_class, limits, size):
+        assert (job, information_class) == (800, process._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION)
+        self.limit_flags = limits._obj.BasicLimitInformation.LimitFlags
+        self.limit_size = size
+        self.events.append("set-limits")
+        if not self.set_ok:
+            self.error = 5
+            return 0
+        return 1
+
+    def open_process(self, access, inherit, pid):
+        assert inherit is False
+        assert access == process._PROCESS_SET_QUOTA | process._PROCESS_TERMINATE
+        self.events.append(("open-process", pid))
+        return pid
+
+    def assign(self, job, process_handle):
+        assert job == 800
+        self.members.add(process_handle)
+        self.events.append(("assign", process_handle))
+        return 1
+
+    def spawn_child(self, pid, creation_flags):
+        if (self.limit_flags & 0x00000800
+                and creation_flags & process.WIN32_CREATE_BREAKAWAY_FROM_JOB):
+            self.breakaways.add(pid)
+        else:
+            self.members.add(pid)
+
+    def terminate(self, job, exit_code):
+        assert (job, exit_code) == (800, 1)
+        self.terminated_members = set(self.members)
+        self.events.append("terminate-job")
+        return 1
+
+    def snapshot(self, flags, pid):
+        assert (flags, pid) == (process._TH32CS_SNAPTHREAD, 0)
+        self.events.append("snapshot-threads")
+        return 900
+
+    def first(self, snapshot, entry):
+        assert snapshot == 900
+        self.position = 0
+        return self.fill(entry)
+
+    def next(self, snapshot, entry):
+        self.position += 1
+        return self.fill(entry)
+
+    def fill(self, entry):
+        if self.position >= len(self.rows):
+            self.error = process._ERROR_NO_MORE_FILES
+            return 0
+        entry._obj.th32ThreadID, entry._obj.th32OwnerProcessID = self.rows[self.position]
+        return 1
+
+    def open_thread(self, access, inherit, thread_id):
+        assert (access, inherit, thread_id) == (process._THREAD_SUSPEND_RESUME, False, 700)
+        self.events.append(("open-thread", thread_id))
+        return thread_id
+
+    def resume(self, thread):
+        self.events.append(("resume", thread))
+        return self.resume_count
+
+    def close(self, handle):
+        self.closed.append(handle)
+        return 1
+
+
 @pytest.mark.parametrize("pid", [True, False, None, "300", 1.5, -1, 0, 2**32])
 def test_invalid_pids_never_reach_win32(pid):
     native = NativeWin32()
@@ -752,3 +865,42 @@ def test_terminating_a_tree_goes_on_past_processes_that_cannot_be_ended():
     assert process.terminate_win32_tree(0, win32_ops=ops) == []
     ops.times[300] = None  # the host has exited: nothing is known to be below it
     assert process.terminate_win32_tree(300, win32_ops=ops) == [310][:0]
+
+
+def test_win32_job_ends_members_and_preserves_a_breakaway_worker():
+    native = NativeWin32Job()
+    job = native.ops()
+
+    assert native.limit_flags == 0x00000800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    assert native.limit_size == ctypes.sizeof(process._JobExtendedLimitInformation)
+    job.assign_process(456)
+    job.resume_process(456)
+    native.spawn_child(457, creation_flags=0)
+    native.spawn_child(458, creation_flags=process.WIN32_CREATE_BREAKAWAY_FROM_JOB)
+
+    job.terminate()
+
+    assert native.events.index(("assign", 456)) < native.events.index(("resume", 700))
+    assert native.terminated_members == {456, 457}
+    assert native.breakaways == {458}
+    job.close()
+    assert native.closed == [456, 900, 700, 800]
+
+
+def test_win32_job_closes_when_breakaway_configuration_fails():
+    native = NativeWin32Job()
+    native.set_ok = False
+
+    with pytest.raises(OSError, match="SetInformationJobObject failed"):
+        native.ops()
+
+    assert native.closed == [800]
+
+
+def test_win32_job_limits_match_the_64_bit_windows_layout():
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        pytest.skip("checks the 64-bit Windows job ABI")
+
+    assert ctypes.sizeof(process._JobBasicLimitInformation) == 64
+    assert ctypes.sizeof(process._IoCounters) == 48
+    assert ctypes.sizeof(process._JobExtendedLimitInformation) == 144

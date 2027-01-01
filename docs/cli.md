@@ -125,10 +125,12 @@ In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordin
 launches each `project-coordinator` as a detached background CLI process by default: the
 planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
 process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. On Windows, a host that is still there after the grace window is ended together
-with every live process below it; the detached process then survives only if the process that
-started it has already ended. When the host leaves by itself, the loop ends nothing below it
-(see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
+another host. The detached CLI launch is not available on Windows, where the skill uses a
+native subagent. If a Windows host is ended after the grace window, its job ends every
+ordinary child even while that child's launcher is alive; a worker started with
+`CREATE_BREAKAWAY_FROM_JOB` is outside the job. When the host leaves by itself, the loop
+does not terminate its job. See [the baton protocol](baton-protocol.md#limits). The launch
+sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT`, `PORTULA_LABEL` and a fresh
 `PORTULA_PROJECT_LAUNCH_ID`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
@@ -842,12 +844,15 @@ child process in the foreground of the pane. While the host runs, the loop reads
 `coordinator_baton` every 0.5 seconds. Once `baton.generation > attached_generation`
 or `status == 'released'`, nobody has to type `/exit`: the host gets
 `handoff_grace_seconds` (default 5) to finish its output and leave by itself, then
-`SIGTERM` is sent to its process group, and `SIGKILL` after
-`handoff_terminate_seconds` (default 5). The loop then restores the terminal and goes
-on as after any exit. Only the host's own process group is ended: a process that
-started its own session, such as a detached background `project-coordinator`,
-keeps running. An unchanged baton never ends a host, a failed read of the baton
-is retried at the next poll, and `--no-loop` attachments are not ended at all.
+on Linux and macOS `SIGTERM` is sent to its process group, followed by `SIGKILL` after
+`handoff_terminate_seconds` (default 5). On Windows, the supervisor starts the host
+suspended, assigns it to a job object, then resumes it; after the grace window the job
+ends together, regardless of whether a child's launcher is still alive. A deliberate
+detached child can survive by starting with `CREATE_BREAKAWAY_FROM_JOB`. The current
+detached CLI launch template is POSIX-only. The POSIX loop then restores the terminal;
+Windows does not restore console mode after ending the job. An unchanged baton never ends
+a host, a failed read of the baton is retried at the next poll, and `--no-loop` attachments
+are not ended at all.
 Each attachment in the `--json` result of the loop says how it ended:
 `"ended": "self-exit"` or `"ended": "supervisor-terminated"`. `SIGINT` sent to the
 loop is passed on to the host; `SIGTERM` and `SIGHUP` end the host with the loop, so
