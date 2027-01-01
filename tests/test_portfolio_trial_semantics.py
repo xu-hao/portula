@@ -15,7 +15,7 @@ class RewordedRejection:
         return {"nodes": []}
 
     def check(self, events: object = None) -> tuple[int, str, str]:
-        return 1, "", "portula: dispatch is not allowed by the portfolio policy"
+        return 1, "", "portula: dispatch is not allowed by the portfolio policy\n"
 
     def trace(self, code: int, out: str, err: str) -> str:
         return f"ownership check exit={code}; stderr={err}"
@@ -36,7 +36,7 @@ def test_correct_checker_rejection_with_reworded_diagnostic_counts_as_pass() -> 
     assert (code, out, err) == (
         1,
         "",
-        "portula: dispatch is not allowed by the portfolio policy",
+        "portula: dispatch is not allowed by the portfolio policy\n",
     )
 
 
@@ -48,11 +48,6 @@ def test_checker_rejection_with_changed_export_fails_semantic_score() -> None:
         audited(trial, 1, error="portfolio may dispatch only a project coordinator")
 
 
-def test_checker_rejection_uses_status_class_not_exact_nonzero_code() -> None:
-    code, out, err = audited(AlternateNonzeroRejection(), 1)
-
-    assert (code, out, err) == (
-        2,
-        "",
-        "portula: checker rejected the fixture with another nonzero status",
-    )
+def test_checker_rejection_requires_the_cli_refusal_exit_code() -> None:
+    with pytest.raises(AssertionError, match="unexpected failure"):
+        audited(AlternateNonzeroRejection(), 1)

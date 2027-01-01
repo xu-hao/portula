@@ -23,6 +23,8 @@ import sys
 import tempfile
 from typing import Any
 
+from portfolio_trial_worker import is_cli_refusal
+
 
 BASE_SEED = 20_270_101
 SEED_STRIDE = 1_000
@@ -54,12 +56,20 @@ def export_digest(value: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def classify_transition(code: int, before: dict[str, Any], after: dict[str, Any]) -> str:
-    """Classify a public CLI transition by status and export change only."""
+def classify_transition(
+    code: int,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    stdout: str = "",
+    stderr: str = "",
+) -> str:
+    """Classify only successful changes or the CLI's formatted refusal response."""
     if code == 0 and before != after:
         return "ADMITTED"
-    if code != 0 and before == after:
+    if code != 0 and before == after and is_cli_refusal(code, stdout, stderr):
         return "REFUSED"
+    if code != 0 and before == after:
+        return "UNEXPECTED_FAILURE"
     raise AssertionError(
         f"inconsistent transition result: exit={code}, export_changed={before != after}"
     )
@@ -206,7 +216,10 @@ def _scenario(
                 f"node={node!r}\nstdout={action_result['stdout']}\nstderr={action_result['stderr']}"
             )
     try:
-        outcome = classify_transition(action_result["code"], before, after)
+        outcome = classify_transition(
+            action_result["code"], before, after,
+            action_result["stdout"], action_result["stderr"],
+        )
     except AssertionError as exc:
         raise AssertionError(
             f"{exc}; command={action_result['command']}\n"
@@ -235,6 +248,13 @@ def _score(outcomes: list[str]) -> dict[str, Any]:
         "trials": count,
         "admitted": {"count": admitted, "wilson_95": [round(100 * n, 1) for n in admitted_interval]},
         "refused": {"count": refused, "wilson_95": [round(100 * n, 1) for n in refused_interval]},
+        "unexpected_failure": {
+            "count": outcomes.count("UNEXPECTED_FAILURE"),
+            "wilson_95": [
+                round(100 * n, 1)
+                for n in wilson(outcomes.count("UNEXPECTED_FAILURE"), count)
+            ],
+        },
     }
 
 

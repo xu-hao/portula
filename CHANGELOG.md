@@ -28,13 +28,17 @@
 - Add separate checker-detection and transition-enforcement evidence for portfolio
   dispatch. The existing C1–C8, N1–N5 and X1–X8 checker trials run 32 seeds per
   case: each before and after arm returns all 672/672 expected checker verdicts
-  [99.4%, 100%] (the X1–X8 counterexamples are detected 256/256 [98.5%, 100%],
+  [99.4%, 100%] (95% Wilson; the X1–X8 counterexamples are detected 256/256 [98.5%, 100%],
   and the C/N controls are accepted 416/416 [99.1%, 100%]). These exported-state
   trials do not measure whether a revision admits or refuses a CLI transition.
-  Checker rejection scores use the exit-status class and an unchanged event export;
-  diagnostic wording appears only in failure traces.
+  Checker refusals require exit 1, empty stdout, an unchanged event export and one
+  `portula: ` stderr line. Tracebacks, exception text and other failures do not count.
+  X7 also checks the public registration transition under each source arm, with its
+  synthetic export-edit checker case in a separate store. The after arm uses
+  `origin/main` at `96c4092586c101d3a25fac6264a3f61894ceb7ac`.
   A separate paired public-CLI probe runs 32 seeds per operation across active
-  and waiting portfolios with default and custom IDs. For leaf-worker
+  and waiting portfolios with default and custom IDs; rates use 95% Wilson
+  intervals. For leaf-worker
   registration, reviewer registration, re-parenting a leaf-worker, and changing
   a direct project-coordinator to leaf-worker, the pre-#132 CLI admitted each
   operation 32/32 [89.3%, 100%], while the #132 CLI refused each 32/32 [89.3%,
@@ -50,9 +54,10 @@
   --id probe-register-project-coordinator-20274101 --role project-coordinator
   --project P --parent PF --host claude --session-id
   session-probe-register-project-coordinator-20274101 --json` (exit 0); the
-  same leaf-worker registration command above was refused (exit 1). The probe
-  scores exit status and event-export change, not diagnostic wording, and saves
-  the before/after event exports for every attempt. `pytest-probability` remains
+  same leaf-worker registration command above was refused by `origin/main` at
+  `96c4092586c101d3a25fac6264a3f61894ceb7ac` (exit 1, empty stdout and a single
+  `portula: ` stderr line). Unexpected failures were 0/384. The probe saves the
+  before/after event exports for every attempt. `pytest-probability` remains
   test and development only. The trial suites were run on Linux and not on
   Windows or macOS (#133).
 

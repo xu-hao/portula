@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,23 @@ from typing import Any
 
 
 STRIP_PREFIXES = ("PORTULA_", "CLAUDE_", "CODEX_", "AGY_", "ANTIGRAVITY_")
+_CLI_EXCEPTION_TEXT = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z_]\w*(?:Error|Exception|Warning)(?:Group)?|SystemExit|"
+    r"KeyboardInterrupt|StopIteration)(?::|\b)"
+)
+
+
+def is_cli_refusal(code: int, stdout: str, stderr: str) -> bool:
+    """Recognize one formatted CLI error, not an arbitrary failed process."""
+    message = stderr[len("portula: "):-1] if stderr.startswith("portula: ") else ""
+    return (
+        code == 1
+        and stdout == ""
+        and stderr.startswith("portula: ")
+        and stderr.endswith("\n")
+        and len(stderr.splitlines()) == 1
+        and _CLI_EXCEPTION_TEXT.search(message) is None
+    )
 
 
 def shuffled_mapping(values: dict[str, Any], rng: random.Random) -> dict[str, Any]:
@@ -64,6 +82,28 @@ class Trial:
         stdout.write(parser_stdout.getvalue())
         stderr.write(parser_stderr.getvalue())
         result = (int(code), stdout.getvalue(), stderr.getvalue())
+        self.commands.append({"argv": argv, "code": result[0], "stdout": result[1], "stderr": result[2]})
+        return result
+
+    def public_command(self, argv: list[str]) -> tuple[int, str, str]:
+        """Run the tested checkout's CLI in a child process and preserve its streams."""
+        command = [sys.executable, "-m", "portula", *argv, "--json"]
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(STRIP_PREFIXES)}
+        env["PORTULA_STATE_DIR"] = str(self.state)
+        env["HOME"] = str(self.work / "home")
+        env["XDG_CONFIG_HOME"] = str(self.work / "xdg-config")
+        env["XDG_STATE_HOME"] = str(self.work / "xdg-state")
+        env["PYTHONPATH"] = str(self.root / "src")
+        proc = subprocess.run(
+            command,
+            cwd=self.work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        result = (proc.returncode, proc.stdout, proc.stderr)
         self.commands.append({"argv": argv, "code": result[0], "stdout": result[1], "stderr": result[2]})
         return result
 
@@ -231,8 +271,10 @@ def audited(trial: Trial, expected_code: int, expected_epics: dict[str, str] | N
             events: dict[str, Any] | None = None) -> tuple[int, str, str]:
     verify_tree(trial)
     code, out, err = trial.check(events)
-    expected_class = "accepted" if expected_code == 0 else "rejected"
-    actual_class = "accepted" if code == 0 else "rejected"
+    expected_class = "accepted" if expected_code == 0 else "refused"
+    actual_class = "accepted" if code == 0 else (
+        "refused" if is_cli_refusal(code, out, err) else "unexpected failure"
+    )
     if actual_class != expected_class or not trial.last_export_unchanged:
         trace = trial.trace(code, out, err)
         trace += f"\nexpected exit class={expected_class}; observed exit class={actual_class}"
@@ -250,9 +292,12 @@ def audited(trial: Trial, expected_code: int, expected_epics: dict[str, str] | N
 
 
 def run_case(case: str, seed: int, root: Path, scratch: Path,
-             checker_root: Path | None = None) -> tuple[bool, str]:
+             checker_root: Path | None = None,
+             public_transition_expected: str = "REFUSED") -> tuple[bool, str]:
     if not scratch.is_dir():
         return False, f"trial scratch directory does not exist: {scratch}"
+    if public_transition_expected not in {"ADMITTED", "REFUSED"}:
+        return False, f"invalid public transition expectation: {public_transition_expected!r}"
     sys.path.insert(0, str(root / "src"))
     try:
         with tempfile.TemporaryDirectory(prefix="trial-", dir=scratch) as raw:
@@ -390,6 +435,30 @@ def run_case(case: str, seed: int, root: Path, scratch: Path,
                 audited(trial, 1, error="S: redundant epic coordinator ES")
             elif case == "X7":
                 trial.remember()
+                public_work = trial.work / "x7-public-transition"
+                public_work.mkdir()
+                public_trial = Trial(
+                    trial.root, public_work, public_work / "state", seed, trial.checker_root
+                )
+                before = public_trial.events()
+                code, out, err = public_trial.public_command([
+                    "org", "register", "--id", "X7-direct-worker", "--role", "leaf-worker",
+                    "--project", "P", "--parent", trial.portfolio, "--host", "claude",
+                    "--session-id", "session-X7-direct-worker", "--agent-id", "agent-X7-direct-worker",
+                ])
+                after = public_trial.events()
+                if code == 0 and before != after:
+                    transition = "ADMITTED"
+                elif is_cli_refusal(code, out, err) and before == after:
+                    transition = "REFUSED"
+                else:
+                    transition = "UNEXPECTED_FAILURE"
+                if transition != public_transition_expected:
+                    raise AssertionError(
+                        f"X7 public registration expected {public_transition_expected}, "
+                        f"observed {transition}; "
+                        f"exit={code}; stdout={out.strip()}\nstderr={err.strip()}"
+                    )
                 events = trial.events()
                 for event in events["events"]:
                     if event["node_id"] == "WA1":
@@ -421,7 +490,11 @@ def run_case(case: str, seed: int, root: Path, scratch: Path,
 def main(argv: list[str]) -> int:
     root, case, seed_text, scratch_text = argv[:4]
     checker_root = Path(argv[4]) if len(argv) > 4 else None
-    passed, trace = run_case(case, int(seed_text), Path(root), Path(scratch_text), checker_root)
+    public_transition_expected = argv[5] if len(argv) > 5 else "REFUSED"
+    passed, trace = run_case(
+        case, int(seed_text), Path(root), Path(scratch_text), checker_root,
+        public_transition_expected,
+    )
     print(json.dumps({"case": case, "seed": int(seed_text), "passed": passed, "trace": trace}))
     return 0
 

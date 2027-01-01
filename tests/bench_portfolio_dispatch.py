@@ -32,11 +32,14 @@ def bench_portfolio_dispatch(case: str) -> None:
         raise AssertionError(f"pytest-probability ran {case} more than {TRIALS_PER_CASE} times")
     seed = BASE_SEED + CASES.index(case) * SEED_STRIDE + run
     source = Path(os.environ.get("PORTULA_TRIAL_SOURCE", ROOT)).resolve()
+    checker = Path(os.environ.get("PORTULA_TRIAL_CHECKER", ROOT)).resolve()
+    x7_transition_expected = os.environ.get("PORTULA_TRIAL_X7_TRANSITION", "REFUSED")
     scratch = Path(os.environ.get("PORTULA_TRIAL_SCRATCH", tempfile.gettempdir()))
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("PORTULA_", "CLAUDE_", "CODEX_", "AGY_", "ANTIGRAVITY_"))}
     proc = subprocess.run(
-        [sys.executable, str(WORKER), str(source), case, str(seed), str(scratch), str(ROOT)],
+        [sys.executable, str(WORKER), str(source), case, str(seed), str(scratch), str(checker),
+         x7_transition_expected],
         cwd=source,
         env=env,
         capture_output=True,
