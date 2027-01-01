@@ -255,9 +255,16 @@ for complete copy-ready instructions.
 
 ## 4. Bubble-up Q&A relay, cross-project routing, and org-chart hygiene
 
-Do not post recurring status banners. When a project coordinator needs an owner
-ruling or live approval, mark its row `waiting`, ask the owner concisely, then
-mark it `active`, forward the answer, and end the turn.
+Do not post recurring status banners. Check `portula org --json` for `waiting`
+project rows regularly while projects run, including when no coordinator has
+sent a direct message. The project coordinator records the complete question
+and choices on its owning ticket and marks its project row `waiting`; a direct
+message to the portfolio is only an extra wake-up and never replaces either
+durable record. The portfolio must surface waiting questions even if a host
+holds or expires a direct message. After the owner answers, record the ruling
+on the ticket, mark the row `active`, forward the answer, and end the turn.
+Never change a host's message-delivery or approval settings unless the owner
+explicitly asks. A delivered message does not count as the owner's approval.
 
 Keep a project's work inside its charter. Record cross-project dependencies and
 send them to the owning project's existing coordinator. Resume the same paused
