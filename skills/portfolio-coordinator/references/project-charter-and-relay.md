@@ -122,7 +122,9 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
   existing descendants.
 - For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`,
   `PORTULA_PARENT_NODE="<owner_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"` in the
-  command wrapping `agr exec`.
+  resolved `agr exec` launch using the shared `detach` function below.
+  Set `child_role`, `owner_node`, `child_label`, `task`, `checkpoint` and a distinct
+  private run directory per delegated worker before calling it.
 - For a nested CLI subprocess passively inheriting `PORTULA_ROLE`, `PORTULA_PARENT_NODE`
   and `PORTULA_LABEL`, the session-start hook uses `/proc` ancestry to find the nearest
   live tracked non-baton ancestor. When the claimed parent and role match that ancestor's
@@ -234,6 +236,15 @@ process has its own session and process group, so it keeps running.
 
 ### Detached launch template
 
+Use this helper for every routed detached CLI assignment. Pass the stable charter
+or ticket as `task` and the latest handoff, retained job IDs and owner gates as
+`checkpoint`. For delegated workers set `child_role`, `owner_node` and
+`child_label` to the planned role, actual coordinator ID and ticket label.
+Use a new private run folder per assignment. The launcher enrolls immediately
+after session registration. Treat an enrollment failure as an existing launch
+requiring reconciliation, never authorization to launch another.
+
+
 `$dir` is the project's **run folder**: private, outside every repository and
 outside any host's session scratch, for example
 `${XDG_STATE_HOME:-$HOME/.local/state}/portula-coordinator/<project>`. Shell
@@ -252,9 +263,9 @@ as_project() {
       -u PORTULA_PROJECT_LAUNCH_ID \
       -u CLAUDE_SESSION_ID -u CODEX_THREAD_ID \
       -u AGY_CONVERSATION_ID -u ANTIGRAVITY_CONVERSATION_ID \
-      PORTULA_ROLE=project-coordinator \
-      PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}" \
-      PORTULA_PROJECT="$project" PORTULA_LABEL="$project: $goal" \
+      PORTULA_ROLE="${child_role:-project-coordinator}" \
+      PORTULA_PARENT_NODE="${owner_node:-baton:${PORTULA_BATON_NAME:-portfolio}}" \
+      PORTULA_PROJECT="$project" PORTULA_LABEL="${child_label:-$project: $goal}" \
       "$@"
 }
 
@@ -264,6 +275,14 @@ detach() (
   for tool in "$1" setsid flock; do
     command -v "$tool" >/dev/null || { echo "detach: no $tool on PATH" >&2; exit 1; }
   done
+  route=
+  if [ "${1##*/}" = agr ]; then
+    for arg in "$@"; do case "$arg" in route-*) route=$arg;; esac; done
+    [ -n "$route" ] && [ -n "${task:-}" ] && [ -n "${checkpoint:-}" ] || {
+      echo "detach: give the resolved route, task and checkpoint before launch" >&2
+      exit 2
+    }
+  fi
   # Only the owner may enter the run folder; the coordinator keeps your umask.
   mkdir -p "$dir" && chmod 700 "$dir" || exit 1
   # One launch at a time from this folder, so that check and start cannot interleave.
@@ -281,7 +300,18 @@ detach() (
     echo "$$" >"$1" && shift && exec "$@"
   ' sh "$dir/pid" "$@" \
     </dev/null >>"$dir/launch.log" 2>&1 9>&-
-  for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done
+  for _ in $(seq 50); do
+    if [ -s "$dir/pid" ]; then
+      [ -n "$route" ] || exit 0
+      portula recover track --pid "$(cat "$dir/pid")" --task "$task" --route "$route" \
+        --checkpoint "$checkpoint" --watch 9>&- || {
+        echo "detach: inspect the existing launch and route; do not launch a duplicate" >&2
+        exit 1
+      }
+      exit 0
+    fi
+    sleep 0.1
+  done
   echo "detach: nothing started; see $dir/launch.log" >&2
   exit 1
 )
@@ -344,6 +374,13 @@ and never add permission-bypass flags yourself.
 
 ### Record and recover
 
+Before launch use `task=<stable-ticket-or-charter>` and
+`checkpoint="<worktree, head, retained checks and decisions>"`. For delegated CLI
+workers also set `owner_node`, `child_role`, `child_label` and a private `dir`
+per assignment. Invoke `detach` with the exact resolved argv. It records and arms
+automatically, including delegated CLI children. Check the receipt and never
+repeat a launch when registration is uncertain.
+
 Apply this at **every** coordinator level to detached `agr exec` projects,
 epics, workers and reviews. In the recorded launch checkout, while the process
 runs, verify the tracker claim, current project, exact org session, route and PID.
@@ -357,7 +394,7 @@ portula recover track "$node_id" --task "$task" --route "$route_id" \
 
 Enroll only routes approved for automatic continuation. For a new cost,
 unsettled permission or owner question keep the assignment waiting.
-Use the launch PID, never a helper hook PID. Repeat the command with the latest
+The template runs this step itself with the real launch PID. Update the
 checkpoint when ownership, worktree, branch/head, PR, reviewer, check or landing
 IDs change. Include all inherited waits and approval boundaries. Run
 `portula recover stop "$node_id"` **before** deliberate termination, transfer or
@@ -378,7 +415,7 @@ On a handback, first compare the task, parent chain, route, exact session and
 process with the latest checkpoint, ticket comments, worktree, retained reviews,
 check and landing requests. Preserve the current assignee and work already in
 flight. Verify any resumed PID and session before refreshing the run folder's PID
-and rearming. Never replay the launch or submit a second gate.
+and updating the run folder. A verified resume is already armed. Never replay the launch or submit a second gate.
 
 If the exact route cannot continue, hand the same scope to the nearest living
 coordinator automatically. The project coordinator owns leaves. The portfolio

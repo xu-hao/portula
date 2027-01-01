@@ -162,6 +162,8 @@ coordinator enrolls its live routes for automatic recovery. See the
 
 ### portula recover
 
+The skill’s normal `detach agr exec` invocation enrolls projects and workers and arms the watcher.
+The optional node argument defaults to the recorded descendant of the live launch.
 Run from the launch checkout with the same private state directory and approved
 routing environment. After registration and route attachment:
 
@@ -172,6 +174,12 @@ portula recover track "$node" --task "$ticket" --pid "$launch_pid" --route "$rou
 
 Use a stable charter or ticket identifier. Include worktree, head, open reviews,
 retained checks and landing IDs and outstanding decisions in the checkpoint.
+The normal skill launcher binds projects and delegated CLI workers itself.
+On every exact verified resume the watcher adopts the fresh worker generation and
+keeps watching for a further interruption. Repeated scans of the same generation
+preserve the saved receipt. Use the stable checkpoint for retained work. Put a
+pending question, permission gate or owner hold in the checkpoint before exit,
+even when the org row has not yet moved to waiting.
 Repeat `track` with the same binding to update it. Keep prompts and secrets out
 of the checkpoint. Use the PID of the detached launch group leader, which
 may differ from the hook's PID. `--watch` arms a detached Linux poller in the
@@ -187,7 +195,7 @@ accept `agr send`. Native handles require coordinator reconciliation.
 - `portula recover stop NODE` removes a binding. Run it before stopping the
   worker. Mark owner questions and approval waits as waiting before exit,
   and finish completed, stopped or paused rows with their outcome.
-- After a handback or exact resume, verify the route and PID, reconcile any
+- After a handback, verify delivery and current ownership, reconcile any
   unconfirmed dispatch, stop the old binding and track the verified live
   assignment with a fresh checkpoint. For an unavailable route the designated
   coordinator runs normal eligible successor selection. A blocked delivery

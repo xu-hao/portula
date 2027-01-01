@@ -187,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     recovery = subparsers.add_parser("recover", parents=[common], help="Reconcile detached assignments.")
     operations = recovery.add_subparsers(dest="operation", required=True)
     track = operations.add_parser("track", parents=[common], help="Bind a live assignment to its authorized route.")
-    track.add_argument("node")
+    track.add_argument("node", nargs="?", help="Delegate ID, or resolve the launch hook by ancestry.")
     track.add_argument("--route", required=True)
     track.add_argument("--pid", required=True, type=int)
     track.add_argument("--task", required=True)

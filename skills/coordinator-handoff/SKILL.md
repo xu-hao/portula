@@ -105,7 +105,7 @@ it, and its latest ledger events.
 For an enrolled Linux project, run `portula recover arm`, `portula recover scan`
 and `portula recover status` before waiting or dispatching. Reconcile even stale
 active rows against current tracker ownership, retained jobs and checkpoints.
-Use the [detached handback procedure](../portfolio-coordinator/references/project-charter-and-relay.md#record-and-recover).
+Use the detached recovery procedure in the portfolio-coordinator skill.
 Preserve any unresolved delivery claim across host changes. Arm
 `portula recover wait` as the portfolio's background task.
 

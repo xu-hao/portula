@@ -321,6 +321,15 @@ before this check and before state-file writes.
 
 ## Recovering an interrupted assignment
 
+The same routed `detach` template registers projects and workers before returning.
+It waits for the exact session hook beneath the live launcher, then verifies the
+route before installing the detached watch. A missing hook or uncertain launch
+requires inspection of the existing route. A checkpoint that records an owner
+question, permission gate or pause parks recovery even on an active row. The
+wording check is conservative and cannot parse every possible tracker comment.
+Record deliberate waits on the row itself and keep the project charter current.
+
+
 The objective is to minimize unattended time in seconds per unfinished task subject
 to at most one recovery dispatch per recorded interruption. A durable **claim**
 reserves that dispatch. If delivery is uncertain, preserving the claim may leave
@@ -371,6 +380,7 @@ deliveries. Inspect the route before reassigning an uncertain claim.
 | Empty registry or quiet, identical process | No intervention | 0 |
 | Exited worker, living registered coordinator | Coordinator receives the existing check ID | 1 |
 | Portfolio away, coordinator gone, exact session eligible | Same conversation resumed | 1 |
+| Two verified launch generations each exit | Same route rearmed automatically | 2 total |
 | Two simultaneous scans then two restarts | First receipt retained | 1 total |
 | Waiting, paused, stopped or completed | Parked or removed | 0 |
 | Exhausted quota or pending review | Blocked until eligibility is verified | 0 |
@@ -378,9 +388,12 @@ deliveries. Inspect the route before reassigning an uncertain claim.
 
 `portula recover wait` wakes the owning host task once for an event. Status retains
 the reason and next action. Repeated hooks retain the same assignment. The
-coordinator verifies a resumed owner and updates the checkpoint before rearming.
-This bounds a crash loop to one attempt per enrollment. A second process failure
-before rearming needs coordinator reconciliation. A fresh route requires its own
+coordinator updates the checkpoint as work advances.
+After an acknowledged exact resume, verify the same conversation and route, a
+new worker and the returned launcher generation. Keep the watch armed for this
+generation. If that process dies a second time, the two distinct exits allow two
+deliveries, one per exit, with a fresh owner, approval and quota check each time.
+There is no automatic retry of a blocked or uncertain result. A fresh route requires its own
 verified enrollment. A tracker-only change, lost session, stale checkpoint,
 inaccessible route or different machine cannot be inferred safely. A process
 that hangs while still alive needs separate diagnosis. The registry and lock

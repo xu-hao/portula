@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import shutil
@@ -39,6 +40,41 @@ def _birth(pid: int) -> str | None:
     if fields[0] in (b"Z", b"X"):
         return None
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + fields[19].decode()
+
+
+def _enroll(args: argparse.Namespace, store: BatonStore, jobs: dict, cwd: Path, env: Mapping[str, str]) -> dict:
+    """Wait for the normal host hook, without ever inferring a session from recency."""
+    launch_birth = _birth(args.pid)
+    if not launch_birth:
+        raise PortulaError("recover: launch already ended; inspect its output and do not relaunch")
+    deadline = time.monotonic() + 30
+    while True:
+        nodes = {n["node_id"]: n for n in store.list_org_nodes()}
+        if not args.node:
+            for row in nodes.values():
+                if row["status"] != "active" or not row["pid"] or not row["session_id"]:
+                    continue
+                if row["pid"] == args.pid or args.pid in ancestor_pids(row["pid"]):
+                    args.node = row["node_id"]
+                    break
+        if args.node:
+            return _track(args, store, jobs, cwd, env)
+        if _birth(args.pid) != launch_birth or time.monotonic() >= deadline:
+            raise PortulaError("recover: verify missing session registration; do not duplicate the launch")
+        time.sleep(0.1)
+
+
+def _held(text: str) -> bool:
+    """Conservative fallback for an active row whose checkpoint records an unresolved hold."""
+    return bool(re.search(
+        r"\b(?:waiting|paused|parked|do not (?:resume|restart)|owner (?:question|decision|approval|ruling)"
+        r"|approval required|awaiting (?:the )?owner|trust prompt|payment required|blocked by owner)\b",
+        text, re.IGNORECASE,
+    ))
+
+
+def _watching(job: dict) -> bool:
+    return job["state"] in ("watching", "resumed")
 
 
 def _track(
@@ -181,7 +217,10 @@ def _reconcile(job: dict, jobs: dict, store: BatonStore, env: Mapping[str, str],
     if not node or any(node[k] != job[k] for k in _IDENTITY):
         raise PortulaError("assignment changed; verify its current owner")
     chain = _ancestry(node, nodes)
-    if any(n["status"] != "active" for n in chain):
+    if (any(n["status"] != "active" for n in chain)
+            or _held(job["checkpoint"]) or _held(job["key"][2])
+            or any(_held(n["label"] or "") or _held(jobs.get(n["node_id"], {}).get("checkpoint", ""))
+                   for n in chain)):
         job["state"] = "parked"
         return
     if _birth(job["worker"]["pid"]) == job["worker_birth"]:
@@ -239,19 +278,32 @@ def _reconcile(job: dict, jobs: dict, store: BatonStore, env: Mapping[str, str],
     if owner is job:
         if reply["mode"] != "resumed":
             raise PortulaError("route already live; inspect its worker")
-        job["state"] = "resumed"
+        # A positive receipt and a fresh generation of this very route are both required.
+        generation = {k: v for k, v in job.items() if k != "worker"}
+        fresh = _checked_route(generation, env)
+        worker = fresh.get("worker_process")
+        if (not isinstance(worker, dict) or type(worker.get("pid")) is not int
+                or job["pid"] not in [worker["pid"], *ancestor_pids(worker["pid"])]
+                or fresh.get("run_state") != "running" or fresh.get("worker_alive") is not True):
+            raise PortulaError("adopt the confirmed resume after its route worker attaches")
+        birth = _birth(worker["pid"])
+        if not birth or worker == job["worker"] or _birth(job["pid"]) != job["birth"]:
+            raise PortulaError("confirm the replacement worker generation")
+        job.update(state="resumed", worker=worker, worker_birth=birth,
+                   deliveries=job.get("deliveries", 0) + 1)
     else:
         if reply["mode"] != "live":
             raise PortulaError("coordinator changed during delivery; verify receipt")
         job["state"] = "handed-back"
     job["mode"] = reply["mode"]
+    job.pop("reported", None)
     job.pop("reason", None)
     job.pop("next", None)
 
 
 def _arm(store: BatonStore, env: Mapping[str, str], jobs: dict) -> None:
     """One detached poller survives a pane switch. Called with the registry locked."""
-    if not any(job["state"] == "watching" for job in jobs.values()):
+    if not any(_watching(job) for job in jobs.values()):
         return
     root = store.roots.state_root
     watcher = root / "recovery-watcher.json"
@@ -308,7 +360,8 @@ def _operate(store: BatonStore, args: argparse.Namespace, cwd: Path, env: Mappin
                 atomic_write(path, json.dumps(jobs) + "\n")
 
             if args.operation == "track":
-                jobs[args.node] = _track(args, store, jobs, cwd, env)
+                binding = _enroll(args, store, jobs, cwd, env)
+                jobs[args.node] = binding
                 save()
             elif args.operation == "stop":
                 if args.node not in jobs:
@@ -317,14 +370,16 @@ def _operate(store: BatonStore, args: argparse.Namespace, cwd: Path, env: Mappin
                 save()
             elif args.operation in ("scan", "watch"):
                 for job in jobs.values():
-                    if job["state"] != "watching":
+                    if not _watching(job):
                         continue
+                    previous = (job["state"], job["birth"])
                     try:
                         _reconcile(job, jobs, store, env, save)
                     except (OSError, ValueError, subprocess.SubprocessError, PortulaError, KeyError, TypeError) as exc:
                         job.update(state="blocked", reason=str(exc),
                                    next="Verify delivery, quota, permissions and owner before rearming or routing a successor")
-                    if job["state"] != "watching":
+                    if (job["state"], job["birth"]) != previous:
+                        job.pop("reported", None)
                         save()
                         print(json.dumps(job), file=out, flush=True)
             if args.operation == "arm" or (args.operation == "track" and args.watch):
@@ -336,7 +391,7 @@ def _operate(store: BatonStore, args: argparse.Namespace, cwd: Path, env: Mappin
                         save()
                         print(json.dumps(job), file=out, flush=True)
                         return
-            if args.operation not in ("watch", "wait") or not any(j["state"] == "watching" for j in jobs.values()):
+            if args.operation not in ("watch", "wait") or not any(_watching(j) for j in jobs.values()):
                 if args.operation == "watch":
                     watcher = path.with_name("recovery-watcher.json")
                     refuse_symlink(watcher)

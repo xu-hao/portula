@@ -191,7 +191,7 @@ never dispatches a leaf worker or reviewer:
      `PORTULA_PARENT_NODE`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes
      this pane's identity. The child's `session-start` hook adds
      `<project_node_id>` (`<host>:<session_id>`) under `baton:<name>`; confirm it
-     in `portula org --json` and [track the routed launch](references/project-charter-and-relay.md#record-and-recover) immediately.
+     in `portula org --json` and [confirm the automatic route enrollment](references/project-charter-and-relay.md#record-and-recover) immediately.
    - For a resolved native plan, call `spawn_agent`, `Agent`, `swarm` or
      `invoke_subagent` only with its exact `invocation.parameters`. A native
      subagent **stops when this TUI exits**, handoffs included: tell the owner.
@@ -242,7 +242,9 @@ each worker one repository, route and run its gate from that checkout, and close
 the route there with its measured outcome. Verify project and worker rows in
 `portula org --json` before dispatch or recursive cleanup.
 
-Use the resolved plan from section 2 exactly. CLI workers receive their
+Use the resolved plan from section 2 exactly. Every supported detached CLI
+launch, including work delegated by a project or epic, uses the shared `detach`
+function with task and checkpoint set. Check its receipt before ending the turn. CLI workers receive their
 `PORTULA_ROLE`, `PORTULA_PARENT_NODE` and `PORTULA_LABEL` in the wrapping command.
 Native tools receive only the plan's exact parameters; register or repair their
 org rows explicitly when hooks omit a parent. A detached coordinator marks its
