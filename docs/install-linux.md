@@ -317,10 +317,9 @@ If you see `coord: tmux is required but was not found on PATH`, install tmux. If
 Claude Code 2.1.358 showed these notices for a message from a detached
 coordinator running with bypassed permission prompts:
 
-```text
-Held peer message — … not delivered to Claude (1 held). The sending session's permission mode class doesn't match this session's. Review it below, or set "crossSessionInbound" to "accept".
-A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.
-```
+> Held peer message — … not delivered to Claude (1 held). The sending session's permission mode class doesn't match this session's. Review it below, or set "crossSessionInbound" to "accept".
+>
+> A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.
 
 These exact notice lines are an owner observation from Claude Code 2.1.358;
 other versions may word them differently. The first says Claude Code held the

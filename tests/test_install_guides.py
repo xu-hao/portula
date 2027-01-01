@@ -69,8 +69,6 @@ def test_install_guide_commands_are_platform_specific():
             if language == "json":
                 json.loads(block['commands'])
                 continue
-            if language == "text":
-                continue
             assert language == shell
             for line in block['commands'].splitlines():
                 assert not foreign_forms.search(line), f'{platform} guide has foreign shell syntax: {line}'
