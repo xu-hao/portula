@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -16,7 +17,7 @@ import time
 import pytest
 
 import conftest
-from portula import coord, failover, process, tui
+from portula import cli, coord, failover, process, tui
 from portula.config import load_config
 from portula.store import BatonStore
 from portula.validation import HANDOFF_TRIGGERS, PortulaError
@@ -28,7 +29,7 @@ from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixt
     tmux_calls,
     user_config,
 )
-from test_coord_supervisor import HANDOFF, STAY, Hosts, alive, ends
+from test_coord_supervisor import HANDOFF, STAY, Hosts, _start_loop, alive, ends, process_state, wait_until
 from test_quota_refresh import FAKE_AGR, NOW, FakeAgr, agent, at, raw_snapshot
 
 # What the fake `agr` does before it answers as the one of the quota tests does: it can be slow,
@@ -445,12 +446,7 @@ def test_a_waiting_node_under_the_baton_pauses_the_failover_until_it_clears(
     hosts: Hosts, agr: Agr, fake_tmux_bin: Path
 ) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
-    # The owner answers after the supervisor has looked at least once.
-    hosts.write(
-        "agy",
-        "while not (OUT / 'paused').exists():\n    time.sleep(0.05)\n"
-        "time.sleep(1.2)\nportula('org', 'update', 'billing-epic', '--status', 'active')\nnote('agy.answered')\n" + STAY,
-    )
+    hosts.write("agy", TERM_NOTED + STAY, startup_delay=4)
     hosts.write("codex")
     code, out, err = run_cli(["coord", "--host", "agy", "--no-attach", "--json"], cwd=hosts.repo, env=hosts.env)
     assert code == 0, err
@@ -460,19 +456,29 @@ def test_a_waiting_node_under_the_baton_pauses_the_failover_until_it_clears(
         hosts, "billing-epic", "--role", "epic-coordinator", "--parent", "billing", "--status", "waiting",
         "--label", "billing: awaiting owner approval of the upload",
     )
+
     watched = fake_tmux_bin / "tmux_calls.jsonl"
+    with _start_loop(
+        hosts, "--now", NOW, "--tmux-socket", tmux["socket"], "--tmux-session", tmux["session"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as loop:
+        try:
+            wait_until(lambda: "failover paused" in watched.read_text(encoding="utf-8"))
+            wait_until(lambda: hosts.has("agy.staying"))
+            assert handoffs(hosts) == [(1, "start", None, "agy")]
+            assert alive(hosts.note("agy.pid"))
+            code, updated, err = run_cli(
+                ["org", "update", "billing-epic", "--status", "active", "--json"],
+                cwd=hosts.repo, env=hosts.env,
+            )
+            assert code == 0, err
+            assert json.loads(updated)["node"]["status"] == "active"
+            out, log = loop.communicate(timeout=30)
+            assert loop.returncode == 0, log
+        finally:
+            loop.kill()
 
-    def told() -> None:  # lets the host go on once the status bar says why nothing happens
-        while "failover paused" not in (watched.read_text(encoding="utf-8") if watched.exists() else ""):
-            time.sleep(0.05)
-        (hosts.out / "paused").touch()
-
-    teller = threading.Thread(target=told, daemon=True)
-    teller.start()
-    result, log = run_loop(hosts, "--tmux-socket", tmux["socket"], "--tmux-session", tmux["session"])
-    teller.join(timeout=5)
-
-    assert hosts.has("agy.answered"), "the baton moved while the owner's approval was pending"
+    result = json.loads(out[out.index("{"):])
     assert ends(result) == [("agy", "supervisor-terminated"), ("codex", "self-exit")]
     assert handoffs(hosts)[-1] == (2, "quota-exhausted", "agy", "codex")
     assert len(log_lines(log, "failover paused, billing-epic is waiting")) == 1
@@ -762,13 +768,17 @@ def test_a_host_that_gets_the_baton_back_is_told_again_why_nothing_happens(
 
 
 def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_failed_over(
-    hosts: Hosts, agr: Agr
+    hosts: Hosts, agr: Agr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
-    hosts.write("agy", "while not (OUT / 'moved').exists():\n    time.sleep(0.02)\nnote('agy.left')\nsys.exit(7)\n")
+    # The host takes longer to leave than the supervisor's next look at the baton. Unless the
+    # test holds that look back until the host has exited, the supervisor ends the host itself.
+    hosts.write(
+        "agy",
+        "while not (OUT / 'moved').exists():\n    time.sleep(0.02)\ntime.sleep(3)\nnote('agy.left')\nsys.exit(7)\n",
+    )
     hosts.write("codex")
     hosts.start()
-    config = load_config(start_dir=hosts.repo)
 
     class Busy(BatonStore):
         """The supervisor's next read of the baton fails once, and the host has left before it asks again."""
@@ -784,12 +794,19 @@ def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_fa
         def get_baton(self, name: str):  # type: ignore[no-untyped-def]
             if self.failing:
                 self.failing = False
+                wait_until(lambda: hosts.has("agy.left") and process_state(hosts.note("agy.pid")) == "Z")
                 raise sqlite3.OperationalError("database is locked")
             return super().get_baton(name)
 
-    result = coord.run_coord_loop(
-        store=Busy(config.roots), config=config, name="portfolio", env={**os.environ, **hosts.env}, now=NOW
+    # Use the CLI entry point in-process so only the store implementation is substituted.
+    monkeypatch.setattr(cli, "BatonStore", Busy)
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["_coord-run", "--name", "portfolio", "--json", "--now", NOW],
+        cwd=hosts.repo, env={**os.environ, **hosts.env}, stdout=out, stderr=err,
     )
+    assert code == 0, err.getvalue()
+    result = json.loads(out.getvalue())
 
     assert ends(result) == [("agy", "self-exit"), ("codex", "self-exit")]
     assert result["attachments"][0]["returncode"] == 7
