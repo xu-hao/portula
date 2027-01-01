@@ -423,6 +423,49 @@ def test_without_a_snapshot_source_it_reports_instead_of_raising(
     assert detail in result["refresh"]["detail"]
 
 
+@pytest.mark.parametrize(
+    "first, later, reason, detail",
+    [
+        (None, r"C:\Native\agr.exe", "agr_not_found", "'agr' was not found on PATH"),
+        (r"C:\R&D\agr.cmd", None, "agr_refused", "cmd.exe"),
+        (None, None, "agr_not_found", "'agr' was not found on PATH"),
+        (r"C:\R&D\agr.cmd", r"C:\R&D\agr.cmd", "agr_refused", "cmd.exe"),
+    ],
+    ids=["missing-then-native", "refused-then-missing", "still-missing", "still-refused"],
+)
+def test_an_unavailable_source_keeps_the_first_lookup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    first: str | None,
+    later: str | None,
+    reason: str,
+    detail: str,
+) -> None:
+    lookups: list[tuple[str, str | None]] = []
+
+    def find(command: str, *, path: str | None) -> str | None:
+        lookups.append((command, path))
+        return first if len(lookups) == 1 else later
+
+    monkeypatch.setattr(quota, "find_executable", find)
+    monkeypatch.setattr(quota, "is_batch_file", lambda path: path.lower().endswith(".cmd"))
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("unavailable agr was launched")
+    )
+
+    result = refresh_usage_snapshot(CoordConfig(), env={"PATH": "injected-path"}, now=NOW)
+
+    assert result["snapshot"] is None
+    assert result["refresh"] == {
+        "outcome": "skipped",
+        "reason": reason,
+        "detail": result["refresh"]["detail"],
+        "triggers": [],
+        "attempted_at": None,
+    }
+    assert detail in result["refresh"]["detail"]
+    assert lookups == [("agr", "injected-path")]
+
+
 def test_a_snapshot_command_that_fails_is_still_an_error(agr: FakeAgr) -> None:
     (agr.folder / "show.json").write_text("not json", encoding="utf-8")
 

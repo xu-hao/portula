@@ -39,6 +39,10 @@ RULE_PERCENTAGES = "portula_percentages"
 _AGY_BUCKETS: tuple[str, ...] = ("gemini", "3p")
 
 
+class _AgrNotFound(PortulaError):
+    """The default agr executable was absent when its command was resolved."""
+
+
 def _refuse_altered_arguments(argv: list[str]) -> list[str]:
     """Return *argv*, unless it is a Windows batch file with text that ``cmd.exe`` would act on.
 
@@ -90,7 +94,7 @@ def resolve_quota_cmd(
 
     agr_path = find_executable(DEFAULT_QUOTA_CMD[0], path=path_str)
     if agr_path is None:
-        raise PortulaError(
+        raise _AgrNotFound(
             "quota: 'agr' was not found on PATH and [coord].quota_cmd is not configured; "
             "install agroute (for example via gardenia host setup), set [coord].quota_cmd, "
             "or use handoff --to explicitly"
@@ -689,10 +693,10 @@ def refresh_usage_snapshot(
 ) -> dict[str, object]:
     """Return ``{"snapshot": ..., "refresh": ...}``, probing first when evidence is outdated.
 
-    ``snapshot`` is ``None`` only when there is no snapshot source: ``[coord].quota_cmd`` is
-    ``[]``, or it is unset and ``agr`` is absent. An optional probe that is unavailable is
-    reported in ``refresh``, never raised. A snapshot command that fails raises
-    ``PortulaError``, as in :func:`fetch_usage_snapshot`.
+    ``snapshot`` is ``None`` only when there is no usable snapshot source: ``[coord].quota_cmd``
+    is ``[]``, or it is unset and ``agr`` is absent or refused as an unsafe batch-file path.
+    An optional probe that is unavailable is reported in ``refresh``, never raised.
+    A snapshot command that fails raises ``PortulaError``, as in :func:`fetch_usage_snapshot`.
 
     ``refresh`` holds ``outcome`` (``fresh``, ``refreshed`` or ``skipped``), ``reason`` and
     ``detail`` for a skip, the ``triggers`` found, and ``attempted_at`` when this call ran the
@@ -741,7 +745,7 @@ def refresh_usage_snapshot(
         except PortulaError as exc:
             if coord.quota_cmd is not None:
                 missing = "quota_disabled"
-            elif find_executable(DEFAULT_QUOTA_CMD[0], path=env_map.get("PATH")) is None:
+            elif isinstance(exc, _AgrNotFound):
                 missing = "agr_not_found"
             else:
                 missing = "agr_refused"  # found, but a batch file that cmd.exe would not run as written
