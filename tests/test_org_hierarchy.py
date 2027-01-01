@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import subprocess
 
@@ -681,6 +682,7 @@ def test_claude_and_agy_helper_discovery_preserves_baton_and_tracks_multi_layer_
     store = store_for(repo)
     claude_baton, _ = store.start_baton(
         name="ops",
+        role="project-coordinator",
         host="claude",
         start_dir=repo,
         session_id="claude-coord-1",
@@ -690,8 +692,7 @@ def test_claude_and_agy_helper_discovery_preserves_baton_and_tracks_multi_layer_
     claude_env = build_baton_env_vars(claude_baton, state_root=store.roots.state_root)
     env_file = tmp_path / "claude.env"
 
-    # Claude subagent inside coordinator: inherits PORTULA_ROLE=portfolio-coordinator, must NOT become
-    # portfolio-coordinator, must NOT alter baton, must NOT touch CLAUDE_ENV_FILE, and prints {}.
+    # A helper inherits the project environment. Its hook records its own role and leaves the baton alone.
     code, out, err = run_cli(
         ["hook", "session-start", "--host", "claude", "--now", "2026-12-20T12:01:00Z"],
         cwd=repo,
@@ -745,6 +746,7 @@ def test_claude_and_agy_helper_discovery_preserves_baton_and_tracks_multi_layer_
     # Antigravity 3-layer hierarchy: baton:agy-ws -> agy:conv-epic -> agy:conv-leaf
     agy_baton, _ = store.start_baton(
         name="agy-ws",
+        role="project-coordinator",
         host="agy",
         start_dir=repo,
         session_id="conv-root",
@@ -788,7 +790,7 @@ def test_claude_and_agy_helper_discovery_preserves_baton_and_tracks_multi_layer_
     assert store.get_baton("agy-ws")["session_id"] == "conv-root"  # type: ignore[index]
     agy_tree = run_json(["org", "--baton", "agy-ws", "--now", "2026-12-20T12:06:00Z"], cwd=repo)
     assert [(n["node_id"], n["role"], n["depth"]) for n in agy_tree["nodes"]] == [  # type: ignore[index]
-        ("baton:agy-ws", "portfolio-coordinator", 0),
+        ("baton:agy-ws", "project-coordinator", 0),
         ("agy:conv-epic", "epic-coordinator", 1),
         ("agy:conv-leaf", "leaf-worker", 2),
     ]
@@ -807,7 +809,8 @@ def test_delegated_roles_register_in_org_nodes_and_cannot_move_batons(
     repo: Path, role: str
 ) -> None:
     run_json(
-        ["coord", "--name", "ops", "--host", "codex", "--no-attach", "--now", "2026-12-20T13:00:00Z"],
+        ["coord", "--name", "ops", "--role", "project-coordinator", "--host", "codex", "--no-attach",
+         "--now", "2026-12-20T13:00:00Z"],
         cwd=repo,
     )
     sid = f"sid-{role}"
@@ -933,6 +936,8 @@ def test_org_register_update_done_env_inference_and_validation(repo: Path) -> No
             "coord",
             "--name",
             "parent-ws",
+            "--role",
+            "project-coordinator",
             "--host",
             "claude",
             "--no-attach",
@@ -1104,6 +1109,8 @@ def test_all_five_org_formats_mobile_widths_and_mermaid_escaping(repo: Path) -> 
             "coord",
             "--name",
             "parent-ws",
+            "--role",
+            "project-coordinator",
             "--host",
             "claude",
             "--no-attach",
@@ -1286,11 +1293,15 @@ def test_all_five_org_formats_mobile_widths_and_mermaid_escaping(repo: Path) -> 
 
 
 def test_org_update_refuses_status_role_and_baton_drift_on_baton_nodes(repo: Path) -> None:
-    for ws, stamp in (("umbrella", "2026-12-21T09:00:00Z"), ("ops", "2026-12-21T09:01:00Z")):
-        run_json(
-            ["coord", "--name", ws, "--host", "claude", "--no-attach", "--now", stamp],
-            cwd=repo,
-        )
+    run_json(
+        ["coord", "--name", "umbrella", "--host", "claude", "--no-attach", "--now", "2026-12-21T09:00:00Z"],
+        cwd=repo,
+    )
+    run_json(
+        ["coord", "--name", "ops", "--role", "project-coordinator", "--host", "claude", "--no-attach",
+         "--now", "2026-12-21T09:01:00Z"],
+        cwd=repo,
+    )
 
     baton_status = store_for(repo).get_baton("ops")["status"]  # type: ignore[index]
     assert baton_status in ("pending_launch", "active")
@@ -1312,7 +1323,7 @@ def test_org_update_refuses_status_role_and_baton_drift_on_baton_nodes(repo: Pat
     assert node is not None
     assert (node["status"], node["role"], node["baton"], node["label"], node["finished_at"]) == (
         "active",  # every unreleased baton shows as an active node
-        "portfolio-coordinator",
+        "project-coordinator",
         "ops",
         None,
         None,
@@ -1330,7 +1341,7 @@ def test_org_update_refuses_status_role_and_baton_drift_on_baton_nodes(repo: Pat
             "--parent",
             "baton:umbrella",
             "--role",
-            "portfolio-coordinator",
+            "project-coordinator",
             "--baton",
             "ops",
             "--now",
@@ -1354,7 +1365,7 @@ def test_org_update_refuses_status_role_and_baton_drift_on_baton_nodes(repo: Pat
 def test_helper_discovery_honors_explicit_role_and_keeps_refined_role_on_refire(repo: Path) -> None:
     store = store_for(repo)
     store.start_baton(
-        name="ops",
+        name="ops", role="project-coordinator",
         host="claude",
         start_dir=repo,
         session_id="claude-coord-1",
@@ -1513,32 +1524,69 @@ def test_native_worker_follows_reparented_cli_project(repo: Path, host: str) -> 
     assert node is not None and node["status"] == "done"
 
 
-def test_native_claude_worker_keeps_explicit_project_parent_on_refire(repo: Path) -> None:
+@pytest.mark.parametrize("host", ["claude", "agy"])
+def test_native_project_bootstrap_and_worker_dispatch(repo: Path, host: str) -> None:
     store = store_for(repo)
-    store.start_baton(name="portfolio", host="claude", start_dir=repo, session_id="root", status="active")
+    store.start_baton(name="portfolio", host=host, start_dir=repo, session_id="root", status="active")
 
-    def fire(agent: str) -> None:
-        code, _, err = run_cli(
-            ["hook", "session-start", "--host", "claude"], cwd=repo,
-            stdin_text=json.dumps({"session_id": "root", "agent_id": agent, "agent_type": "reviewer"}),
+    def fire(payload: dict[str, str]) -> None:
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", host], cwd=repo, stdin_text=json.dumps(payload),
         )
-        assert (code, err) == (0, "")
+        assert (code, json.loads(out), err) == (0, {}, "")
 
-    project = "claude:root:proj-a"
-    worker = "claude:root:worker-b"
-    fire("proj-a")
-    run_json(["org", "update", project, "--role", "project-coordinator"], cwd=repo)
-    fire("worker-b")
-    node = store.get_org_node(worker)
-    assert node is not None and node["parent_node_id"] == "baton:portfolio"
-    run_json(
-        ["org", "update", worker, "--parent", project, "--role", "leaf-worker", "--label", "Issue #9"],
-        cwd=repo,
+    if host == "claude":
+        project_payload = {"session_id": "root", "agent_id": "proj-a", "agent_type": "general-purpose"}
+        worker_payload = {**project_payload, "agent_id": "worker-b", "agent_type": "reviewer"}
+        project, worker = "claude:root:proj-a", "claude:root:worker-b"
+        project_sid, agent = "root", "proj-a"
+    else:
+        project_payload = {"conversationId": "proj-a", "parentConversationId": "root"}
+        worker_payload = {"conversationId": "worker-b", "parentConversationId": "proj-a"}
+        project, worker = "agy:proj-a", "agy:worker-b"
+        project_sid, agent = "proj-a", None
+
+    fire(project_payload)
+    assert store.get_org_node(project) is None
+
+    # Exercise the shipped bootstrap with the same payload and launch handle a host supplies.
+    from markdown_it import MarkdownIt
+
+    reference = (
+        Path(__file__).resolve().parents[1]
+        / "skills/portfolio-coordinator/references/project-charter-and-relay.md"
     )
-    fire("worker-b")
+    block, = [
+        token.content for token in MarkdownIt().parse(reference.read_text(encoding="utf-8"))
+        if token.type == "fence" and token.info == f"sh native-{host}-project"
+    ]
+    register, inspect = (shlex.split(line) for line in block.splitlines())
+    for command in (register, inspect):
+        assert command[0] == "portula"
+    created = run_json(register[1:], cwd=repo)["node"]
+    nodes = run_json(inspect[1:], cwd=repo)["nodes"]
+    row, = [n for n in nodes if n["node_id"] == project]
+    assert (row["parent_node_id"], row["role"], row["status"], row["project"]) == (
+        "baton:portfolio", "project-coordinator", "active", "billing",
+    )
+    assert (row["host"], row["session_id"], row["agent_id"]) == (host, project_sid, agent)
+    assert (row["fiber_id"], row["label"]) == (created["fiber_id"], "billing: ship billing")
+
+    fire(worker_payload)
+    if host == "claude":
+        assert store.get_org_node(worker) is None
+        run_json(
+            ["org", "register", "--role", "leaf-worker", "--host", host, "--session-id", "root",
+             "--agent-id", "worker-b", "--parent", project, "--label", "Issue #9"], cwd=repo,
+        )
+    else:
+        run_json(["org", "update", worker, "--label", "Issue #9"], cwd=repo)
+    fire(worker_payload)
     node = store.get_org_node(worker)
     assert node is not None
-    assert (node["parent_node_id"], node["role"], node["label"]) == (project, "leaf-worker", "Issue #9")
+    assert (node["parent_node_id"], node["role"], node["project"], node["label"]) == (
+        project, "leaf-worker", "billing", "Issue #9",
+    )
     run_json(["org", "done", project, "--recursive"], cwd=repo)
     node = store.get_org_node(worker)
     assert node is not None and node["status"] == "done"
@@ -1732,7 +1780,8 @@ def test_org_done_recursive_completes_multi_level_subtree_safely(repo: Path) -> 
         )
 
     run_json(
-        ["coord", "--name", "child-ops", "--host", "agy", "--no-attach", "--now", "2026-12-27T09:10:00Z"],
+        ["coord", "--name", "child-ops", "--role", "epic-coordinator", "--host", "agy", "--no-attach",
+         "--now", "2026-12-27T09:10:00Z"],
         cwd=repo,
     )
     run_json(

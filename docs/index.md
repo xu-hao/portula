@@ -25,6 +25,7 @@ quickstart
 cli
 baton-protocol
 detached-coordinators
+coordinator-work-tree
 quota-exhaustion
 causal-ledger
 mux-backend

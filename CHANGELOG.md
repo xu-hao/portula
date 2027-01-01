@@ -7,7 +7,7 @@
 - On Windows, each supervised host now starts suspended and is assigned to a per-host job
   object before it can create children. Handoff and release end the job, so a detached
   worker can survive while its launcher remains active when it was created with
-  `CREATE_BREAKAWAY_FROM_JOB`. The detached CLI launch remains POSIX-only; Linux and macOS
+  `CREATE_BREAKAWAY_FROM_JOB`. The detached CLI launch remains Linux-only; Linux and macOS
   process-group behavior is unchanged. Unexpected supervisor errors end the active job before
   propagating, and startup cleanup failures are reported with the startup error; an unconfirmed
   process exit is never reported as a clean startup. GitHub Actions run `53099983797`, associated with
@@ -20,7 +20,32 @@
   3.11) and `164447471303` (Windows / Python 3.15) passed the detached-worker regression,
   and suite jobs `164447471615` and `164447471659` passed both injected cleanup tests.
   Nested-job assignment refusal, native `TerminateJobObject` failure, outer-job breakaway
-  restrictions, and a Windows detached CLI launch remain untested (#92).
+  restrictions, and a Windows detached CLI launch remain untested (#92). At head
+  `deab9c4db176668365f39c3fc7bd02690c205788`, Windows run `53110178061` passed all four
+  native and suite jobs on Python 3.11 and 3.15; both suite jobs reported 1,397 passed and
+  357 skipped.
+
+- Require portfolio work to pass through its project coordinator, and reject every
+  other role under an active or waiting portfolio on registration, re-parenting or
+  role change, including custom portfolio IDs. Keep the same project coordinator
+  across each live project's checkpoint and fail closed when an in-flight coordinator
+  or worker lacks the identity needed to prove continuity. Older incomplete
+  checkpoints now report indeterminate continuity; operators must confirm and record
+  the existing identity before establishing a fresh checkpoint. The native launch
+  workflow registers Claude or Antigravity projects by host identity and verifies
+  their rows before dispatch. The immediate-child rule preserves tracker ancestry
+  and in-flight coordinator and worker identities; the work-tree report covers its
+  nested counts, controls and counterexamples. The checker compares tracker ancestry
+  with an org event export and identifies incorrect dispatch, changed ancestry,
+  coordinator substitution, unknown or changed host/session/agent identity, and lost
+  or relaunched work. The portfolio skill also requires a resolved route plan. At
+  reviewed head `1ee66bd2c9c5b6b539d35aa737009038c7bd42b1`, Windows run `53093292184`
+  passed native and suite jobs on Python 3.11 and 3.15; both then-existing identity
+  regressions passed in both suite jobs. At head
+  `2cf0883393d330dae9b285557f2c6c23f5f48c24`, Windows run `53108778837` passed native
+  and suite jobs on Python 3.11 and 3.15; the round-6 project-coordinator continuity and
+  indeterminate-identity regressions passed in both suite jobs, each with 1,469
+  passed and 357 skipped. macOS was not run (#132).
 
 - Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
   when that is worth more) instead of portula's own percentages. The active host is left when

@@ -233,7 +233,7 @@ WRITES = {
     "coord-child": ["coord", "--name", "new", "--parent", "ops", "--host", "claude", "--no-attach"],
     "release": ["handoff", "--release", "--name", "ops"],
     "handoff": ["handoff", "--to", "agy", "--name", "ops"],
-    "register": ["org", "register", "--role", "reviewer", "--id", "rev", "--parent", "baton:ops"],
+    "register": ["org", "register", "--role", "project-coordinator", "--id", "project:first", "--parent", "baton:ops"],
 }
 
 
@@ -286,7 +286,7 @@ def test_the_first_write_upgrades_the_store_in_place(legacy: Legacy, tmp_path: P
         assert (batons["new"]["role"], batons["new"]["parent_name"]) == ("project-coordinator", "ops")
 
     # The next write finds nothing left to upgrade.
-    legacy.json("org", "register", "--role", "leaf-worker", "--id", "later", "--parent", "baton:ops")
+    legacy.json("org", "register", "--role", "project-coordinator", "--id", "later", "--parent", "baton:ops")
     assert {"baton:ops", "later"} <= {n["node_id"] for n in legacy.json("org", "--all")["nodes"]}
 
 

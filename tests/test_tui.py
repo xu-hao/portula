@@ -22,16 +22,16 @@ from test_coord_handoff import fake_tmux_bin, init_git_repo, write_executable  #
 
 SIZES = [(100, 32), (80, 24)]
 NOW = "2026-12-20T15:00:00Z"
-# The layers in tree order: a portfolio above a project, its baton and that one's child
-# baton, then an epic with a worker and a reviewer.
+# The layers in tree order: a portfolio, its project and child coordinators,
+# then an epic with a worker and a reviewer.
 TREE = [
     ("pf:all", "portfolio-coordinator", ""),
     ("pj:portula", "project-coordinator", "└─ "),
     ("baton:ops", "portfolio-coordinator", "   └─ "),
-    ("baton:ops-api", "project-coordinator", "      ├─ "),
-    ("epic:19", "epic-coordinator", "      └─ "),
-    ("leaf:21", "leaf-worker", "         ├─ "),
-    ("rev:21", "reviewer", "         └─ "),
+    ("baton:ops-api", "project-coordinator", "      └─ "),
+    ("epic:19", "epic-coordinator", "         └─ "),
+    ("leaf:21", "leaf-worker", "            ├─ "),
+    ("rev:21", "reviewer", "            └─ "),
 ]
 
 
@@ -64,7 +64,7 @@ def store(repo: Path) -> BatonStore:
         now="2026-12-20T12:03:00Z",
     )
     register(
-        node_id="epic:19", role="epic-coordinator", parent_node_id="baton:ops", host="agy",
+        node_id="epic:19", role="epic-coordinator", parent_node_id="baton:ops-api", host="agy",
         label="Org chart epic", now="2026-12-20T12:04:00Z",
     )
     register(
@@ -265,29 +265,28 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
                 "▼ pf:all",
                 "└─ ▼ pj:portula",
                 "   └─ ▼ baton:ops",
-                "  ├─baton:ops-api",
-                "      └─ ▼ epic:19",
-                "         ├─ leaf:21",
-                "         └─ rev:21",
+                    "  └─▼baton:ops-api",
+                    "   └─▼epic:19",
+                    "    ├─leaf:21",
+                    "    └─rev:21",
             ]
             if size[0] >= 100
             else [
                 "▼ pf:all",
                 "└─▼pj:portula",
                 " └─▼baton:ops",
-                "  ├─b:ops-api",
-                "  └─▼epic:19",
-                "   ├─leaf:21",
-                "   └─rev:21",
+                    "  └─▼ops-api",
+                    "   └─▼epic:19",
+                    "    ├─leaf:21",
+                    "    └─rev:21",
             ]
         )
         assert column(app, "org", "NODE") == expected_initial_nodes
         assert rendered_table_column(app, "org", "NODE") == expected_initial_nodes
-        # epic:19 is an epic-coordinator (tier 2) directly under portfolio-coordinator baton:ops (tier 0),
-        # so the ledger grades it as a layer_skip_fork violation and TUI marks its STATE with `!`.
-        assert column(app, "org", "STATE") == ["active", "active", "active", "active", "!active", "active", "waiting"]
+        # The epic coordinator is under its project coordinator, so the full tree is valid.
+        assert column(app, "org", "STATE") == ["active", "active", "active", "active", "active", "active", "waiting"]
         assert column(app, "org", "HOST") == ["claude", "claude", "codex", "codex", "agy", "codex", "claude"]
-        assert column(app, "org", "BATON") == ["—", "—", "ops", "ops-api", "ops", "ops", "ops"]
+        assert column(app, "org", "BATON") == ["—", "—", "ops", "ops-api", "ops-api", "ops-api", "ops-api"]
         assert column(app, "org", "GEN") == ["—", "—", "2", "1", "—", "—", "—"]
         assert column(app, "org", "AGE") == ["3h", "2h", "2h", "2h", "2h", "2h", "2h"]
         assert column(app, "org", "LABEL")[5] == "Issue #21 TUI"
@@ -305,14 +304,14 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         assert "id baton:ops · source baton" in detail
         assert "role portfolio-coordinator · status active · finished —" in detail
         assert "project — · baton ops · gen 2 · pid —" in detail
-        assert "parent pj:portula · children 2" in detail
+        assert "parent pj:portula · children 1" in detail
         assert "lineage pf:all → pj:portula" in detail
         assert "attach portula attach --name ops" in detail
         await pilot.press("down", "down", "down")
         await pilot.pause()
         detail = text(app, "#detail")
         assert selected(app, "org") == "leaf:21"
-        assert "project — · baton ops · gen — · pid 4242" in detail
+        assert "project — · baton ops-api · gen — · pid 4242" in detail
         assert "host codex · session codex-leaf-21 · agent —" in detail
         assert "label Issue #21 TUI" in detail
         assert "created 2026-12-20T12:05:00Z · updated 2026-12-20T12:05:00Z" in detail
@@ -322,7 +321,7 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
         # it, and the selected one is relabelled. The rows change in place around the cursor.
         kept = {key: table.get_row(key)[6] for key in ("pf:all", "baton:ops")}
         store.upsert_org_node(
-            node_id="epic:18", role="epic-coordinator", parent_node_id="baton:ops", host="agy",
+            node_id="epic:18", role="epic-coordinator", parent_node_id="baton:ops-api", host="agy",
             now="2026-12-20T12:03:30Z",
         )
         store.finish_org_node("rev:21", now="2026-12-20T14:00:00Z")
@@ -333,20 +332,20 @@ async def test_org_chart_draws_every_layer_as_a_tree_and_refreshes_in_place(
                 "▼ pf:all",
                 "└─ ▼ pj:portula",
                 "   └─ ▼ baton:ops",
-                "  ├─baton:ops-api",
-                "      ├─ epic:18",
-                "      └─ ▼ epic:19",
-                "         └─ leaf:21",
+                "  └─▼baton:ops-api",
+                    "         ├─ epic:18",
+                "   └─▼epic:19",
+                "    └─leaf:21",
             ]
             if size[0] >= 100
             else [
                 "▼ pf:all",
                 "└─▼pj:portula",
                 " └─▼baton:ops",
-                "  ├─b:ops-api",
-                "  ├─epic:18",
-                "  └─▼epic:19",
-                "   └─leaf:21",
+                "  └─▼ops-api",
+                "   ├─epic:18",
+                "   └─▼epic:19",
+                "    └─leaf:21",
             ]
         )
         assert column(app, "org", "NODE") == expected_refreshed_nodes
@@ -496,20 +495,20 @@ async def test_history_and_the_baton_role_and_host_filters(
         assert len(keys(app, "org")) == 7, "Esc keeps the current filter"
         await pick(pilot, "f", "review")
         expected_reviewer_nodes = (
-            ["▼ pf:all", "└─ ▼ pj:portula", "   └─ ▼ baton:ops", "      └─ ▼ epic:19", "         └─ rev:21"]
+            ["▼ pf:all", "└─ ▼ pj:portula", "   └─ ▼ baton:ops", "  └─▼baton:ops-api", "   └─▼epic:19", "    └─rev:21"]
             if size[0] >= 100
-            else ["▼ pf:all", "└─▼pj:portula", " └─▼baton:ops", "  └─▼epic:19", "   └─rev:21"]
+            else ["▼ pf:all", "└─▼pj:portula", " └─▼baton:ops", "  └─▼ops-api", "   └─▼epic:19", "    └─rev:21"]
         )
         assert column(app, "org", "NODE") == expected_reviewer_nodes
         assert rendered_table_column(app, "org", "NODE") == expected_reviewer_nodes
         assert "all batons · all projects · reviewer · all hosts" in text(app, "#subject")
-        assert "4 active · 1 waiting" in text(app, "#subject")
+        assert "5 active · 1 waiting" in text(app, "#subject")
         await pick(pilot, "f", "all")
         assert len(keys(app, "org")) == 7
 
         # Host.
         await pick(pilot, "o", "agy")
-        assert keys(app, "org") == ["pf:all", "pj:portula", "baton:ops", "epic:19"]
+        assert keys(app, "org") == ["pf:all", "pj:portula", "baton:ops", "baton:ops-api", "epic:19"]
         assert "all roles · agy" in text(app, "#subject")
         await pilot.press("o")
         await pilot.pause()
@@ -532,8 +531,8 @@ async def test_history_and_the_baton_role_and_host_filters(
         assert app.screen.query_one("#filter-query", Input).has_focus
         await pilot.press("escape")
         await pick(pilot, "b", "ops-a")
-        assert keys(app, "org") == ["baton:ops-api"]
-        assert "0 waiting · ops-api · all projects · all roles" in text(app, "#subject")
+        assert keys(app, "org") == ["baton:ops-api", "epic:19", "leaf:21", "rev:21"]
+        assert "3 active · 1 waiting · ops-api · all projects · all roles" in text(app, "#subject")
 
         # All three filters reach the batons.
         await pilot.press("v")
@@ -559,9 +558,9 @@ async def test_the_baton_option_scopes_the_view_from_the_start(store: BatonStore
     app = build(store, baton="ops-api", now="2026-12-20T15:00:00.123456Z")
     async with app.run_test(size=(100, 32)) as pilot:
         await loaded(pilot)
-        assert keys(app, "org") == ["baton:ops-api"]
+        assert keys(app, "org") == ["baton:ops-api", "epic:19"]
         assert text(app, "#status").endswith("· read 2026-12-20T15:00:00Z"), "times are shown to the second"
-        assert "1 active · 0 waiting · ops-api" in text(app, "#subject")
+        assert "3 active · 1 waiting · ops-api" in text(app, "#subject")
         await pilot.press("b")
         await pilot.pause()
         assert app.screen.query_one("#filter-options", OptionList).highlighted == 3
@@ -690,24 +689,36 @@ async def test_enter_shows_a_node_with_its_ancestors_children_and_baton(
             "pf:all · portfolio-coordinator · active",
             "pj:portula · project-coordinator · active · portula releases",
         ]
-        children = body[body.index("Children (2)") : body.index("Baton")]
+        children = body[body.index("Children (1)") : body.index("Baton")]
         assert "baton:ops-api · project-coordinator · active" in children
-        assert "epic:19 · epic-coordinator · active · Org chart epic" in children
         assert "Handoffs, oldest first (2)" in body and "low-credit: claude:claude-ops-1 → codex" in body
 
-        # The open modal follows the store.
+        # A nested coordinator's open modal follows the store.
         store.upsert_org_node(
-            node_id="epic:22", role="epic-coordinator", parent_node_id="baton:ops", label="Next epic",
+            node_id="epic:22", role="epic-coordinator", parent_node_id="baton:ops-api", label="Next epic",
         )
-        await until(pilot, lambda: "Children (3)" in text(app, "#show-body"), what="the next read")
-        assert "epic:22 · epic-coordinator · active · Next epic" in text(app, "#show-body")
         await pilot.press("escape")
         await pilot.pause()
         assert not app.screen.query("#show")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        body = text(app, "#show-body")
+        assert text(app, "#show-title") == "project-coordinator · baton:ops-api"
+        await until(
+            pilot,
+            lambda: "Children (2)" in text(app, "#show-body") and "epic:22" in text(app, "#show-body"),
+            what="the next read",
+        )
+        body = text(app, "#show-body")
+        assert "Children (2)" in body
+        assert "epic:19 · epic-coordinator · active · Org chart epic" in body
+        assert "epic:22 · epic-coordinator · active · Next epic" in body
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("down", "enter")
+        await pilot.pause()
 
         # A node without a baton, including children that the history filter hides.
-        await pilot.press("down", "down", "enter")
-        await pilot.pause()
         body = text(app, "#show-body")
         assert text(app, "#show-title") == "epic-coordinator · epic:19"
         assert "leaf:20 · leaf-worker · done · Issue #20 hierarchy" in body
@@ -1218,7 +1229,7 @@ async def test_p_picker_empty_state_combined_baton_host_filters_and_chat_shell_q
 ) -> None:
     store = store_for(repo)
     store.start_baton(
-        name="ops", host="claude", start_dir=repo, session_id="ops-1", status="active",
+        name="ops", role="project-coordinator", host="claude", start_dir=repo, session_id="ops-1", status="active",
         now="2026-12-20T12:00:00Z",
     )
     store.start_baton(
@@ -1226,7 +1237,7 @@ async def test_p_picker_empty_state_combined_baton_host_filters_and_chat_shell_q
         now="2026-12-20T12:00:30Z",
     )
     store.start_baton(
-        name="web", host="codex", start_dir=repo, session_id="web-1", status="active",
+        name="web", role="project-coordinator", host="codex", start_dir=repo, session_id="web-1", status="active",
         now="2026-12-20T12:00:45Z",
     )
     store.upsert_org_node(
@@ -1840,7 +1851,7 @@ async def test_expand_state_and_highlight_survive_refresh_filters_and_resize(pro
 
         # A baton filter, whose own top level is one deeper, and a role filter.
         projects.start_baton(
-            name="api", host="codex", start_dir=projects.roots.state_root.parent,
+            name="api", role="project-coordinator", host="codex", start_dir=projects.roots.state_root.parent,
             now="2026-12-20T12:30:00Z",
         )
         projects.update_org_node("baton:api", parent_node_id="pj:alpha")
@@ -1875,9 +1886,9 @@ async def test_expand_state_and_highlight_survive_refresh_filters_and_resize(pro
 
 @pytest.mark.asyncio
 async def test_new_nodes_follow_the_startup_rule(projects: BatonStore) -> None:
-    def add(node_id: str, parent: str | None, second: int) -> None:
+    def add(node_id: str, parent: str | None, second: int, role: str = "leaf-worker") -> None:
         projects.upsert_org_node(
-            node_id=node_id, role="leaf-worker", parent_node_id=parent, host="codex",
+            node_id=node_id, role=role, parent_node_id=parent, host="codex",
             now=f"2026-12-20T13:00:{second:02d}Z",
         )
 
@@ -1888,28 +1899,27 @@ async def test_new_nodes_follow_the_startup_rule(projects: BatonStore) -> None:
         add("leaf:a3", "epic:a", 1)  # under a collapsed project: hidden, and counted
         add("leaf:b2", "pj:beta", 2)  # under an expanded one: shown
         add("leaf:g1", "pj:gamma", 3)  # a leaf project's first child
-        add("pj:delta", "baton:portfolio", 4)  # a new top-level project
-        add("epic:d", "pj:delta", 5)
+        add("pj:delta", "baton:portfolio", 4, "project-coordinator")  # a new top-level project
+        add("epic:d", "pj:delta", 5, "epic-coordinator")
         add("leaf:d1", "epic:d", 6)
-        add("pf:other", None, 7)  # a new root, with a project of its own
-        add("pj:other", "pf:other", 8)
+        add("pj:other", None, 7, "project-coordinator")  # a new project root
         add("leaf:o1", "pj:other", 9)
         await refresh(pilot)
         assert column(app, "org", "NODE") == [
             "▼ baton:portfolio", "├─ ▶4 pj:alpha", "├─ ▼ pj:beta", "│  ├─ leaf:b1", "│  └─ leaf:b2",
-            "├─ ▶1 pj:gamma", "└─ ▶2 pj:delta", "▼ pf:other", "└─ ▶1 pj:other",
+            "├─ ▶1 pj:gamma", "└─ ▶2 pj:delta", "▼ pj:other", "└─ leaf:o1",
         ]
         assert selected(app, "org") == "pj:beta"
 
         # A finished descendant leaves the count; the last one takes the marker with it.
         projects.finish_org_node("leaf:a3")
         projects.finish_org_node("leaf:g1")
-        # A root that is moved below another becomes a top-level project there.
-        projects.update_org_node("pf:other", parent_node_id="baton:portfolio")
+        # A new project coordinator can be attached to the active portfolio.
+        projects.update_org_node("pj:other", parent_node_id="baton:portfolio")
         await refresh(pilot)
         assert column(app, "org", "NODE") == [
             "▼ baton:portfolio", "├─ ▶3 pj:alpha", "├─ ▼ pj:beta", "│  ├─ leaf:b1", "│  └─ leaf:b2",
-            "├─ pj:gamma", "├─ ▶2 pj:delta", "└─ ▶2 pf:other",
+            "├─ pj:gamma", "├─ ▶2 pj:delta", "└─ ▶1 pj:other",
         ]
 
         # The highlighted row is moved under a collapsed project: the highlight goes there.
@@ -1944,11 +1954,13 @@ async def test_a_node_that_left_the_store_starts_over_when_it_returns(projects: 
 async def test_a_node_first_seen_under_a_baton_filter_keeps_that_state_without_it(
     projects: BatonStore, repo: Path
 ) -> None:
-    projects.start_baton(name="api", host="codex", start_dir=repo, now="2026-12-20T12:30:00Z")
+    projects.start_baton(name="api", role="epic-coordinator", host="codex", start_dir=repo, now="2026-12-20T12:30:00Z")
     projects.update_org_node("baton:api", parent_node_id="pj:alpha")
-    for node_id, parent in (("epic:api", "baton:api"), ("leaf:api", "epic:api")):
+    for node_id, role, parent in (
+        ("epic:api", "epic-coordinator", "baton:api"), ("leaf:api", "leaf-worker", "epic:api"),
+    ):
         projects.upsert_org_node(
-            node_id=node_id, role="leaf-worker", parent_node_id=parent, now="2026-12-20T12:31:00Z",
+            node_id=node_id, role=role, parent_node_id=parent, now="2026-12-20T12:31:00Z",
         )
     app = build(projects, baton="api")
     async with app.run_test(size=(100, 32)) as pilot:

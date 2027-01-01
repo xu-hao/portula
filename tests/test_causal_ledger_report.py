@@ -1253,7 +1253,7 @@ def test_prose_first_use_worked_examples_and_structure(tmp_path: Path) -> None:
     s_v.start_baton(name="v", host="claude", start_dir=r_v, status="active", now="2026-12-29T10:00:00Z")
     s_v.upsert_org_node(node_id="p:1", role="project-coordinator", parent_node_id="baton:v", now="2026-12-29T10:00:01Z")
     s_v.upsert_org_node(node_id="e:1", role="epic-coordinator", parent_node_id="p:1", now="2026-12-29T10:00:02Z")
-    s_v.upsert_org_node(node_id="w:skip", role="leaf-worker", parent_node_id="baton:v", now="2026-12-29T10:00:03Z")
+    s_v.upsert_org_node(node_id="pf:skip", role="portfolio-coordinator", parent_node_id="p:1", now="2026-12-29T10:00:03Z")
     sr_v = org.build_org_audit(s_v)["structure_residuals"]
     assert isinstance(sr_v, dict)
     assert sr_v["total_events"] == 4 and sr_v["violation_events"] == 1
