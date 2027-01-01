@@ -335,6 +335,16 @@ process that stays behind cannot keep the call waiting.
 | `agr` found on `PATH` as a Windows batch file whose path `cmd.exe` would alter; no `quota_cmd` | `skipped`, no snapshot | `agr_refused` |
 | `quota_cmd = []` | `skipped`, no snapshot | `quota_disabled` |
 
+The unavailable-source reason and its detail describe the same executable lookup. If that
+lookup finds no `agr`, the reason is `agr_not_found`, even if an executable appears on `PATH`
+immediately afterward. If it finds a batch-file path that `cmd.exe` would alter, the reason
+is `agr_refused`, even if that file then disappears. Each failure takes 1 lookup; a second
+lookup could give a different answer and make the reason contradict the detail. Neither
+case launches a snapshot command or a probe. A later refresh call searches again and can
+recover when a usable executable is available. This keeps the diagnostic consistent; it
+does not freeze `PATH` or guarantee that a successfully resolved executable remains present
+until launch.
+
 The first snapshot command failing is an error, as it is for `handoff --check`: there is then
 nothing to evaluate.
 
@@ -395,7 +405,9 @@ nothing to evaluate.
 The decision, target, window-shape, probe and polling tables and the 124 s and 784 s totals
 are recomputed by the second file below. The \$500 running-route reserve example is checked by
 `test_credit_reserved_for_running_routes_lowers_the_host_limit`; the terms, other scenarios
-and failure tables are not:
+and failure tables are not. The first file's
+`test_an_unavailable_source_keeps_the_first_lookup_failure` checks the 1-lookup failure
+classification with changing and stable finder results:
 
 ```sh
 python -m pytest -q tests/test_quota_refresh.py tests/test_quota_refresh_report.py tests/test_agroute_host_limit.py::test_credit_reserved_for_running_routes_lowers_the_host_limit
