@@ -1,15 +1,14 @@
 """The handoff follows agroute's host limit: the command line and the pane with a stand-in `agr`."""
 
 import json
-import os
 from pathlib import Path
-import sys
 import threading
 import time
 
 import pytest
 
 from portula.config import load_config
+from portula.store import BatonStore
 from test_coord_failover import (  # noqa: F401 (hosts and agr are fixtures)
     Agr,
     agr,
@@ -26,13 +25,16 @@ from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixt
     fake_tmux_bin,
     init_git_repo,
     make_agent_usage,
+    path_with_git,
     run_cli,
     tmux_calls,
     user_config,
+    write_executable,
     write_quota_stub,
 )
 from test_coord_supervisor import STAY, Hosts
 from test_quota_refresh import NOW, at, raw_snapshot, window
+from test_zellij_backend import zellij  # noqa: F401 (in-memory backend for initial host selection)
 
 WEEK = 5 * 86400
 
@@ -84,47 +86,37 @@ class Cli:
     def __init__(self, tmp_path: Path) -> None:
         self.repo = init_git_repo(tmp_path / "repo")
         self.snapshot = tmp_path / "snapshot.json"
-        write_quota_stub(tmp_path / "bin", self.snapshot)
-        self.env = {"PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        bin_dir = tmp_path / "bin"
+        write_quota_stub(bin_dir, self.snapshot)
+        for name in ("codex", "claude", "agy", "howhard"):
+            write_executable(bin_dir / name, "")
+        self.state_root = tmp_path / "state"
+        self.env = {"PATH": path_with_git(bin_dir), "PORTULA_STATE_DIR": str(self.state_root)}
 
     def show(self, **agents: dict[str, object]) -> None:
         self.snapshot.write_text(json.dumps(raw_snapshot(**agents)), encoding="utf-8")
 
-    def text(self, *argv: str) -> str:
-        code, out, err = run_cli([*argv, "--now", NOW], cwd=self.repo, env=self.env)
+    def text(self, *argv: str, now: str = NOW) -> str:
+        code, out, err = run_cli([*argv, "--now", now], cwd=self.repo, env=self.env)
         assert code == 0, err
         return out
 
-    def json(self, *argv: str) -> dict[str, object]:
-        return json.loads(self.text(*argv, "--json"))
+    def json(self, *argv: str, now: str = NOW) -> dict[str, object]:
+        return json.loads(self.text(*argv, "--json", now=now))
 
-    def check(self) -> dict[str, object]:
-        return self.json("handoff", "--check")
+    def check(self, *, now: str = NOW) -> dict[str, object]:
+        return self.json("handoff", "--check", now=now)
 
 
 @pytest.fixture
 def cli(tmp_path: Path) -> Cli:
-    return _make_cli(tmp_path)
-
-
-def _require_posix_pane() -> None:
-    if sys.platform == "win32":
-        pytest.skip("requires POSIX host scripts and the tmux supervisor fixture")
-
-
-def _make_cli(tmp_path: Path) -> Cli:
-    _require_posix_pane()
     made = Cli(tmp_path)
+    roots = load_config(start_dir=made.repo, state_dir=made.state_root).roots
+    BatonStore(roots).start_baton(
+        name="portfolio", host="codex", start_dir=made.repo, start_repository=roots.repository(), now=NOW
+    )
     made.show()
-    made.text("coord", "--host", "codex", "--no-attach")
     return made
-
-
-def test_cli_fixture_skips_its_posix_pane_start_on_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-
-    with pytest.raises(pytest.skip.Exception, match="requires POSIX host scripts"):
-        _require_posix_pane()
 
 
 FULL = {"agy": limited(99.0), "claude": limited(99.0, week_resets_in=86400)}
@@ -254,6 +246,7 @@ def test_a_target_whose_window_has_just_reset_is_accepted_without_a_figure(cli: 
     assert cli.check()["candidate_targets"] == ["agy", "claude"], "a host with known room comes first"
 
 
+@pytest.mark.usefixtures("zellij")
 def test_the_first_host_of_a_new_baton_is_the_one_with_most_room_below_its_limit(cli: Cli) -> None:
     # Codex has the most quota left, but Claude the most below its host limit.
     cli.show(codex=limited(50.0, cutoff=60.0), claude=limited(60.0, cutoff=100.0), agy=limited(99.0))
@@ -302,19 +295,44 @@ def test_waiting_output_only_promises_automatic_handoff_when_the_pane_loop_runs(
 
 def test_auto_replaces_a_waiting_prompt_when_a_target_opens_inside_cooldown(cli: Cli) -> None:
     cli.show(codex=limited(95.0), **FULL)
-    cli.json("handoff", "--to", "codex", "--now", at(-600))
-    old = cli.json("handoff", "--auto", "--prompt", "OLD", "--now", NOW)
+    cli.json("handoff", "--to", "codex", now=at(-600))
+    old = cli.json("handoff", "--auto", "--prompt", "OLD")
     assert old["handoff_requested"] is True
 
     cli.show(codex=limited(95.0), claude=limited(0.0), agy=limited(99.0))
-    new = cli.json("handoff", "--auto", "--prompt", "NEW", "--now", NOW)
+    new = cli.json("handoff", "--auto", "--prompt", "NEW")
 
     assert (new["handed_off"], new["status"], new["handoff_requested"]) == (
         False, "cooldown_active", True
     )
-    state_root = load_config(start_dir=cli.repo).roots.state_root
-    (request,) = state_root.glob("handoff-request-*.json")
+    (request,) = cli.state_root.glob("handoff-request-*.json")
     assert json.loads(request.read_text(encoding="utf-8"))["prompt"] == "NEW"
+
+
+@pytest.fixture
+def waiting_request_without_reset_time(cli: Cli) -> Path:
+    cli.show(codex=limited(95.0, week_resets_in=None), **FULL)
+    assert cli.json("handoff", "--auto", "--prompt", "continue")["handoff_requested"] is True
+    (request,) = cli.state_root.glob("handoff-request-*.json")
+    return request
+
+
+def test_current_request_with_null_reset_stays_pending(cli: Cli, waiting_request_without_reset_time: Path) -> None:
+    request = waiting_request_without_reset_time
+    assert json.loads(request.read_text(encoding="utf-8"))["reset_at"] is None
+
+    assert cli.check(now=at(2 * WEEK))["handoff_requested"] is True
+    assert request.exists()
+
+
+def test_legacy_request_without_reset_key_is_dropped(cli: Cli, waiting_request_without_reset_time: Path) -> None:
+    request = waiting_request_without_reset_time
+    payload = json.loads(request.read_text(encoding="utf-8"))
+    del payload["reset_at"]
+    request.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert cli.check()["handoff_requested"] is False
+    assert not request.exists()
 
 
 def test_an_unknown_reset_time_is_said_to_be_unknown(cli: Cli) -> None:

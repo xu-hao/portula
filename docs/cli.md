@@ -1166,10 +1166,13 @@ replaces the request and reports `handoff_requested: true`.
 
 The request is bound to the active baton generation and the reset time of the limiting active
 window. It is dropped when that reset passes, when the active host becomes allowed again, or
-by any handoff, release or new baton. If agroute gives no reset time, portula cannot expire
-the request by time alone. A running pane loop checks again every `quota_check_seconds` and
-makes the handoff, with trigger `low-credit`, as soon as agroute allows a host, the cooldown
-has passed and no org node under the baton is `waiting`. A closed pane looks again after
+by any handoff, release or new baton. A current request with `"reset_at": null` stays loadable
+and cannot expire by time alone, while portula drops a legacy request missing the `reset_at`
+key on first read after upgrade because its age is unknown.
+
+A running pane loop checks again every `quota_check_seconds` and makes the handoff, with
+trigger `low-credit`, as soon as agroute allows a host, the cooldown has passed and no org
+node under the baton is `waiting`. A closed pane looks again after
 `portula attach`; an attachment started with `--no-loop` does not. `--pre-create` and
 `--resume-session-id` are not kept. If the active host becomes hard-exhausted while a pending
 request has no prompt, the pane uses the normal failover path and sends its recovery prompt.
