@@ -68,9 +68,36 @@ def _held(text: str) -> bool:
     """Conservative fallback for an active row whose checkpoint records an unresolved hold."""
     return bool(re.search(
         r"\b(?:waiting|paused|parked|do not (?:resume|restart)|owner (?:question|decision|approval|ruling)"
-        r"|approval required|awaiting (?:the )?owner|trust prompt|payment required|blocked by owner)\b",
+        r"|pending[ _-]+question|unanswered[ _-]+question|approval required|awaiting (?:the )?owner|trust prompt|payment required|blocked by owner)\b",
         text, re.IGNORECASE,
     ))
+
+
+def _gated(chain: list[dict], jobs: dict) -> bool:
+    """Consult each registered charter at exit and after probes, even if its org row is stale."""
+    if any(row["status"] != "active" for row in chain):
+        return True
+    for row in chain:
+        binding = jobs.get(row["node_id"], {})
+        if (binding.get("pending_question") or _held(row["label"] or "")
+                or _held(binding.get("checkpoint", "")) or _held(binding.get("key", ["", "", ""])[2])):
+            return True
+        if not binding.get("registry"):
+            continue
+        charter_file = Path(binding["registry"])
+        refuse_symlink(charter_file)
+        registry = json.loads(charter_file.read_text(encoding="utf-8"))
+        charter = registry["projects"][row["project"]]
+        if (registry.get("baton") != row["baton"] or charter.get("status") != "active"
+                or charter.get("org_node_id") not in {n["node_id"] for n in chain}
+                or "pending_question" not in charter or charter["pending_question"] is not None):
+            return True
+        for area in (charter, charter.get("charter", {})):
+            if not isinstance(area, dict) or area.get("pending_question") is not None:
+                return True
+            if area.get("status", "active") != "active":
+                return True
+    return False
 
 
 def _watching(job: dict) -> bool:
@@ -89,6 +116,7 @@ def _track(
     birth = _birth(args.pid)
     if not birth:
         raise PortulaError("recover: record the live launch PID before it exits")
+    registry = str((cwd / args.registry).absolute()) if args.registry else None
     if not node.get("project") or not node.get("parent_node_id"):
         raise PortulaError("recover: require a scoped project and delegated parent")
     if any(n["status"] != "active" for n in _ancestry(node, nodes)):
@@ -99,11 +127,21 @@ def _track(
             if (other["key"] != key or other["route"] != args.route or other["birth"] != birth
                     or other["pid"] != args.pid or any(other[k] != node[k] for k in _IDENTITY)):
                 raise PortulaError("recover: inspect and stop the previous binding before reassignment")
+            if args.answered:
+                other["pending_question"] = None
+            elif args.pending_question:
+                other["pending_question"] = args.pending_question
+            if registry:
+                if other.get("registry") not in (None, registry):
+                    raise PortulaError("recover: verify the previous registry before switching project files")
+                other["registry"] = registry
             other["checkpoint"] = args.checkpoint
             return other
         if (other["key"] == key or other["route"] == args.route
                 or (other["birth"] == birth and other["pid"] == args.pid)):
             raise PortulaError("recover: assignment already owned by " + other["node_id"])
+    if args.answered:
+        raise PortulaError("recover: cannot clear an unregistered owner question")
     # Preserve the launch claim across a route resume, without saving the host's environment.
     entries = Path(f"/proc/{args.pid}/environ").read_bytes().split(b"\0")
     launch = next((item.split(b"=", 1)[1].decode() for item in entries
@@ -122,6 +160,7 @@ def _track(
             "pid": args.pid, "birth": birth, "launch": launch, "cwd": str(cwd.resolve()),
             "checkpoint": args.checkpoint, "state": "watching"}
 
+    job.update(registry=registry, pending_question=args.pending_question or None)
     route = _checked_route(job, env)
     worker = route.get("worker_process")
     if not isinstance(worker, dict) or type(worker.get("pid")) is not int:
@@ -217,10 +256,7 @@ def _reconcile(job: dict, jobs: dict, store: BatonStore, env: Mapping[str, str],
     if not node or any(node[k] != job[k] for k in _IDENTITY):
         raise PortulaError("assignment changed; verify its current owner")
     chain = _ancestry(node, nodes)
-    if (any(n["status"] != "active" for n in chain)
-            or _held(job["checkpoint"]) or _held(job["key"][2])
-            or any(_held(n["label"] or "") or _held(jobs.get(n["node_id"], {}).get("checkpoint", ""))
-                   for n in chain)):
+    if _gated(chain, jobs):
         job["state"] = "parked"
         return
     if _birth(job["worker"]["pid"]) == job["worker_birth"]:
@@ -263,6 +299,9 @@ def _reconcile(job: dict, jobs: dict, store: BatonStore, env: Mapping[str, str],
     before = [n for n in nodes.values() if n["baton"] == job["baton"]]
     after = [n for n in latest.values() if n["baton"] == job["baton"]]
     if before != after:
+        return
+    if _gated(chain, jobs):
+        job["state"] = "parked"
         return
     message = (
         f"Recover {job['key'][2]} in {job['project']} ({job['node_id']}, {job['route']}). "

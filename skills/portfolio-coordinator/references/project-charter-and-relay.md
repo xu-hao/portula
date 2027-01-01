@@ -304,7 +304,8 @@ detach() (
     if [ -s "$dir/pid" ]; then
       [ -n "$route" ] || exit 0
       portula recover track --pid "$(cat "$dir/pid")" --task "$task" --route "$route" \
-        --checkpoint "$checkpoint" --watch 9>&- || {
+        --checkpoint "$checkpoint" --pending-question "${pending_question:-}" \
+        --registry "${registry:-}" --watch 9>&- || {
         echo "detach: inspect the existing launch and route; do not launch a duplicate" >&2
         exit 1
       }
@@ -373,6 +374,13 @@ and never add permission-bypass flags yourself.
 3. **Record and watch:** follow the procedure below before ending the turn.
 
 ### Record and recover
+
+Use the private JSON portfolio registry below. Set `registry` to its absolute
+path and `pending_question` from the current charter or task before every launch.
+Write changes atomically. Record owner questions with `--pending-question` on the
+same live binding **before** a wait. A checkpoint refresh cannot clear a hold.
+After a real ruling update the registry and checkpoint, clear the org wait and
+pass `--answered` on that same live binding.
 
 Before launch use `task=<stable-ticket-or-charter>` and
 `checkpoint="<worktree, head, retained checks and decisions>"`. For delegated CLI

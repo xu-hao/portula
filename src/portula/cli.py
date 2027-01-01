@@ -192,6 +192,10 @@ def build_parser() -> argparse.ArgumentParser:
     track.add_argument("--pid", required=True, type=int)
     track.add_argument("--task", required=True)
     track.add_argument("--checkpoint", required=True)
+    track.add_argument("--registry", help="Private portfolio JSON containing this project's charter.")
+    ruling = track.add_mutually_exclusive_group()
+    ruling.add_argument("--pending-question", help="Persist the unanswered owner question.")
+    ruling.add_argument("--answered", action="store_true", help="Record an explicit ruling on this pending question.")
     track.add_argument("--watch", action="store_true", help="Start a detached exit watcher.")
     for operation in ("scan", "watch", "status", "arm", "wait"):
         operations.add_parser(operation, parents=[common])

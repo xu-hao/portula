@@ -172,6 +172,12 @@ portula recover track "$node" --task "$ticket" --pid "$launch_pid" --route "$rou
   --checkpoint "$checkpoint" --watch
 ```
 
+Use `--registry "$registry"` to bind the live private JSON portfolio registry.
+Each project entry under `projects` records `org_node_id`, `status` and
+`pending_question` (null when settled). Portula reads the entry and nested
+charter before delivery. `--pending-question TEXT` persists a local hold across
+checkpoint edits. Clear it on the same live binding with `--answered` only after
+the actual ruling and update of the owning ticket, charter and org status.
 Use a stable charter or ticket identifier. Include worktree, head, open reviews,
 retained checks and landing IDs and outstanding decisions in the checkpoint.
 The normal skill launcher binds projects and delegated CLI workers itself.

@@ -884,12 +884,45 @@ def test_normal_route_enrolls_and_handles_two_exits(tmp_path: Path, repo: Path) 
     assert portfolio.run("portula recover stop claude:child-1").returncode == 0
 
 
-def test_active_row_with_an_unanswered_question_stays_parked(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+@pytest.mark.parametrize("hold", [
+    '--checkpoint "waiting for owner approval"',
+    '--checkpoint "pending question: Is the new scope approved?"',
+    '--checkpoint "pending_question: May the auditor proceed?"',
+    '--checkpoint "gate retained" --pending-question "May we incur this charge?"',
+])
+def test_active_row_with_an_unanswered_question_stays_parked(tmp_path: Path, repo: Path, hold: str) -> None:  # noqa: F811
     portfolio, record = routed(tmp_path, repo)
     updated = portfolio.run('portula recover track claude:child-1 --route route-one '
-                            '--pid "$(cat "$dir/pid")" --task issue-1 --checkpoint "waiting for owner approval"')
+                            '--pid "$(cat "$dir/pid")" --task issue-1 ' + hold)
     assert updated.returncode == 0, updated.stderr
+    if "--pending-question" in hold:
+        # Updating a retained gate is not an owner answer.
+        checkpoint = portfolio.run('portula recover track claude:child-1 --route route-one '
+                                   '--pid "$(cat "$dir/pid")" --task issue-1 --checkpoint "gate retained"')
+        assert checkpoint.returncode == 0, checkpoint.stderr
+    assert store_for(repo).get_org_node("claude:child-1")["status"] == "active"
     crash(repo, record)
     assert portfolio.run("portula recover scan").returncode == 0
     assert portfolio.run("portula recover scan").stdout == ""
     assert not (repo / "messages").exists()
+
+@pytest.mark.parametrize("scope", ["project", "charter"])
+def test_registry_hold_arriving_after_launch_prevents_dispatch(
+    tmp_path: Path, repo: Path, scope: str  # noqa: F811
+) -> None:
+    portfolio, record = routed(tmp_path, repo)
+    question = tmp_path / "registry.json"
+    project = {"status": "active", "org_node_id": "claude:child-1", "pending_question": None, "charter": {}}
+    snapshot = {"baton": "ops", "projects": {PROJECT: project}}
+    question.write_text(json.dumps(snapshot))
+    update = portfolio.run('portula recover track claude:child-1 --route route-one '
+                           '--pid "$(cat "$dir/pid")" --task issue-1 --checkpoint "retained gate-7" '
+                           f'--registry "{question}"')
+    assert update.returncode == 0, update.stderr
+    (project if scope == "project" else project["charter"])["pending_question"] = "Which billing option?"
+    question.write_text(json.dumps(snapshot))
+    crash(repo, record)
+    for _ in range(2):
+        assert portfolio.run("portula recover scan").returncode == 0
+    assert not (repo / "messages").exists()
+    assert json.loads(portfolio.run("portula recover status").stdout)["claude:child-1"]["state"] == "parked"

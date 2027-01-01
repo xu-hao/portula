@@ -321,6 +321,15 @@ before this check and before state-file writes.
 
 ## Recovering an interrupted assignment
 
+A structured hold survives subsequent checkpoint updates. When the portfolio
+enrolls a JSON registry, the watcher reads the current assignment and its
+ancestors' project and charter `pending_question` values both at exit and after
+route checks. Each must be clear. A missing registry or disputed owner prevents
+delivery. A recorded hold wins over an old `active` org row. Plain checkpoint
+wording such as `pending question` also suppresses delivery. The fallback cannot
+understand every language. Preserve the structured registry when answering.
+
+
 The same routed `detach` template registers projects and workers before returning.
 It waits for the exact session hook beneath the live launcher, then verifies the
 route before installing the detached watch. A missing hook or uncertain launch
