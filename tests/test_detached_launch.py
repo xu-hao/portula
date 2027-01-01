@@ -677,7 +677,11 @@ elif sys.argv[1] == 'show':
         alive = Path(f"/proc/{{pid}}/stat").read_bytes().rpartition(b")")[2].split()[0] != b"Z"
     print(json.dumps(dict(route_id=route, target_agent="claude" if route != "route-two" else "codex",
                           route_status="routed", run_state="running" if alive else "ended",
-                          worker_process=dict(pid=1 if Path("changed").exists() else pid), worker_alive=alive, needs_review=Path("review").exists())))
+                          worker_process=dict(pid=1 if Path("changed").exists() else pid), worker_alive=alive, needs_review=Path("review").exists(),
+                          price_request="fresh quote" if Path("price_request").exists() else None,
+                          approval_required=Path("approval_required").exists(),
+                          cap_met=not Path("cap_exceeded").exists(),
+                          model_mismatch=Path("model_mismatch").exists())))
 elif sys.argv[1] == 'usage':
     agent = dict(enabled=True, rate_limited=Path("exhausted").exists(), eligible_as_host_native=True,
                  session_5h=dict(used_pct=20), weekly_7d=dict(used_pct=20))
@@ -793,7 +797,9 @@ def test_worker_exit_with_a_living_supervisor_and_an_unreaped_pid(
         worker.wait(timeout=10)
 
 
-@pytest.mark.parametrize("reason", ["exhausted", "review", "uncertain"])
+@pytest.mark.parametrize("reason", [
+    "exhausted", "review", "price_request", "approval_required", "cap_exceeded", "model_mismatch", "uncertain",
+])
 def test_blocked_exit_is_reported_once(tmp_path: Path, repo: Path, reason: str) -> None:  # noqa: F811
     portfolio, record = routed(tmp_path, repo)
     (repo / reason).touch()
