@@ -156,9 +156,61 @@ conversation ID. Verify the role, live parent,
 project slug and host identity in `portula org --project PROJECT --json` before
 dispatch. See the [native registration examples](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md#native-subagent-fallback).
 
-This launch is an instruction in the skill, not a portula command: portula records the
-process in the org chart, and neither supervises nor stops it. See
-[how project coordinators outlive the portfolio TUI](detached-coordinators.md).
+The skill supplies the launch template. For detached Linux CLI assignments the
+coordinator enrolls its live routes for automatic recovery. See the
+[mechanism and failure cases](detached-coordinators.md#recovering-an-interrupted-assignment).
+
+### portula recover
+
+The skill’s normal `detach agr exec` invocation enrolls projects and workers and arms the watcher.
+The optional node argument defaults to the recorded descendant of the live launch.
+Run from the launch checkout with the same private state directory and approved
+routing environment. After registration and route attachment:
+
+```sh
+portula recover track "$node" --task "$ticket" --pid "$launch_pid" --route "$route" \
+  --checkpoint "$checkpoint" --registry "$registry" --watch
+```
+
+The routed launcher requires the live charter before starting. Immediately before launch,
+record `org_node_id: null` with the approved route as the `agr-route` handle.
+Confirm the exact org ID on receipt. Include a row for every enrolled task, including the charter itself,
+under `tasks` keyed by the exact `--task` value. Each must explicitly set
+`pending_question` to null after the owner has answered or when no question is pending. Missing or disputed evidence stops recovery.
+New bindings require `--registry "$registry"` to bind the live private JSON portfolio registry.
+Each project entry under `projects` records `org_node_id`, `status` and
+`pending_question` (null when settled). Portula reads the entry and nested
+charter before delivery. `--pending-question TEXT` persists a local hold across
+checkpoint edits. Clear it on the same live binding with `--answered` only after
+the actual ruling and update of the owning ticket, charter and org status.
+Use a stable charter or ticket identifier. Include worktree, head, open reviews,
+retained checks and landing IDs and outstanding decisions in the checkpoint.
+The normal skill launcher binds projects and delegated CLI workers itself.
+On every exact verified resume the watcher adopts the fresh worker generation and
+keeps watching for a further interruption. Repeated scans of the same generation
+preserve the saved receipt. Use the stable checkpoint for retained work. Put a
+pending question, permission gate or owner hold in the checkpoint before exit,
+even when the org row has not yet moved to waiting.
+Repeat `track` with the same binding to update it. Keep prompts and secrets out
+of the checkpoint. Use the PID of the detached launch group leader, which
+may differ from the hook's PID. `--watch` arms a detached Linux poller in the
+same store. Supported routes expose the worker process through `agr show` and
+accept `agr send`. Native handles require coordinator reconciliation.
+
+- `portula recover arm` restores a missing watcher. Managed coordinator startup
+  also does this. `scan` checks now, including rows that still say active.
+  `watch` runs the same scan immediately and continues polling in the foreground.
+- `portula recover status` prints the registry as JSON keyed by org ID.
+  `portula recover wait` is a background notification for the owning chat.
+  It returns one unreported dispatch or blockage. Re-arm it after each event.
+- `portula recover stop NODE` removes a binding. Run it before stopping the
+  worker. Mark owner questions and approval waits as waiting before exit,
+  and finish completed, stopped or paused rows with their outcome.
+- After a handback, verify delivery and current ownership, reconcile any
+  unconfirmed dispatch, stop the old binding and track the verified live
+  assignment with a fresh checkpoint. For an unavailable route the designated
+  coordinator runs normal eligible successor selection. A blocked delivery
+  requires the stated safe trigger and reconciliation first.
 
 ### Batons, names, roles, and start folders
 
