@@ -25,6 +25,14 @@
   native and suite jobs on Python 3.11 and 3.15; both suite jobs reported 1,397 passed and
   357 skipped.
 
+- Add a repeatable fake-host trial harness for portfolio dispatch transitions.
+  Controls C1–C8, nested transitions N1–N5 and counterexamples X1–X8 each run
+  32 seeded trials through the public ownership and org-tree commands. Against
+  the pre-#132 CLI all cases scored 0/32; against #132 all scored 32/32, with
+  95% Wilson intervals recorded in the coordinator work-tree report. The
+  `pytest-probability` dependency is test and development only. The new trial
+  suite was not run on Windows or macOS (#133).
+
 - Require portfolio work to pass through its project coordinator, and reject every
   other role under an active or waiting portfolio on registration, re-parenting or
   role change, including custom portfolio IDs. Keep the same project coordinator
