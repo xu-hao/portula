@@ -312,6 +312,14 @@ assignment refusal, native `TerminateJobObject` failure, breakaway under an oute
 restrictions, or a Windows detached CLI launch. Linux and macOS continue to use the
 existing process-group behavior; macOS was not run for this fix.
 
+The follow-up Windows Actions run `53105438558`, associated with fixed code head
+`8d63f4c59032874111e1917847cc43b78f6cde04` and checking out merge commit
+`d00484a5378d123111869d6a7d35b930666f3c74`, passed native jobs `164447471608`
+(Python 3.11) and `164447471303` (Python 3.15), plus suite jobs `164447471615`
+(Python 3.11) and `164447471659` (Python 3.15). The native jobs passed the detached-worker
+regression, and both suite logs show the two injected cleanup tests passing. These injected
+tests do not cover refusal by a real enclosing job or a real `TerminateJobObject` failure.
+
 ## Failing over when the holder has no quota left
 
 Everything above needs the holder's help: it runs `portula handoff`, and the pane then
@@ -623,7 +631,7 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | The OS can end the host | A process that the kernel cannot end blocks the pane. | POSIX sends `SIGTERM` and then `SIGKILL`; Windows ends the job. If Windows rejects `TerminateJobObject`, the loop errors without starting a successor and job members may remain. If a successful termination still leaves the host, either platform waits at most 10 more seconds before failing. |
 | The store can be read again | While every read fails, a handoff is not noticed. | The host can still exit by itself, and the loop then follows the baton as before. |
 | The grace window is long enough | A host that needs more than 5 seconds loses the end of its answer. | `handoff_grace_seconds`, up to 60. The state is on the tickets, not in the answer. |
-| A Windows host stays in its job unless a child deliberately breaks away | A child with `CREATE_BREAKAWAY_FROM_JOB` survives this job's termination; an ordinary child is ended with the host. An outer job can still constrain a breakaway worker. | The host starts suspended. Startup cleanup reports the assignment exception and cleanup failures together, and says when process exit cannot be confirmed. Windows native jobs covered the normal detached-worker path at the recorded merge commit, not nested-job assignment refusal, `TerminateJobObject` failure, outer-job breakaway restrictions, or a Windows detached CLI launch. |
+| A Windows host stays in its job unless a child deliberately breaks away | A child with `CREATE_BREAKAWAY_FROM_JOB` survives this job's termination; an ordinary child is ended with the host. An outer job can still constrain a breakaway worker. | The host starts suspended. Startup cleanup reports the assignment exception and cleanup failures together, and says when process exit cannot be confirmed. Native Windows jobs covered the normal detached-worker path; suite jobs passed both injected cleanup tests. Nested-job assignment refusal, native `TerminateJobObject` failure, outer-job breakaway restrictions, and a Windows detached CLI launch remain untested. |
 
 | The snapshot is right about the holder | A snapshot that wrongly shows 100% ends a host that was working, in the middle of its turn. One that wrongly shows room, or nothing, leaves an exhausted host in the pane. | The first: one wrong move per minimum interval, 1800 seconds. The second: nothing automatic; `portula handoff --to HOST` from a plain terminal moves the baton. |
 | Approvals are recorded as `waiting` nodes | An approval that was only asked in the chat does not pause the failover, and the successor does not know of it. A node stays `waiting` until its coordinator sets it back, and an exhausted holder cannot do that: the pause then lasts until a person acts. | The prompt tells the successor to reconcile the tickets first, and an approval is asked again. Nothing ends the pause by itself. The status bar names the node; `portula org update NODE --status active` ends the pause, and `portula handoff --to HOST` from a plain terminal moves the baton at once. |

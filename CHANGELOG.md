@@ -15,9 +15,12 @@
   `164430588227` (Windows / Python 3.11) and `164430588193` (Windows / Python 3.15); both
   checked out merge commit `df95ac82dffef99e64e14d69bf17f3088015b103` and passed the
   detached-worker regression with a native stand-in. That run predates this revision's
-  cleanup-failure changes. Nested-job assignment refusal, native `TerminateJobObject`
-  failure, outer-job breakaway restrictions, and a Windows detached CLI launch remain
-  untested (#92).
+  cleanup-failure changes. Follow-up run `53105438558` is associated with code head
+  `8d63f4c59032874111e1917847cc43b78f6cde04`; native jobs `164447471608` (Windows / Python
+  3.11) and `164447471303` (Windows / Python 3.15) passed the detached-worker regression,
+  and suite jobs `164447471615` and `164447471659` passed both injected cleanup tests.
+  Nested-job assignment refusal, native `TerminateJobObject` failure, outer-job breakaway
+  restrictions, and a Windows detached CLI launch remain untested (#92).
 
 - Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
   when that is worth more) instead of portula's own percentages. The active host is left when

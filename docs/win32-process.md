@@ -24,6 +24,14 @@ verified normal host-job assignment, termination, and survival of the detached
 stand-in. That run predates the cleanup-failure changes in this revision. It did
 not exercise nested-job assignment refusal, a failing `TerminateJobObject`,
 breakaway under an outer job's restrictions, or a Windows detached CLI launch.
+The follow-up Actions run `53105438558` is associated with fixed code head
+`8d63f4c59032874111e1917847cc43b78f6cde04` and checked out merge commit
+`d00484a5378d123111869d6a7d35b930666f3c74`. Its native jobs `164447471608`
+(Windows / Python 3.11) and `164447471303` (Windows / Python 3.15) passed the
+detached-worker regression. Its suite jobs `164447471615` and `164447471659`
+passed both injected cleanup tests on Windows and each reported 1,396 passed,
+357 skipped. Those tests inject API-shaped failures; they do not induce a real
+Windows nested-job refusal or native `TerminateJobObject` failure.
 
 Assumptions:
 
@@ -180,8 +188,8 @@ exception. If the final status is still live or cannot be read, the group also s
 host's exit could not be confirmed; `run_host` does not return a clean startup result. A
 later exception such as `should_stop` raising uses the active job to end the host before
 the original exception is re-raised. The injected boundary tests in
-`tests/test_coord_supervisor.py` cover both paths. The job termination failure itself has
-not been induced by the Windows integration jobs.
+`tests/test_coord_supervisor.py` cover both paths. The Windows suite jobs exercised those
+injected failures, but the native `TerminateJobObject` failure itself has not been induced.
 
 The old `terminate_win32_tree(pid)` helper still verifies process identities before
 ending a PID tree, but supervised-host cleanup no longer calls it. A live parent walk
@@ -267,9 +275,10 @@ walks through the checks.
   additional profile layouts, substituted drives, and junctions on a real volume
   remain unverified; macOS was not run for this change. Linux tests also inject
   lookup, filesystem security, and process startup. The Windows native jobs listed
-  above exercised the normal job path and detached-worker regression at their
-  recorded merge commit; this revision's injected startup-cleanup failures were not
-  run on Windows.
+  above exercised the normal job path and detached-worker regression. The follow-up
+  Windows suite jobs also ran this revision's injected startup-cleanup failures. Native
+  nested-job refusal and native `TerminateJobObject` failure remain untested, as do
+  outer-job breakaway restrictions and a Windows detached CLI launch.
 
 ## Reproduce the examples
 
