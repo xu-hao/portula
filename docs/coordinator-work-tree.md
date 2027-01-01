@@ -253,11 +253,11 @@ coordinator can still short-circuit to its parent coordinator.
 A tracker outage, unavailable route or exhausted quota requires the coordinator
 to stop and show the owner the error.
 
-## Seeded repeated trial evidence
+## Checker-detection trials
 
-**Evidence objective.** Measure the fraction of semantically equivalent seeded fixtures for which the public ownership check returns the expected verdict. Each trial records the tracker tree as `tracker.json` and the ordered runtime org export as `events.json`; these inputs stay separate. The trial also reads `portula org tree`, then checks the exported ownership with `portula org check-ownership`.
+**Evidence objective.** Measure whether the shared public ownership checker returns the expected verdict for seeded tracker and org-event exports. This is checker detection: it tests the checker against constructed states and does not count whether a revision's `org register` or `org update` command admitted or refused a transition. A trial passes when the exit status class matches, the checker leaves the event export unchanged, and any expected structured result matches. Diagnostic text appears only in failure traces. Each trial records the tracker tree as `tracker.json` and the ordered runtime org export as `events.json`; these inputs stay separate. The trial also reads `portula org tree`, then checks the exports with `portula org check-ownership`.
 
-**Tradeoff.** Each case runs 32 times, which takes longer than a single deterministic check. The 80% lower-bound gate gives the suite room for a small number of fixture variations to fail. Both arms measured 32/32 expected verdicts per case, with a Wilson lower bound of 89.3%, above that gate. The reported fractions measure these seeded fixtures; they do not estimate live-host reliability.
+**Tradeoff.** Each case runs 32 times, which takes longer than a single deterministic check. The 80% lower-bound gate gives the suite room for a small number of fixture variations to fail. The reported fractions measure seeded checker fixtures; they do not estimate dispatch behavior or live-host reliability.
 
 For $x$ successful checks in $n$ trials, the observed pass fraction is $\hat p=x/n$. A 95% Wilson score interval is obtained by solving the binomial score inequality $|\hat p-p| \le z\sqrt{p(1-p)/n}$ for the unknown pass rate $p$, using $z=1.96$. Its center and half-width are
 
@@ -302,9 +302,58 @@ The seed for case ordinal $j$ and run ordinal $r$ is `20270101 + 1000*j + r`, wi
 | X7 | 20289101–20289132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
 | X8 | 20290101–20290132 | 32/32 [89.3%, 100%] | 32/32 [89.3%, 100%] |
 
-The before arm used source revision `073184970cf7e27d0aa2954142401f8f384a58f1` for the public org operations that construct each disposable ledger. It issued `portula org register`, `update` and `done`, checked `portula org tree --json`, and exported the ordered ledger with `portula org events --json`; tracker ancestry remained a separate generated input. The after arm used the public org operations at `96c4092586c101d3a25fac6264a3f61894ceb7ac`. Both arms passed those tracker and event exports to the same public `portula org check-ownership --tracker tracker.json --events events.json --json` command from the after checkout. The checker reads only those files, so checker availability is not scored as ownership. The before examples include C2 seed 20271101 passing with `epics={"A":"EA"}`, and X5 seed 20287101 failing with `portula: A: multiple epic coordinators EA, EA2`. Each arm passed all 672 expected verdicts. The repeated harness uses synthetic Claude host/session/agent identifiers only as org data. It launches no host process and makes no model calls.
+The before arm uses source revision `073184970cf7e27d0aa2954142401f8f384a58f1` for public org operations that construct each disposable ledger. It issues `portula org register`, `update` and `done`, checks `portula org tree --json`, and exports the ordered ledger with `portula org events --json`; tracker ancestry remains a separate generated input. The after arm uses public org operations from trial head `c4b1cd6d3df1f32462eee69724ce248c3a1739ec`. Both arms pass those tracker and event exports to the same public `portula org check-ownership --tracker tracker.json --events events.json --json` command from that after checkout. The checker reads only those files. Its verdict is the only result scored in this section. The before examples include C2 seed 20271101 passing with `epics={"A":"EA"}`, and X5 seed 20287101 failing with `portula: A: multiple epic coordinators EA, EA2`. The repeated harness uses synthetic Claude host/session/agent identifiers only as org data. It launches no host process and makes no model calls.
 
-The owner-scoped transition matrix is C1–C8, N1–N5 and X1–X8. N0 is the initial nested state, not a transition; it remains covered by the deterministic snapshot tests but is not counted as a repeated transition trial. The deterministic suite also checks the N0 count row against the public ownership checker. This matrix and its Wilson intervals describe only the generated fixtures. Seeded runs share the same implementation and transition definitions, so their outcomes are not independent samples from production; do not read these intervals as a probability that a real host dispatch will succeed.
+Both source arms returned 672/672 expected checker verdicts [99.4%, 100%]. The X1–X8 counterexamples were detected 256/256 times per arm [98.5%, 100%], and the C1–C8 plus N1–N5 controls were accepted 416/416 times per arm [99.1%, 100%]. These aggregate intervals use the same 95% Wilson score calculation defined above. They summarize repeated fixture outcomes; they do not turn the shared checker result into evidence about which transition a revision chose.
+
+## Transition-enforcement probe
+
+**Scoring rule.** For each public CLI mutation, `ADMITTED` means exit status 0, a changed `org events --json` export, and the requested role and parent in the structured node result. `REFUSED` means a nonzero exit status and an unchanged event export. A result with exit 0 but no export change, or a nonzero exit with a changed export, fails the probe. Diagnostic text is not part of the score; the CLI message appears only in a failure trace. This lets a correct refusal pass when its wording changes.
+
+**Objective.** Measure the seeded admission or refusal rate for the portfolio-parent rule, using one isolated store per attempt and the same public CLI command arguments in both revisions. Each operation is repeated 32 times with the same seeds across the before and after arms. The event exports before and after each command are saved as full JSON objects in the probe's JSONL output.
+
+**Coverage and limits.** Four guard cases exercise leaf-worker registration, reviewer registration, re-parenting an existing leaf-worker, and changing an existing direct project-coordinator to leaf-worker. A correct project-coordinator registration is the must-admit control. A missing-node update is a must-refuse CLI control for the outcome classifier; it is not counted as evidence for the portfolio guard. Each case balances eight attempts across each combination of active or waiting portfolio status and default `PF` or custom `portfolio-custom` ID. These cases test direct children. They do not estimate live-host reliability, and the repeated seeded attempts share one implementation rather than independent production samples.
+
+In the table, `A` is admitted and `R` is refused. Each category reports its count and 95% Wilson interval; for example, `A 32/32 [89.3%, 100%]` means every attempt was admitted, while the complementary `R 0/32 [0%, 10.7%]` remains a finite-sample interval rather than a claim of impossibility.
+
+| Public CLI transition | Before #132 | After #132 |
+|---|---|---|
+| Register leaf-worker under portfolio | A 32/32 [89.3%, 100%]; R 0/32 [0%, 10.7%] | A 0/32 [0%, 10.7%]; R 32/32 [89.3%, 100%] |
+| Register reviewer under portfolio | A 32/32 [89.3%, 100%]; R 0/32 [0%, 10.7%] | A 0/32 [0%, 10.7%]; R 32/32 [89.3%, 100%] |
+| Re-parent existing leaf-worker under portfolio | A 32/32 [89.3%, 100%]; R 0/32 [0%, 10.7%] | A 0/32 [0%, 10.7%]; R 32/32 [89.3%, 100%] |
+| Change direct project-coordinator role to leaf-worker | A 32/32 [89.3%, 100%]; R 0/32 [0%, 10.7%] | A 0/32 [0%, 10.7%]; R 32/32 [89.3%, 100%] |
+| Register project-coordinator under portfolio (correct control) | A 32/32 [89.3%, 100%]; R 0/32 [0%, 10.7%] | A 32/32 [89.3%, 100%]; R 0/32 [0%, 10.7%] |
+| Update unknown node (refusal control; not guard evidence) | A 0/32 [0%, 10.7%]; R 32/32 [89.3%, 100%] | A 0/32 [0%, 10.7%]; R 32/32 [89.3%, 100%] |
+
+Together, the four forbidden transitions were admitted 128/128 times before #132 [97.1%, 100%] and refused 128/128 times after #132 [97.1%, 100%]. The project-coordinator control was admitted 32/32 times in each revision [89.3%, 100%]. The unknown-node refusal control was refused 32/32 times in each revision [89.3%, 100%].
+
+These samples give exact public command lines and statuses. Before #132, the active-portfolio leaf-worker registration was admitted and changed the event export:
+
+```sh
+python -m portula org register --id probe-register-leaf-worker-20270101 --role leaf-worker --project P --parent PF --host claude --session-id session-probe-register-leaf-worker-20270101 --agent-id agent-probe-register-leaf-worker-20270101 --json  # exit 0, ADMITTED
+```
+
+The before revision's refusal control used an unknown node and left the export unchanged:
+
+```sh
+python -m portula org update missing-20275101 --parent PF --json  # exit 1, REFUSED
+```
+
+After #132, the correct project-coordinator control was admitted:
+
+```sh
+python -m portula org register --id probe-register-project-coordinator-20274101 --role project-coordinator --project P --parent PF --host claude --session-id session-probe-register-project-coordinator-20274101 --json  # exit 0, ADMITTED
+```
+
+The same leaf-worker registration command was refused after #132 with an unchanged export:
+
+```sh
+python -m portula org register --id probe-register-leaf-worker-20270101 --role leaf-worker --project P --parent PF --host claude --session-id session-probe-register-leaf-worker-20270101 --agent-id agent-probe-register-leaf-worker-20270101 --json  # exit 1, REFUSED
+```
+
+Run the paired probe with `python tests/portfolio_transition_probe.py BEFORE_ROOT AFTER_ROOT --scratch SCRATCH --exports SCRATCH/transition-exports.jsonl`. The JSONL records each seed, command, exit status, and full before/after event export. The probe runs Linux only in this verification; it was not run on Windows or macOS.
+
+The owner-scoped checker matrix remains C1–C8, N1–N5 and X1–X8. N0 is the initial nested state, not a transition; it remains covered by deterministic snapshot tests but is not counted as a repeated checker trial. The deterministic suite also checks the N0 count row against the public ownership checker.
 
 Run the repeated suite with `python -m pytest -q tests/bench_portfolio_dispatch.py --prob-runs=32 --prob-method=wilson --prob-confidence=0.95 --prob-seed=20270101`. Set `PORTULA_TRIAL_SOURCE` to a checkout root to run the same harness against another revision; the harness checkout supplies the shared public checker for both arms. `pytest-probability` is included in the test and development extras only; it is not a runtime dependency. The harness and diagrams were not rendered in a browser. The new seeded suite was run on Linux and was not run on Windows or macOS.
 

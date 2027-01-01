@@ -25,15 +25,36 @@
   native and suite jobs on Python 3.11 and 3.15; both suite jobs reported 1,397 passed and
   357 skipped.
 
-- Add a repeatable fake-host trial harness for portfolio dispatch transitions.
-  Controls C1–C8, nested transitions N1–N5 and counterexamples X1–X8 each run
-  32 seeded trials. The before arm uses the pre-#132 public org commands to
-  construct and export each ledger; both arms score the separate tracker and
-  event exports with the same public `portula org check-ownership` command from
-  the after checkout. All 21 cases scored 32/32 expected verdicts in both arms,
-  with 95% Wilson intervals recorded in the coordinator work-tree report. The
-  `pytest-probability` dependency is test and development only. The new trial
-  suite was not run on Windows or macOS (#133).
+- Add separate checker-detection and transition-enforcement evidence for portfolio
+  dispatch. The existing C1–C8, N1–N5 and X1–X8 checker trials run 32 seeds per
+  case: each before and after arm returns all 672/672 expected checker verdicts
+  [99.4%, 100%] (the X1–X8 counterexamples are detected 256/256 [98.5%, 100%],
+  and the C/N controls are accepted 416/416 [99.1%, 100%]). These exported-state
+  trials do not measure whether a revision admits or refuses a CLI transition.
+  Checker rejection scores use the exit status and an unchanged event export;
+  diagnostic wording appears only in failure traces.
+  A separate paired public-CLI probe runs 32 seeds per operation across active
+  and waiting portfolios with default and custom IDs. For leaf-worker
+  registration, reviewer registration, re-parenting a leaf-worker, and changing
+  a direct project-coordinator to leaf-worker, the pre-#132 CLI admitted each
+  operation 32/32 [89.3%, 100%], while the #132 CLI refused each 32/32 [89.3%,
+  100%]. The correct project-coordinator registration control was admitted
+  32/32 [89.3%, 100%] in both revisions; the unknown-node refusal control was
+  refused 32/32 [89.3%, 100%] in both. One before-#132 admitted probe was
+  `python -m portula org register --id probe-register-leaf-worker-20270101
+  --role leaf-worker --project P --parent PF --host claude --session-id
+  session-probe-register-leaf-worker-20270101 --agent-id
+  agent-probe-register-leaf-worker-20270101 --json` (exit 0); its refusal
+  control was `python -m portula org update missing-20275101 --parent PF --json`
+  (exit 1). One after-#132 admitted probe was `python -m portula org register
+  --id probe-register-project-coordinator-20274101 --role project-coordinator
+  --project P --parent PF --host claude --session-id
+  session-probe-register-project-coordinator-20274101 --json` (exit 0); the
+  same leaf-worker registration command above was refused (exit 1). The probe
+  scores exit status and event-export change, not diagnostic wording, and saves
+  the before/after event exports for every attempt. `pytest-probability` remains
+  test and development only. The trial suites were run on Linux and not on
+  Windows or macOS (#133).
 
 - Require portfolio work to pass through its project coordinator, and reject every
   other role under an active or waiting portfolio on registration, re-parenting or

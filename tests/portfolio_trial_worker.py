@@ -40,6 +40,7 @@ class Trial:
         self.previous_bindings: dict[str, str] = {}
         self.checkpoint = 0
         self.commands: list[dict[str, object]] = []
+        self.last_export_unchanged = False
         self.register("PF", "portfolio-coordinator", "P", None)
         self.add("PC", "project-coordinator", "P", "PF")
 
@@ -144,7 +145,9 @@ class Trial:
         payload = self.tracker()
         event_payload = self.events() if events is None else events
         (self.work / "tracker.json").write_text(json.dumps(payload), encoding="utf-8")
-        (self.work / "events.json").write_text(json.dumps(event_payload), encoding="utf-8")
+        events_path = self.work / "events.json"
+        events_path.write_text(json.dumps(event_payload), encoding="utf-8")
+        before_export = events_path.read_bytes()
         argv = ["org", "check-ownership", "--tracker", "tracker.json", "--events", "events.json"]
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(STRIP_PREFIXES)}
@@ -162,6 +165,7 @@ class Trial:
             check=False,
         )
         result = (proc.returncode, proc.stdout, proc.stderr)
+        self.last_export_unchanged = events_path.read_bytes() == before_export
         self.commands.append({"argv": argv, "code": result[0], "stdout": result[1], "stderr": result[2]})
         return result
 
@@ -227,16 +231,18 @@ def audited(trial: Trial, expected_code: int, expected_epics: dict[str, str] | N
             events: dict[str, Any] | None = None) -> tuple[int, str, str]:
     verify_tree(trial)
     code, out, err = trial.check(events)
-    if code != expected_code:
-        raise AssertionError(trial.trace(code, out, err))
+    if code != expected_code or not trial.last_export_unchanged:
+        trace = trial.trace(code, out, err)
+        trace += f"\nevent export unchanged={trial.last_export_unchanged}"
+        if error is not None:
+            trace += f"\nexpected diagnostic example (not part of verdict)={error!r}"
+        raise AssertionError(trace)
     if expected_code == 0:
         result = json.loads(out)
         if expected_epics is not None and result.get("epics") != expected_epics:
             raise AssertionError(f"seed={trial.seed} expected epics {expected_epics!r}, got {result!r}")
         if expected_pending is not None and result.get("pending") != expected_pending:
             raise AssertionError(f"seed={trial.seed} expected pending {expected_pending!r}, got {result!r}")
-    elif error is not None and error not in err:
-        raise AssertionError(trial.trace(code, out, err) + f"\nexpected error fragment={error!r}")
     return code, out, err
 
 
