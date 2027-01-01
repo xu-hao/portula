@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import closing
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from portula.cli import main as cli_main
 from portula.store import BatonStore
 from project_history import HISTORY_NOW, PROJECTS, correct, session_id, write_history
 from test_coord_handoff import fake_tmux_bin, init_git_repo  # noqa: F401 (autouse fake_tmux_bin)
+from test_zellij_backend import windows_mux, zellij  # noqa: F401 (Windows fixtures)
 from test_tui import (
     _snapshot_store_dir,
     build,
@@ -73,12 +75,12 @@ def done(repo: Path, node_id: str, hour: int, *argv: str) -> None:
 def older_cli(repo: Path, node_id: str, status: str, hour: int) -> None:
     """Change a row's status as a release does that knows nothing of outcomes."""
     finished = None if status in ("active", "waiting") else at(hour)
-    with sqlite3.connect(store_for(repo).db_path) as conn:
+    with closing(sqlite3.connect(store_for(repo).db_path)) as conn:
         conn.execute(
             "UPDATE org_nodes SET status = ?, updated_at = ?, finished_at = ? WHERE node_id = ?",
             (status, at(hour), finished, node_id),
         )
-    conn.close()
+        conn.commit()
 
 
 # Recording an outcome.
@@ -147,9 +149,9 @@ def test_an_outcome_is_refused_where_it_would_contradict_the_row(repo: Path) -> 
 def test_an_outcome_is_refused_on_a_finished_row_without_a_finish_time(repo: Path) -> None:
     register(repo, "pj", 9)
     done(repo, "pj", 10)
-    with sqlite3.connect(store_for(repo).db_path) as conn:
+    with closing(sqlite3.connect(store_for(repo).db_path)) as conn:
         conn.execute("UPDATE org_nodes SET finished_at = NULL WHERE node_id = 'pj'")
-    conn.close()
+        conn.commit()
     code, out, err = run(repo, "org", "update", "pj", "--outcome", "completed")
     assert (code, out) == (1, "") and "'pj' has no finish time" in err and "--status done" in err, err
     assert nodes(repo)["pj"]["outcome"] is None
@@ -449,7 +451,7 @@ async def test_a_row_without_a_project_belongs_to_its_nearest_ancestors(repo: Pa
     register(repo, "leaf", 9, "--parent", "epic", role="leaf-worker")
     register(repo, "guest", 9, "--parent", "epic", "--project", "beta")
     register(repo, "back", 9, "--parent", "guest", "--project", "alpha", role="reviewer")
-    register(repo, "idle", 9, "--parent", "top", role="reviewer")
+    register(repo, "idle", 9, "--parent", "top", role="project-coordinator")
     done(repo, "guest", 11, "--outcome", "completed", "--recursive")
     done(repo, "a", 12, "--recursive")
     org(repo, "update", "a", "--project", "alpha", "--outcome", "completed")
@@ -462,14 +464,13 @@ async def test_a_row_without_a_project_belongs_to_its_nearest_ancestors(repo: Pa
         assert column(app, "completed", TREE_COLUMN) == [
             "▼ alpha", "└─ ▼ a", "   └─ ▼ epic", "      ├─ leaf", "      └─ back", "▼ beta", "└─ guest",
         ]
-        assert "0 running" in text(app, "#subject") and "untagged" not in text(app, "#subject")
+        assert "0 running (+1 untagged)" in text(app, "#subject")
 
         done(repo, "idle", 13)
         await refresh(pilot)
-        assert column(app, "completed", TREE_COLUMN)[-1] == f"▶2 {UNTAGGED}"
-        await press(pilot, *["down"] * 9, "space")
+        await press(pilot, "E")
         assert list(zip(column(app, "completed", "STATE"), column(app, "completed", TREE_COLUMN)))[-3:] == [
-            ("—", f"▼ {UNTAGGED}"), ("active", "└─ ▼ top"), ("!done", "   └─ idle"),  # a reviewer right below a portfolio
+            ("—", f"▼ {UNTAGGED}"), ("active", "└─ ▼ top"), ("done", "   └─ idle"),
         ]
 
 

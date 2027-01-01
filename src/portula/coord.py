@@ -40,7 +40,7 @@ from .mux import (
     zellij_status_text,
 )
 from .process import Origin, find_executable, is_batch_file, launch_origin
-from .quota import evaluate_handoff, fetch_usage_snapshot, select_initial_host
+from .quota import RULE_HOST_LIMIT, evaluate_handoff, fetch_usage_snapshot, select_initial_host
 from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format
 from .store import BatonStore, DamagedBatonError
 from .validation import (
@@ -80,6 +80,7 @@ _SESSION_ENV_KEYS_TO_STRIP: tuple[str, ...] = (
     "PORTULA_PARENT_NODE",
     "PORTULA_LABEL",
     "PORTULA_PROJECT",
+    "PORTULA_PROJECT_LAUNCH_ID",
     # 0.1.0 and 0.2.0 exported or read these.
     "PORTULA_BATON_WORKSTREAM",
     "PORTULA_WORKSTREAM",
@@ -330,11 +331,22 @@ def claude_session_title(name: str, generation: object) -> str:
     return f"portula coord ({name} · gen {generation})"
 
 
+def _use_codex_resume_picker(baton: Mapping[str, object]) -> bool:
+    """Recover an active Codex without guessing which conversation its missing hook would record."""
+    return (
+        baton["host"] == "codex"
+        and baton["status"] == "active"
+        and baton["session_id"] is None
+        and baton["pending_prompt"] is None
+    )
+
+
 def build_host_argv(
     baton: Mapping[str, object],
     *,
     claude_session_id: str | None = None,
     codex_alone: bool = False,
+    codex_resume_picker: bool = False,
 ) -> list[str]:
     """Build the interactive host argv the coordinator tmux pane runs for *baton*."""
     host = str(baton["host"])
@@ -348,7 +360,7 @@ def build_host_argv(
             argv = ["claude", "--session-id", claude_session_id or "<session_uuid>", "-n", title]
         return _append_positional_prompt(argv, prompt)
     if host == "codex":
-        base = ["codex", "resume"] if session_id else ["codex"]
+        base = ["codex", "resume"] if session_id or codex_resume_picker else ["codex"]
         if codex_alone:
             base.append("--no-daemon")
         if session_id:
@@ -371,7 +383,9 @@ def build_attach_plan(
         # A plan is only shown. If Codex cannot answer, starting the pane reports it.
         with contextlib.suppress(PortulaError):
             codex_alone = codex_runs_alone(env)
-    argv = build_host_argv(baton, codex_alone=codex_alone)
+    argv = build_host_argv(
+        baton, codex_alone=codex_alone, codex_resume_picker=_use_codex_resume_picker(baton)
+    )
     return {
         "argv": argv,
         "command": shlex.join(argv),
@@ -1111,6 +1125,8 @@ def run_coord_loop(
         # Asked at every launch, since Codex may have been updated while the pane was open.
         codex_alone = host == "codex" and codex_runs_alone(child_env)
 
+        # Decide before activation: a first launch must stay fresh after pending_launch becomes active.
+        codex_resume_picker = _use_codex_resume_picker(baton)
         try:
             new_sid: str | None = None
             if host == "claude" and baton["session_id"] is None:
@@ -1147,7 +1163,8 @@ def run_coord_loop(
         if new_sid is not None:
             launch_baton["session_id"] = None
         attach_argv = build_host_argv(
-            launch_baton, claude_session_id=new_sid, codex_alone=codex_alone
+            launch_baton, claude_session_id=new_sid, codex_alone=codex_alone,
+            codex_resume_picker=codex_resume_picker,
         )
 
         if tmux_target is not None:
@@ -1281,8 +1298,18 @@ def run_coord_loop(
 
     if tmux_target is not None and exited_reason in ("exited", "released"):
         # Close any sibling org-chart split pane with the session on permanent exit or release.
-        with contextlib.suppress(PortulaError):
-            tmux_kill_session(tmux_target, env=env)
+        if isinstance(tmux_target, ZellijTarget):
+            with _session_start_lock(config.roots.state_root, norm_name):
+                current = store.get_baton(norm_name)
+                if (
+                    current is None
+                    or current["status"] == "released"
+                    or current["generation"] == attached_gen
+                ):
+                    tmux_kill_session(tmux_target, env=env)
+        else:
+            with contextlib.suppress(PortulaError):
+                tmux_kill_session(tmux_target, env=env)
     final_baton = store.get_baton(norm_name)
     attach_hint = (
         _attach_hint(norm_name)
@@ -1432,7 +1459,7 @@ def coord_start(
                 config.coord, config_dir=config_dir, cwd=cwd, env=env
             )
             selected_host, quota_selection = select_initial_host(
-                snapshot, coord=config.coord, unstartable=_unstartable_hosts(env)
+                snapshot, coord=config.coord, now=now, unstartable=_unstartable_hosts(env)
             )
 
         # Fail closed before mutating the baton when the host TUI cannot launch.
@@ -1461,6 +1488,7 @@ def coord_start(
                     force_new=force_new,
                     now=now,
                 )
+                failover.drop_request(state_root, norm_name)
                 action = "override" if audit["trigger"] == "attach-override" else "created"
             started = _start_session_locked(
                 target, baton=baton, config=config, env=env, action="coord"
@@ -1587,6 +1615,9 @@ def handoff_check(
         "name": norm_name,
         "generation": baton["generation"],
         "baton_status": baton["status"],
+        "handoff_requested": failover.load_request(
+            config.roots.state_root, baton, now=now
+        ) is not None,
         **evaluation,
     }
 
@@ -1710,10 +1741,23 @@ def handoff_execute(
             unstartable=_unstartable_hosts(env),
         )
         if not check_result["should_handoff"]:
+            # Keep a request whenever agroute refuses the active host, including during cooldown.
+            keep_request = (
+                check_result["rule"] == RULE_HOST_LIMIT and check_result["active_low_credit"]
+            )
+            if keep_request:
+                failover.save_request(
+                    config.roots.state_root, baton, prompt=norm_prompt, reason=norm_reason,
+                    reset_at=failover.request_reset_at(snapshot, str(baton["host"])),
+                )
+            elif check_result["decision"] == "healthy":
+                failover.drop_request(config.roots.state_root, norm_name)
             return {
                 "format": "portula-handoff-v1",
                 "handed_off": False,
                 "status": check_result["decision"],
+                "handoff_requested": keep_request,
+                "check_again_seconds": config.coord.quota_check_seconds if keep_request else None,
                 "name": norm_name,
                 "baton": baton,
                 "check": check_result,
@@ -1839,6 +1883,7 @@ def handoff_execute(
         caller_launched=origin == "launched",
         now=now,
     )
+    failover.drop_request(config.roots.state_root, norm_name)
 
     plan = build_attach_plan(new_baton, state_root=config.roots.state_root, env=env)
     managed = (
@@ -1902,6 +1947,7 @@ def handoff_release(
         reason=reason,
         now=now,
     )
+    failover.drop_request(store.roots.state_root, norm_name)
     return {
         "format": "portula-handoff-release-v1",
         "released": True,

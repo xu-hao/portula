@@ -1,16 +1,20 @@
 """Refresh and evaluate quota snapshots from agroute or a configured command."""
 
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 import json
 import math
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import shutil
 import signal
 import subprocess
 import tempfile
+import uuid
 
+from . import win32
 from .config import CoordConfig
 from .process import cmd_exe_would_alter, find_executable, is_batch_file
 from .validation import (
@@ -27,6 +31,12 @@ DEFAULT_QUOTA_CMD: tuple[str, ...] = ("agr", "usage", "show", "--json")
 DEFAULT_PROBE_CMD: tuple[str, ...] = ("agr", "usage", "probe", "--json")
 _WINDOWS: tuple[str, ...] = ("session_5h", "weekly_7d")
 _PROBE_END_GRACE_SECONDS = 2.0
+# Which rule decided about a host: agroute's own host limit, or, where the snapshot does not
+# report agroute's limits, the two percentages of portula.toml.
+RULE_HOST_LIMIT = "agroute_host_limit"
+RULE_PERCENTAGES = "portula_percentages"
+# The quota buckets of Antigravity; a model uses one of them, and any usable one makes a host.
+_AGY_BUCKETS: tuple[str, ...] = ("gemini", "3p")
 
 
 def _refuse_altered_arguments(argv: list[str]) -> list[str]:
@@ -112,6 +122,177 @@ def _optional_utc(value: object) -> str | None:
         return None
 
 
+def _finite(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _parse_quota_limits(raw: object, *, field: str) -> dict[str, float] | None:
+    """Return agroute's percentage limits, or ``None`` when the snapshot does not report them."""
+    needed = ("max_session_used_pct", "max_weekly_used_pct", "host_reserve_pct")
+    if not isinstance(raw, dict) or any(raw.get(key) is None for key in needed):
+        return None
+    limits: dict[str, float] = {}
+    for key in (*needed, "max_tier_used_pct"):
+        number = _finite(raw.get(key, 100.0))
+        if number is None or not 0.0 <= number <= 100.0:
+            raise PortulaError(f"quota: {field}.{key} must be a finite number in [0, 100]")
+        limits[key] = number
+    return limits
+
+
+def _host_limit_pct(
+    limits: Mapping[str, float], calibration: object, *, group: str, window: str
+) -> float:
+    """The used percentage at which agroute stops allowing the host, for one window of one pool.
+
+    It is the cutoff minus the host reserve, or less where agroute reports that the credit it
+    holds back (its dollar reserve, and credit reserved for running routes) is worth more.
+    """
+    cutoff = limits["max_session_used_pct" if window == "session_5h" else "max_weekly_used_pct"]
+    limit = max(0.0, cutoff - limits["host_reserve_pct"])
+    if group != "shared":
+        limit = min(limit, limits["max_tier_used_pct"])
+    pool = calibration.get(group) if isinstance(calibration, dict) else None
+    credit = pool.get(window) if isinstance(pool, dict) else None
+    if isinstance(credit, dict):
+        total = _finite(credit.get("calibrated_credit_usd"))
+        held = (_finite(credit.get("reserve_credit_usd")) or 0.0) + (
+            _finite(credit.get("reserved_credit_usd")) or 0.0
+        )
+        if total is not None and total > 0.0:
+            limit = min(limit, max(0.0, 100.0 - held / total * 100.0))
+    return round(limit, 4)
+
+
+def _host_pools(
+    host: str, entry: Mapping[str, object], limits: Mapping[str, float]
+) -> dict[str, dict[str, dict[str, object]]]:
+    """The windows that count for *host*, by quota pool, each with its host limit.
+
+    A host has one shared pool, except Antigravity when agroute reports its buckets: there
+    the top-level windows are only a summary, and one usable bucket is enough.
+    """
+    tiers = entry.get("tiers")
+    tiers = tiers if isinstance(tiers, dict) else {}
+    sources: dict[str, dict[str, object]] = {"shared": {window: entry[window] for window in _WINDOWS}}
+    if host == "agy" and all(f"{b}-5h" in tiers or f"{b}-weekly" in tiers for b in _AGY_BUCKETS):
+        sources = {
+            bucket: {"session_5h": tiers.get(f"{bucket}-5h"), "weekly_7d": tiers.get(f"{bucket}-weekly")}
+            for bucket in _AGY_BUCKETS
+        }
+        quota_limits, models = entry["quota_limits"], entry.get("models")
+        excluded = quota_limits.get("exclude_quota_groups")
+        usable = {
+            model.get("quota_group")
+            for model in (models.values() if isinstance(models, dict) else ())
+            if isinstance(model, dict) and model.get("native_eligible") is True
+        }
+        kept = {b: s for b, s in sources.items() if not (isinstance(excluded, list) and b in excluded)}
+        sources = {b: s for b, s in kept.items() if b in usable} or kept or sources
+    calibration = entry.get("host_credit_calibration")
+    pools: dict[str, dict[str, dict[str, object]]] = {}
+    for group, windows in sources.items():
+        # Without a bucket report agroute books all of Antigravity's usage on its own models.
+        booked = "gemini" if host == "agy" and group == "shared" else group
+        pools[group] = {}
+        for window, raw in windows.items():
+            shown = raw if isinstance(raw, dict) else {}
+            status = shown.get("status")
+            pools[group][window] = {
+                "used_pct": _finite(shown.get("used_pct")),
+                "reset_at": _optional_utc(shown.get("reset_at")),
+                "status": status if isinstance(status, str) else None,
+                "limit_pct": _host_limit_pct(limits, calibration, group=booked, window=window),
+            }
+    return pools
+
+
+def _tier_pools(
+    entry: Mapping[str, object], limits: Mapping[str, float]
+) -> dict[str, dict[str, dict[str, object]]]:
+    """Keep per-tier windows for describing when a model-tier refusal may clear."""
+    tiers = entry.get("tiers")
+    if not isinstance(tiers, dict):
+        return {}
+    calibration = entry.get("host_credit_calibration")
+    pools: dict[str, dict[str, dict[str, object]]] = {}
+    for name, raw in tiers.items():
+        if not isinstance(name, str) or not isinstance(raw, dict):
+            continue
+        if name.endswith("-5h"):
+            group, window_name = name[:-3], "session_5h"
+        elif name.endswith("-weekly"):
+            group, window_name = name[:-7], "weekly_7d"
+        else:
+            continue
+        pools.setdefault(group, {})[window_name] = {
+            "used_pct": _finite(raw.get("used_pct")),
+            "reset_at": _optional_utc(raw.get("reset_at")),
+            "limit_pct": _host_limit_pct(limits, calibration, group=group, window=window_name),
+        }
+    return pools
+
+
+def _counted_pool(
+    info: Mapping[str, object], now_dt: datetime | None = None
+) -> tuple[dict[str, dict[str, object]], float | None]:
+    """The pool with the most room below its host limit, as its known windows, and that room.
+
+    With *now_dt* a window whose reset has passed does not count.
+    """
+    best: tuple[dict[str, dict[str, object]], float | None] = ({}, None)
+    for pool in info["pools"].values():
+        known = {
+            name: window
+            for name, window in pool.items()
+            if window["used_pct"] is not None
+            and not (
+                now_dt is not None
+                and window["reset_at"] is not None
+                and now_dt >= parse_iso_datetime(window["reset_at"])
+            )
+        }
+        if known:
+            room = round(min(w["limit_pct"] - w["used_pct"] for w in known.values()), 4)
+            if best[1] is None or room > best[1]:
+                best = (known, room)
+    return best
+
+
+def _set_headroom(info: dict[str, object]) -> None:
+    """Fill in the headroom: to agroute's host limit if it is reported, else to 100% used."""
+    if info["pools"] is not None:
+        info["effective_headroom_pct"] = _counted_pool(info)[1]
+        return
+    known = [info[f"{w}_used_pct"] for w in _WINDOWS if info[f"{w}_used_pct"] is not None]
+    info["effective_headroom_pct"] = round(100.0 - max(known), 6) if known else None
+
+
+def _rule(info: Mapping[str, object]) -> str:
+    return RULE_PERCENTAGES if info["pools"] is None else RULE_HOST_LIMIT
+
+
+def _host_refusals(info: Mapping[str, object]) -> list[str]:
+    """Why agroute does not allow this as a host; empty when it does."""
+    if info["eligible_as_host_native"] is not True:
+        detail = info.get("host_native_exclusion_reason")
+        return [str(detail) if detail else "eligible_as_host_native is false"]
+    return []
+
+
+def _room_text(info: Mapping[str, object]) -> str:
+    windows, room = _counted_pool(info)
+    if room is None:
+        return "agroute allows this host and reports no usage"
+    name, window = min(windows.items(), key=lambda item: item[1]["limit_pct"] - item[1]["used_pct"])
+    return (
+        f"{room:g}% headroom to agroute's host limit "
+        f"({name} at {window['used_pct']:g}%, host limit {window['limit_pct']:g}%)"
+    )
+
+
 def parse_usage_snapshot(raw: object) -> dict[str, object]:
     """Strictly validate an ``agroute-usage-snapshot-v1`` payload."""
     if not isinstance(raw, dict):
@@ -169,13 +350,9 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
                 f"quota: agents.{lower_name}.host_native_exclusion_reason must be a string or null"
             )
 
-        headrooms: list[float] = []
-        if s5_used is not None:
-            headrooms.append(round(100.0 - s5_used, 6))
-        if w7_used is not None:
-            headrooms.append(round(100.0 - w7_used, 6))
-        effective_headroom = min(headrooms) if headrooms else None
-
+        limits = _parse_quota_limits(
+            entry.get("quota_limits"), field=f"agents.{lower_name}.quota_limits"
+        )
         agents[lower_name] = {
             "enabled": entry["enabled"],
             "rate_limited": entry["rate_limited"],
@@ -184,8 +361,11 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
             "host_native_exclusion_reason": exclusion_reason,
             "session_5h_used_pct": s5_used,
             "weekly_7d_used_pct": w7_used,
-            "effective_headroom_pct": effective_headroom,
+            "pools": _host_pools(lower_name, entry, limits) if limits is not None else None,
+            "tier_pools": _tier_pools(entry, limits) if limits is not None else {},
+            "restored": False,
         }
+        _set_headroom(agents[lower_name])
 
         updated_at = _optional_utc(entry.get("updated_at"))
         for window_name, used in zip(_WINDOWS, (s5_used, w7_used)):
@@ -212,6 +392,82 @@ def parse_usage_snapshot(raw: object) -> dict[str, object]:
     }
 
 
+def _refuse_scratch_checkout(directory: Path, ops: win32.Win32Ops) -> None:
+    try:
+        ops.lstat(directory / ".git")
+    except FileNotFoundError:
+        return
+    raise PortulaError(f"quota: batch scratch cannot use a Git checkout at {directory}")
+
+
+def _directory_identity(directory: str | Path) -> tuple[int, int]:
+    info = os.stat(directory)
+    if not info.st_ino:
+        raise PortulaError(f"quota: cannot verify the filesystem identity of {directory}")
+    return info.st_dev, info.st_ino
+
+
+def _batch_scratch_root(cwd: Path | None, env: Mapping[str, str], ops: win32.Win32Ops) -> Path:
+    # cmd.exe can discard a UNC current directory and start in the Windows directory.
+    if any(key.upper() == "TEMP" and ntpath.normcase(value).startswith("\\\\") for key, value in env.items()):
+        raise PortulaError("quota: TEMP uses a UNC or device path; use a local TEMP for batch commands")
+    raw = ops.known_folder("LOCALAPPDATA") or ""
+    windows_path = PureWindowsPath(raw)
+    if (
+        len(windows_path.drive) != 2 or not windows_path.is_absolute() or len(windows_path.parts) < 2
+        or ".." in windows_path.parts or "\0" in raw
+        or ops.drive_type(windows_path.anchor) != win32.DRIVE_FIXED
+    ):
+        raise PortulaError("quota: Windows Local AppData must be on a fixed local drive for batch commands")
+
+    ancestors = [Path(str(directory)) for directory in (*reversed(windows_path.parents), windows_path)]
+    if ops.volume_root is None or _directory_identity(ancestors[0]) != _directory_identity(
+        ops.volume_root(windows_path.anchor)
+    ):
+        raise PortulaError("quota: the Local AppData drive letter must identify a volume root")
+    parent = ancestors[-1]
+    root = parent / "portula-quota"
+    start_dirs = (Path.cwd(),) if cwd is None else (cwd, Path.cwd())
+    start_ids = {_directory_identity(start) for start in start_dirs}
+    if _directory_identity(parent) in start_ids:
+        raise PortulaError("quota: batch scratch cannot use the current directory")
+    win32.check_scratch_ancestors(ancestors, ops=ops)
+    for directory in ancestors:
+        _refuse_scratch_checkout(directory, ops)
+    try:
+        ops.mkdir(root)
+    except FileExistsError:
+        pass  # Concurrent launches can share a verified root.
+    win32.check_private(root, ops=ops)
+    if _directory_identity(root) in start_ids:
+        raise PortulaError("quota: batch scratch cannot use the current directory")
+    _refuse_scratch_checkout(root, ops)
+    return root
+
+
+@contextmanager
+def _quota_launch(
+    argv: list[str], cwd: Path | None, env: Mapping[str, str]
+) -> Iterator[tuple[list[str], Path | None]]:
+    """Give each Windows batch command an initially empty private working directory."""
+    if not is_batch_file(argv[0]):
+        yield argv, cwd
+        return
+
+    command = _refuse_altered_arguments([ntpath.abspath(argv[0]), *argv[1:]])
+    with ExitStack() as stack:
+        try:
+            ops = win32.get_ops()
+            root = _batch_scratch_root(cwd, env, ops)
+            working_dir = root / uuid.uuid4().hex
+            ops.mkdir(working_dir)
+            stack.callback(shutil.rmtree, working_dir, ignore_errors=True)
+            win32.check_private(working_dir, ops=ops)
+        except (OSError, PortulaError) as exc:
+            raise PortulaError(f"quota: cannot prepare a working directory for {argv[0]!r}: {exc}") from exc
+        yield command, working_dir
+
+
 def fetch_usage_snapshot(
     coord: CoordConfig,
     *,
@@ -224,17 +480,18 @@ def fetch_usage_snapshot(
     argv = resolve_quota_cmd(coord, config_dir=config_dir, cwd=cwd, env=env)
     run_env = dict(os.environ if env is None else env)
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            env=run_env,
-            # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        with _quota_launch(argv, cwd, run_env) as (command, working_dir):
+            proc = subprocess.run(
+                command,
+                cwd=working_dir,
+                env=run_env,
+                # Never the caller's terminal: a supervisor asks while a host owns its keyboard.
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired as exc:
         raise PortulaError(f"quota: command {argv[0]!r} timed out after {timeout:g}s") from exc
     except OSError as exc:
@@ -285,8 +542,21 @@ def _keep_known_usage(
             ):
                 info[used] = before[used]
                 info[f"{window}_observed_at"] = before[f"{window}_observed_at"]
-        known = [info[f"{w}_used_pct"] for w in _WINDOWS if info[f"{w}_used_pct"] is not None]
-        info["effective_headroom_pct"] = round(100.0 - max(known), 6) if known else None
+        for group, pool in (info["pools"] or {}).items():
+            for window, shown in pool.items():
+                seen = (before["pools"] or {}).get(group, {}).get(window)
+                if (
+                    seen is not None
+                    and shown["used_pct"] is None
+                    and shown["status"] != "allowed"
+                    and shown["reset_at"] is not None
+                    and shown["reset_at"] == seen["reset_at"]
+                    and seen["used_pct"] is not None
+                    and now_dt < parse_iso_datetime(shown["reset_at"])
+                ):
+                    shown["used_pct"] = seen["used_pct"]
+                    info["restored"] = True
+        _set_headroom(info)
 
 
 def _outdated_evidence(
@@ -518,14 +788,13 @@ def refresh_usage_snapshot(
             f"quota: already probed within the last {stale_after:g}s",
         )
 
-    # A batch-file agr is as safe here as for a read: resolve_quota_cmd has checked its path,
-    # and these arguments are fixed words too.
-    failure = _run_probe(
-        [agr, *DEFAULT_PROBE_CMD[1:]],
-        cwd=cwd,
-        env=env_map,
-        timeout=float(coord.quota_probe_timeout_seconds),
-    )
+    try:
+        with _quota_launch([agr, *DEFAULT_PROBE_CMD[1:]], cwd, env_map) as (command, working_dir):
+            failure = _run_probe(
+                command, cwd=working_dir, env=env_map, timeout=float(coord.quota_probe_timeout_seconds),
+            )
+    except PortulaError as exc:
+        failure = ("probe_failed", str(exc))
     # Read again even after a failure: agroute keeps what the probe reached before it.
     try:
         snapshot = read(snapshot)
@@ -550,10 +819,91 @@ def _hard_availability_reasons(info: Mapping[str, object], unstartable: str | No
         reasons.append("host is rate-limited")
     if info["cooldown_until"] is not None:
         reasons.append(f"host is in cooldown until {info['cooldown_until']}")
-    if info["eligible_as_host_native"] is not True:
-        detail = info.get("host_native_exclusion_reason")
-        reasons.append(str(detail) if detail else "eligible_as_host_native is false")
-    return reasons
+    return reasons + _host_refusals(info)
+
+
+def _quota_back_at(info: Mapping[str, object], now_dt: datetime) -> tuple[bool, str | None]:
+    """Whether *info* is refused for quota, and when that ends, if agroute reports a time."""
+    times: list[str | None] = []
+    if info["rate_limited"] or info["cooldown_until"] is not None:
+        times.append(info["cooldown_until"])
+    # A pool becomes usable after its last full window resets; any alternative pool is enough.
+    for pools in (info.get("pools"), info.get("tier_pools")):
+        if not isinstance(pools, Mapping) or not pools:
+            continue
+        ends: list[str | None] = []
+        for pool in pools.values():
+            full = [
+                w["reset_at"]
+                for w in pool.values()
+                if w["used_pct"] is not None and w["used_pct"] >= w["limit_pct"]
+            ]
+            if not full:
+                ends = []
+                break
+            ends.append(None if None in full else max(full, key=parse_iso_datetime))
+        if ends:
+            dated = [end for end in ends if end is not None]
+            times.append(min(dated, key=parse_iso_datetime) if dated else None)
+    if not times:
+        return False, None
+    if None in times:
+        return True, None
+    back_at = max(times, key=parse_iso_datetime)
+    return True, back_at if parse_iso_datetime(back_at) > now_dt else None
+
+
+def _describe_wait(
+    snapshot: Mapping[str, object],
+    *,
+    active_host: str | None,
+    now_dt: datetime,
+    unstartable: Mapping[str, str] | None,
+) -> dict[str, object]:
+    """Which hosts could take over once their quota is back, the first one first."""
+    agents = snapshot["agents"]
+    hosts: list[dict[str, object]] = []
+    for host in HOSTS:
+        info = agents.get(host)
+        if host == active_host or info is None or not info["enabled"] or host in (unstartable or {}):
+            continue
+        blocked, back_at = _quota_back_at(info, now_dt)
+        if blocked:
+            hosts.append({"host": host, "resets_at": back_at})
+    hosts.sort(
+        key=lambda h: (h["resets_at"] is None, parse_iso_datetime(h["resets_at"]) if h["resets_at"] else now_dt)
+    )
+    named = [
+        f"{h['host']} (resets {h['resets_at']})" if h["resets_at"] else f"{h['host']} (reset time unknown)"
+        for h in hosts
+    ]
+    return {
+        "hosts": hosts,
+        "next_reset_at": hosts[0]["resets_at"] if hosts else None,
+        "summary": f"waiting for {' or '.join(named)}" if named else "waiting: no other host can be used",
+    }
+
+
+def _config_notices(coord: CoordConfig) -> list[str]:
+    """Say that a percentage set in portula.toml does not decide where agroute reports its limits."""
+    if not coord.explicit_percentages:
+        return []
+    return [
+        f"[coord] {' and '.join(coord.explicit_percentages)} not used: agroute reports its host limits, "
+        "which decide; set max_session_used_pct, max_weekly_used_pct and host_reserve_pct in agroute instead"
+    ]
+
+
+def _full_limit_notices(host: str, info: Mapping[str, object]) -> list[str]:
+    """Say that a host limit of 100% leaves nothing in reserve."""
+    windows = _counted_pool(info)[0] or next(iter(info["pools"].values()))
+    full = [name for name, window in windows.items() if window["limit_pct"] >= 100.0]
+    if not full:
+        return []
+    return [
+        f"agroute's host limit for {host} is 100% ({', '.join(full)}), so portula cannot leave before "
+        "that quota is used up; lower the cutoff or set host_reserve_pct in agroute to keep a reserve"
+    ]
 
 
 def evaluate_handoff(
@@ -583,19 +933,20 @@ def evaluate_handoff(
     active_info = agents[norm_active]
     active_headroom = active_info["effective_headroom_pct"]
     active_reasons: list[str] = []
-    active_low_credit = False
+    rule = _rule(active_info)
+    active_reasons.extend(_host_refusals(active_info))
+    active_low_credit = bool(active_reasons)
 
-    if active_info["eligible_as_host_native"] is False:
-        active_low_credit = True
-        detail = active_info.get("host_native_exclusion_reason")
-        active_reasons.append(str(detail) if detail else "eligible_as_host_native is false")
-    if active_headroom is not None and active_headroom <= coord.low_headroom_pct:
+    if rule == RULE_HOST_LIMIT:
+        if not active_low_credit:
+            active_reasons.append(_room_text(active_info))
+    elif active_headroom is not None and active_headroom <= coord.low_headroom_pct:
         active_low_credit = True
         active_reasons.append(
             f"effective headroom {active_headroom:g}% <= low_headroom_pct {coord.low_headroom_pct:g}%"
         )
     if not active_low_credit:
-        if active_headroom is not None:
+        if rule == RULE_PERCENTAGES and active_headroom is not None:
             active_reasons.append(
                 f"effective headroom {active_headroom:g}% > low_headroom_pct {coord.low_headroom_pct:g}%"
             )
@@ -636,10 +987,15 @@ def evaluate_handoff(
         if host == norm_active:
             reasons = list(active_reasons)
         else:
-            meets_hysteresis = (
+            by_agroute = _rule(info) == RULE_HOST_LIMIT
+            # agroute's own verdict is among the hard reasons: no second percentage here.
+            meets_hysteresis = by_agroute or (
                 headroom is not None and headroom >= coord.min_target_headroom_pct
             )
-            if not meets_hysteresis:
+            if by_agroute:
+                if not hard_reasons:
+                    reasons.append(_room_text(info))
+            elif not meets_hysteresis:
                 if headroom is None:
                     reasons.append("unknown headroom (no reported session_5h or weekly_7d usage)")
                 else:
@@ -650,10 +1006,10 @@ def evaluate_handoff(
 
             prio = _priority_rank(host, coord.host_priority)
             if not hard_reasons and meets_hysteresis:
-                assert headroom is not None
                 eligible_target = True
-                strict_candidates.append((-headroom, prio, host))
-                forced_candidates.append((0, -headroom, prio, host))
+                score_headroom = -headroom if headroom is not None else 1.0  # unknown comes last
+                strict_candidates.append((score_headroom, prio, host))
+                forced_candidates.append((0, score_headroom, prio, host))
             elif force and not hard_reasons:
                 eligible_target = True
                 score_headroom = -headroom if headroom is not None else 1.0
@@ -669,6 +1025,12 @@ def evaluate_handoff(
             "session_5h_used_pct": info["session_5h_used_pct"],
             "weekly_7d_used_pct": info["weekly_7d_used_pct"],
             "effective_headroom_pct": headroom,
+            "rule": _rule(info),
+            "host_limit_pct": (
+                {name: window["limit_pct"] for name, window in _counted_pool(info)[0].items()}
+                if info["pools"] is not None
+                else None
+            ),
             "eligible_as_handoff_target": eligible_target,
             "reasons": reasons,
         }
@@ -680,11 +1042,20 @@ def evaluate_handoff(
         strict_candidates.sort()
         ranked_targets = [host for _, _, host in strict_candidates]
 
+    waiting: dict[str, object] | None = None
+    notices: list[str] = []
+    if rule == RULE_HOST_LIMIT:
+        notices = _config_notices(coord) + _full_limit_notices(norm_active, active_info)
+        if active_low_credit and not ranked_targets:
+            waiting = _describe_wait(
+                snapshot, active_host=norm_active, now_dt=now_dt, unstartable=unstartable
+            )
+
     if not force and not active_low_credit:
         decision = "healthy"
         should_handoff = False
         recommended_target: str | None = None
-    elif not force and cooldown_active:
+    elif not force and cooldown_active and waiting is None:
         decision = "cooldown_active"
         should_handoff = False
         recommended_target = None
@@ -701,6 +1072,9 @@ def evaluate_handoff(
         "evaluated_at": now_iso,
         "snapshot_evaluated_at": snapshot.get("evaluated_at"),
         "active_host": norm_active,
+        "rule": rule,
+        "waiting": waiting,
+        "notices": notices,
         "active_low_credit": active_low_credit,
         "active_effective_headroom_pct": active_headroom,
         "active_reasons": active_reasons,
@@ -733,7 +1107,8 @@ def evaluate_hard_exhaustion(
     reset is at 100%, or when it is rate-limited. Unknown usage is never exhaustion.
     ``eligible_targets`` follow ``host_priority``; ``recommended_target`` is the first of
     them when the active host is exhausted, else ``None``. Cooldown is not applied. As in
-    ``evaluate_handoff``, no host that *unstartable* gives a reason for is a target.
+    ``evaluate_handoff``, no host that *unstartable* gives a reason for is a target, and where
+    agroute reports its limits its verdict on the target is the whole rule.
     """
     norm_active = normalize_host(active_host, field="active_host")
     now_iso = utc_now(now)
@@ -758,7 +1133,9 @@ def evaluate_hard_exhaustion(
                 if info[f"{window}_used_pct"] is not None
                 and not _window_reset_passed(info, window, now_dt)
             }
-            if current:
+            if info["pools"] is not None:
+                headroom = _counted_pool(info, now_dt)[1]
+            elif current:
                 headroom = round(100.0 - max(current.values()), 6)
             if host == norm_active:
                 reasons = [
@@ -778,7 +1155,9 @@ def evaluate_hard_exhaustion(
                 refusals = [str(reason["code"]) for reason in reasons]
             else:
                 refusals = _hard_availability_reasons(info, (unstartable or {}).get(host))
-                if headroom is None:
+                if info["pools"] is not None:
+                    pass  # agroute's own verdict, above, is the whole rule
+                elif headroom is None:
                     refusals.append("unknown headroom (no current session_5h or weekly_7d usage)")
                 elif headroom <= 0.0:  # also with min_target_headroom_pct = 0
                     refusals.append("effective headroom 0%")
@@ -794,14 +1173,23 @@ def evaluate_hard_exhaustion(
             "active": host == norm_active,
             "eligible_as_failover_target": host in targets,
             "effective_headroom_pct": headroom,
+            "rule": _rule(info) if info is not None else None,
             "reasons": refusals,
         }
 
     targets.sort(key=lambda host: _priority_rank(host, coord.host_priority))
+    active_info = agents.get(norm_active)
+    rule = _rule(active_info) if active_info is not None else None
     return {
         "evaluated_at": now_iso,
         "snapshot_evaluated_at": snapshot.get("evaluated_at"),
         "active_host": norm_active,
+        "rule": rule,
+        "waiting": (
+            _describe_wait(snapshot, active_host=norm_active, now_dt=now_dt, unstartable=unstartable)
+            if reasons and not targets and rule == RULE_HOST_LIMIT
+            else None
+        ),
         "exhausted": bool(reasons),
         "reasons": reasons,
         "min_target_headroom_pct": coord.min_target_headroom_pct,
@@ -815,6 +1203,7 @@ def select_initial_host(
     snapshot: Mapping[str, object],
     *,
     coord: CoordConfig,
+    now: str | None = None,
     unstartable: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Select the healthiest initial coordinator host, never one that *unstartable* gives a reason for."""
@@ -836,7 +1225,9 @@ def select_initial_host(
             continue
         headroom = info["effective_headroom_pct"]
         prio = _priority_rank(host, coord.host_priority)
-        if headroom is not None and headroom >= coord.min_target_headroom_pct:
+        if _rule(info) == RULE_HOST_LIMIT:  # allowed by agroute: known room first
+            tier, score = (2, 0.0) if headroom is None else (0, -headroom)
+        elif headroom is not None and headroom >= coord.min_target_headroom_pct:
             tier = 0
             score = -headroom
         elif headroom is not None and headroom > coord.low_headroom_pct:
@@ -854,6 +1245,11 @@ def select_initial_host(
         details = "; ".join(
             f"{host}: {', '.join(reasons)}" for host, reasons in sorted(exclusions.items())
         )
+        if any(_rule(info) == RULE_HOST_LIMIT for info in agents.values()):
+            wait = _describe_wait(
+                snapshot, active_host=None, now_dt=parse_iso_datetime(utc_now(now)), unstartable=unstartable
+            )
+            details = f"{details}; {wait['summary']}"
         raise PortulaError(
             f"coord: no healthy host available from quota snapshot ({details}); "
             "pass --host explicitly to override"
@@ -864,6 +1260,8 @@ def select_initial_host(
     summary = {
         "selected_host": chosen,
         "effective_headroom_pct": agents[chosen]["effective_headroom_pct"],
+        "rule": _rule(agents[chosen]),
+        "notices": _config_notices(coord) if agents[chosen]["pools"] is not None else [],
         "exclusions": exclusions,
     }
     return chosen, summary
@@ -872,6 +1270,8 @@ def select_initial_host(
 __all__ = [
     "DEFAULT_PROBE_CMD",
     "DEFAULT_QUOTA_CMD",
+    "RULE_HOST_LIMIT",
+    "RULE_PERCENTAGES",
     "USAGE_SNAPSHOT_FORMAT",
     "evaluate_handoff",
     "evaluate_hard_exhaustion",

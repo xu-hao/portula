@@ -15,12 +15,13 @@ import sys
 import time
 from types import SimpleNamespace
 from collections.abc import Callable
+from contextlib import closing
 from typing import Any
 import uuid
 
 import pytest
 
-from coordinator_pane import HOSTS, SRC, Pane
+from coordinator_pane import HOSTS, SRC, Pane, write_windows_executable
 from portula import coord
 from portula.config import load_config
 from portula.store import BatonStore
@@ -206,6 +207,7 @@ def test_a_damaged_store_leaves_the_session_alone_and_does_not_fail(repo: Path, 
 
 
 @pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.skipif(sys.platform == "win32", reason="holds the lock from a POSIX flock subprocess")
 def test_a_busy_store_leaves_the_session_alone_and_returns_quickly(repo: Path, pane: Pane, host: str) -> None:
     env = start_baton(repo, host=host)
     lock = store_for(repo).roots.state_root / "store.lock"
@@ -248,20 +250,32 @@ def stub_hosts(tmp_path: Path) -> SimpleNamespace:
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir()
     for host in HOSTS:
-        (bin_dir / host).write_text(_RESUMING_HOST, encoding="utf-8")
-        (bin_dir / host).chmod(0o755)
-    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC),
+        script = bin_dir / host
+        script.write_text(_RESUMING_HOST, encoding="utf-8")
+        if sys.platform == "win32":
+            write_windows_executable(script)
+        else:
+            script.chmod(0o755)
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
            "STUB_LOG": str(tmp_path / "launches.jsonl")}
+    if sys.platform != "win32":
+        env["PYTHONPATH"] = str(SRC)
     return SimpleNamespace(env=env, log=tmp_path / "launches.jsonl")
 
 
 def run_loop(repo: Path, world: SimpleNamespace, *, steps: tuple = (), gone: tuple = (), fail: bool = False) -> subprocess.CompletedProcess:
     """Run one pane loop (portula _coord-run) in a real process, and wait for it."""
     env = {**os.environ, **world.env, "STUB_GONE": json.dumps(list(gone)), "STUB_FAIL": "1" if fail else "0"}
+    python = [sys.executable]
+    encoding = None
+    if sys.platform == "win32":
+        # Isolated mode ignores PYTHONUTF8, so set UTF-8 for the two ends of the pipe.
+        python.extend(("-I", "-X", "utf8"))
+        encoding = "utf-8"
     proc = subprocess.run(
-        [sys.executable, "-m", "portula", "_coord-run", "--name", "ops"],
+        [*python, "-m", "portula", "_coord-run", "--name", "ops"],
         cwd=repo, env=env, input=json.dumps({"steps": list(steps)}),
-        capture_output=True, text=True, timeout=120, check=False,
+        capture_output=True, text=True, encoding=encoding, timeout=120, check=False,
     )
     assert proc.returncode == 0, proc.stderr
     return proc
@@ -281,6 +295,55 @@ def test_attach_resumes_the_latest_conversation_of_the_launched_coordinator(
     run_loop(repo, stub_hosts, steps=[hook_step(host, "conv-1"), hook_step(host, "conv-2")])  # then /new
     run_loop(repo, stub_hosts)
     assert launches(stub_hosts)[-1] == resume_argv(host, "conv-2")
+
+
+def test_attach_without_a_codex_hook_id_offers_the_picker_then_resumes_the_chosen_conversation(
+    repo: Path, stub_hosts: SimpleNamespace
+) -> None:
+    # A real first launch is pending, and may exit before Codex trusts the session-start hook.
+    store_for(repo).start_baton(name="ops", host="codex", start_dir=repo, status="pending_launch")
+    run_loop(repo, stub_hosts)
+    assert (baton_of(repo)["status"], baton_of(repo)["session_id"]) == ("active", None)
+    # Another conversation in the same directory must not be selected by recency.
+    start_baton(repo, name="other", host="codex", session_id="unrelated-newer")
+    run_loop(repo, stub_hosts, steps=[hook_step("codex", "chosen-coordinator")])
+    run_loop(repo, stub_hosts)
+    assert launches(stub_hosts) == [
+        ["--no-daemon"],
+        ["resume", "--no-daemon"],
+        ["resume", "--no-daemon", "chosen-coordinator"],
+    ]
+    assert baton_of(repo)["session_id"] == "chosen-coordinator"
+    assert store_for(repo).get_baton("other")["session_id"] == "unrelated-newer"
+
+
+@pytest.mark.parametrize("status,prompt", [
+    ("pending_launch", None),
+    ("pending_launch", "Continue #9."),
+    ("pending_launch", "- Continue #9."),
+    ("active", "- Continue #9."),
+])
+def test_an_unknown_codex_id_keeps_new_launches_and_pending_prompts_out_of_the_picker(
+    repo: Path, stub_hosts: SimpleNamespace, status: str, prompt: str | None
+) -> None:
+    store_for(repo).start_baton(
+        name="ops", host="codex", start_dir=repo, status=status, pending_prompt=prompt
+    )
+    run_loop(repo, stub_hosts)
+    prompt_args = (["--", prompt] if prompt.startswith("-") else [prompt]) if prompt else []
+    assert launches(stub_hosts) == [["--no-daemon", *prompt_args]]
+    assert baton_of(repo)["pending_prompt"] is None
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["clean-exit", "failed-exit"])
+def test_a_codex_picker_that_exits_does_not_start_a_replacement(
+    repo: Path, stub_hosts: SimpleNamespace, fail: bool
+) -> None:
+    start_baton(repo, host="codex")
+    run_loop(repo, stub_hosts, fail=fail)
+    run_loop(repo, stub_hosts, fail=fail)
+    assert launches(stub_hosts) == [["resume", "--no-daemon"], ["resume", "--no-daemon"]]
+    assert baton_of(repo)["session_id"] is None
 
 
 @pytest.mark.parametrize("host", ["claude", "codex"])
@@ -317,8 +380,12 @@ def host_bin(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for host in HOSTS:
-        (bin_dir / host).write_text("#!/bin/sh\n", encoding="utf-8")
-        (bin_dir / host).chmod(0o755)
+        script = bin_dir / host
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        if sys.platform == "win32":
+            script.with_suffix(".exe").touch()  # fake_run handles every launch
+        else:
+            script.chmod(0o755)
     return bin_dir
 
 
@@ -341,7 +408,7 @@ def loop_with_outcomes(
     real_run = subprocess.run
 
     def fake_run(argv: list[str], **kwargs: object) -> Any:
-        if os.path.basename(argv[0]) not in HOSTS:
+        if (Path(argv[0]).stem if sys.platform == "win32" else Path(argv[0]).name) not in HOSTS:
             return real_run(argv, **kwargs)  # git, and anything else the loop runs
         if list(argv[1:]) == ["--help"]:
             return SimpleNamespace(returncode=0, stdout="  --no-daemon  Run without the background server\n")
@@ -648,7 +715,7 @@ def test_a_store_held_by_another_sqlite_writer_is_given_up_within_the_hook_limit
 def handoff_rows(repo: Path) -> int:
     import sqlite3
 
-    with sqlite3.connect(str(store_for(repo).db_path)) as conn:
+    with closing(sqlite3.connect(str(store_for(repo).db_path))) as conn:
         return int(conn.execute("SELECT COUNT(*) FROM coordinator_handoffs").fetchone()[0])
 
 

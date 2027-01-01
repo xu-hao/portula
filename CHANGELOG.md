@@ -7,6 +7,102 @@
 - Add matching standalone Linux and Windows install guides, linked from the quickstart,
   with plugin installation commands for Codex, Claude Code, and Antigravity (#99).
 
+- Recreating an active Codex coordinator whose session-start hook has not recorded a
+  conversation ID now opens Codex's resume picker. Choose the coordinator conversation;
+  once its trusted hook records the ID, later attaches resume it directly. Fresh starts,
+  explicit replacements, and pending prompts without an ID keep starting fresh. Picker
+  exit never starts a replacement, and portula never selects a chat by recency (#140).
+
+- On Windows, each supervised host now starts suspended and is assigned to a per-host job
+  object before it can create children. Handoff and release end the job, so a detached
+  worker can survive while its launcher remains active when it was created with
+  `CREATE_BREAKAWAY_FROM_JOB`. The detached CLI launch remains Linux-only; Linux and macOS
+  process-group behavior is unchanged. Unexpected supervisor errors end the active job before
+  propagating, and startup cleanup failures are reported with the startup error; an unconfirmed
+  process exit is never reported as a clean startup. GitHub Actions run `53099983797`, associated with
+  PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24`, passed native jobs
+  `164430588227` (Windows / Python 3.11) and `164430588193` (Windows / Python 3.15); both
+  checked out merge commit `df95ac82dffef99e64e14d69bf17f3088015b103` and passed the
+  detached-worker regression with a native stand-in. That run predates this revision's
+  cleanup-failure changes. Follow-up run `53105438558` is associated with code head
+  `8d63f4c59032874111e1917847cc43b78f6cde04`; native jobs `164447471608` (Windows / Python
+  3.11) and `164447471303` (Windows / Python 3.15) passed the detached-worker regression,
+  and suite jobs `164447471615` and `164447471659` passed both injected cleanup tests.
+  Nested-job assignment refusal, native `TerminateJobObject` failure, outer-job breakaway
+  restrictions, and a Windows detached CLI launch remain untested (#92). At head
+  `deab9c4db176668365f39c3fc7bd02690c205788`, Windows run `53110178061` passed all four
+  native and suite jobs on Python 3.11 and 3.15; both suite jobs reported 1,397 passed and
+  357 skipped.
+
+- Require portfolio work to pass through its project coordinator, and reject every
+  other role under an active or waiting portfolio on registration, re-parenting or
+  role change, including custom portfolio IDs. Keep the same project coordinator
+  across each live project's checkpoint and fail closed when an in-flight coordinator
+  or worker lacks the identity needed to prove continuity. Older incomplete
+  checkpoints now report indeterminate continuity; operators must confirm and record
+  the existing identity before establishing a fresh checkpoint. The native launch
+  workflow registers Claude or Antigravity projects by host identity and verifies
+  their rows before dispatch. The immediate-child rule preserves tracker ancestry
+  and in-flight coordinator and worker identities; the work-tree report covers its
+  nested counts, controls and counterexamples. The checker compares tracker ancestry
+  with an org event export and identifies incorrect dispatch, changed ancestry,
+  coordinator substitution, unknown or changed host/session/agent identity, and lost
+  or relaunched work. The portfolio skill also requires a resolved route plan. At
+  reviewed head `1ee66bd2c9c5b6b539d35aa737009038c7bd42b1`, Windows run `53093292184`
+  passed native and suite jobs on Python 3.11 and 3.15; both then-existing identity
+  regressions passed in both suite jobs. At head
+  `2cf0883393d330dae9b285557f2c6c23f5f48c24`, Windows run `53108778837` passed native
+  and suite jobs on Python 3.11 and 3.15; the round-6 project-coordinator continuity and
+  indeterminate-identity regressions passed in both suite jobs, each with 1,469
+  passed and 357 skipped. macOS was not run (#132).
+
+- Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
+  when that is worth more) instead of portula's own percentages. The active host is left when
+  agroute no longer allows it, and a target is accepted exactly when agroute does.
+  `effective_headroom_pct` is now measured to the host limit, not to 100%, in
+  `handoff --check`, `--auto`, the first host of a new baton, and the failover of an exhausted
+  host. When no host is under its limit portula waits: the output and the status bar name the
+  host and the next reset, and the pane makes the handoff that `--auto` asked for as soon as
+  agroute allows a host. When `--check` reports waiting, the coordinator skill now registers
+  the request with `--auto` even though `should_handoff` is false. A new `--auto` replaces the
+  saved prompt during cooldown, and the request expires when its limiting active window
+  resets. If that host is exhausted and the request has no prompt, the pane uses the recovery
+  prompt. Model-tier refusals with reset data appear in the waiting status, and restored usage
+  cannot override agroute's current eligibility verdict. `low_headroom_pct` and
+  `min_target_headroom_pct` apply only when the quota command does not report agroute's limits;
+  the output names the rule that decided and shows the `low_headroom_pct` comparison only when
+  portula's percentage rule decides,
+  says when a configured percentage is not used, and points out a host limit of 100%. Not run
+  on Windows (#111).
+
+- The contributor gate uses `python` when available and falls back to
+  `python3` on hosts that only provide that command. The Bash gate runs on Linux
+  and was tested there only; it has not been run on macOS or Windows (#115).
+
+- Windows batch quota commands accept a protected scratch path whose ancestor is
+  owned by the Windows TrustedInstaller service. Other users' ACL grants remain
+  restricted as before (#88).
+
+- Zellij host-exit cleanup shares the start lock with replacements and closes
+  the session after a handoff followed by release. Managed panes report stop
+  failures. A failed listing or an unlisted session with a remaining socket,
+  marker, or Windows named pipe preserves the launch record for retry. On Linux,
+  Zellij starts measure the display-name path for 0.44–0.45 and the 12-byte ID
+  path for supported 0.46 releases against the 107-byte limit. Stops check the
+  recorded IPC name, including the Windows reply pipe, and retain the record
+  when the identity is unknown. Explicit Windows
+  backend selection uses native `.exe` lookup and PowerShell attach commands (#85).
+
+- Add a GitHub-hosted Windows workflow for Python 3.11 and 3.15. It installs the
+  built wheel and checksum-verified Zellij 0.46.2 on Windows Server 2025. The
+  portable suite includes coordinator parser and preflight cases, isolated
+  wheel subprocesses for conversation resume and org audit, and sdist checks
+  for both checkout forms of `CLAUDE.md`. It also checks supervisor self-exit
+  statuses and tmux name and status formatting. Native checks verify the Zellij
+  session disappears after release and exercise state and
+  coordinator behavior with stand-ins. Strict expected failures identify open
+  Windows issues and flag unexpected passes (#100).
+
 - The `portfolio-coordinator` skill now launches each `project-coordinator` as a detached
   background CLI process by default in a managed `portula coord` session (the planned
   `agr exec`, or the host's headless CLI without agroute), so it keeps running when the
@@ -79,8 +175,9 @@
   `--json` result says why its host was ended (`stopped_for`), and `supervisor.log`
   holds what the loop said. Existing stores gain the trigger, with every row kept, the
   first time a command of this version writes to them. The quota command no longer
-  inherits the terminal of its caller, and a live refresh that finds `agr` only as a
-  batch file that it must refuse reports `agr_refused`, no longer `agr_not_found`. The
+  inherits the terminal of its caller. A live refresh reports `agr_refused` when it
+  finds `agr` on `PATH` as a batch file whose path `cmd.exe` would alter; `agr_not_found`
+  remains for an `agr` absent from `PATH` (#77, #93). The
   `coordinator-handoff` and `portfolio-coordinator` skills now say that the managed
   pane switches hosts by itself after a handoff or release, with a manual exit only as
   the fallback outside a supervised session. `docs/baton-protocol.md` derives the
@@ -97,8 +194,8 @@
   before the store, baton, or pending prompt changes, and automatic host selection skips
   that host with the reason. A `[coord].quota_cmd` batch file is refused when its path or
   arguments hold characters that `cmd.exe` acts on, and so is a batch-file `agr` with such a
-  path. `portula attach --help` names Zellij too. Tested through an injected Windows
-  lookup, not on a Windows host. Linux and macOS are unchanged (#78).
+  path. `portula attach --help` names Zellij too. Windows CI now exercises the
+  batch host and `agr` refusal cases. Linux and macOS are unchanged (#78).
 
 - Switch hosts automatically on `portula handoff`: the coordinator pane now supervises
   the host as a child process, polls the baton every 0.5 seconds, and once the baton
@@ -116,7 +213,7 @@
   quickstart, CLI reference, and contributor guide: the accepted Zellij versions (0.44.0 or
   newer except 0.46.0), the absence of any tmux, WSL, or foreground fallback, the
   `%LOCALAPPDATA%\portula` and `%APPDATA%\portula\portula.toml` paths, the right-hand
-  org chart, and the known limits. Nothing has been run on a Windows machine yet.
+  org chart, and the known limits.
   `scripts/verify-wheel.py` and `scripts/check-plugins.py` handle the Windows virtual
   environment layout, user folders, native validators, and a `CLAUDE.md` that Git wrote as a
   plain file, and the wheel check now requires every tracked file of the package instead of
@@ -278,6 +375,57 @@
   unchanged.
 
 ### Fixed
+
+- The POSIX plugin check skips empty `PATH` entries and excludes checkout
+  directories and executable targets by filesystem identity. Explicit relative
+  entries resolve from the checkout root, so external validators remain eligible.
+  With `PATH` empty or unset, plain mode skips both host checks and strict mode
+  fails. Windows resolves relative entries from the checkout root (#124).
+- Remove unresolvable POSIX `PATH` entries before launching host validators so
+  symlink loops do not interrupt their interpreter lookup (#131).
+
+- On Windows, resolve `git.exe` through `PATH` before inspecting a repository. Run
+  batch-file quota commands, including npm's `agr.cmd` shim, in a fresh private
+  directory under the verified `portula-quota` scratch root in Windows Local AppData.
+  Refuse the batch launch when the scratch path cannot be verified on a fixed local
+  drive outside a checkout or `TEMP` is UNC. Preserve the volume root’s trailing backslash during identity checks. Verify that the drive letter names a volume
+  root and compare the scratch and current folders by filesystem identity so aliases match.
+  Windows workflow checks exercised Git lookup and launch with a repository-local
+  `git.exe` sentinel, and a batch `agr.cmd` with a repository-local program
+  sentinel from a private profile folder with its ACL on the runner. npm
+  installer shims, real hosts, additional profile layouts, substituted drives,
+  and junctions on a real volume remain unverified; macOS was not run (#88).
+
+- Verify the wheel and sdist from exported source trees without `.git`, including
+  overflow check copies. The source inventory scans `src/portula/` for Python
+  package files, records directory symlinks without following them, and reports
+  directory traversal errors. It rejects symlinked package source components
+  before reading package files. In a Git checkout the
+  verifier compares the artifacts with the index (#97).
+
+- `scripts/check` reports when a native plugin validator is absent from `PATH`
+  and still checks the plugin manifests and skill files. It runs validators
+  from the checkout directory. The landing gate passes `--require-host-validators`
+  and fails if either `claude` or `agy` is missing. If the docs directory is read-only,
+  the check builds the docs in temporary storage and cleans up afterward. Validator
+  command echoes keep the logical host name on every platform. The gate was
+  tested on Linux only and has not been run on macOS or Windows (#97).
+
+- A session that only inherited a detached coordinator's launch values is no longer recorded as a
+  second coordinator of the project (#98). The first session counts: the rule holds for sessions
+  that arrive after the coordinator, so a helper that arrives first is recorded in its place until
+  `portula org done` closes it and `portula org register` adds the right session. A coordinator
+  added by `org register` counts as the first. After correction, its resume hook takes over
+  the closed helper's launch claim and returns the coordinator role. A resume by an earlier
+  generation cannot replace a later generation's held legacy claim, and a displaced helper's
+  resume gets no role context or role export. A matching correction also works when the intended
+  coordinator already has a known session row. Explicitly parented project-coordinator children
+  keep ordinary resume behavior even when they share inherited launch values. A displaced
+  Antigravity helper receives no role at SessionStart or PreInvocation and writes no injection
+  state. The claim remains held until its owner is explicitly closed again; `portula org done` is
+  the normal release, after which a successor can register with the same legacy values.
+  Workers that set their own values still register. See
+  [detached coordinators](https://github.com/xu-hao/portula/blob/main/docs/detached-coordinators.md#the-first-session-counts).
 
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook

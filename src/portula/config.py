@@ -63,6 +63,8 @@ class CoordConfig:
     quota_probe_timeout_seconds: int | float = DEFAULT_QUOTA_PROBE_TIMEOUT_SECONDS
     quota_check_seconds: int | float = DEFAULT_QUOTA_CHECK_SECONDS
     failover_min_interval_seconds: int | float = DEFAULT_FAILOVER_MIN_INTERVAL_SECONDS
+    # The percentages that the file sets itself, so that portula can say when they do not decide.
+    explicit_percentages: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -244,6 +246,9 @@ def _parse_coord(raw: object, path: Path) -> CoordConfig:
         cooldown_seconds=cooldown_seconds,
         handoff_grace_seconds=handoff_grace_seconds,
         handoff_terminate_seconds=handoff_terminate_seconds,
+        explicit_percentages=tuple(
+            key for key in ("low_headroom_pct", "min_target_headroom_pct") if key in raw
+        ),
         **refresh_seconds,
     )
 

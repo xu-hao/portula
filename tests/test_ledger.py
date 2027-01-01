@@ -401,11 +401,14 @@ def test_baton_and_fiber_lifecycle_events_cascade_cause_seq_and_wall_seconds(rep
     assert w1_retire["step_wall_seconds"] == 60.0
 
 
+@pytest.mark.skipif(os.name == "nt", reason="includes Linux /proc-based environment leak repair")
 def test_all_nine_anomaly_codes_including_live_hook_env_leak(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = store_for(repo)
-    store.start_baton(name="pf", host="claude", start_dir=repo, status="active", now="2026-12-29T11:00:00Z")
+    baton, _ = store.start_baton(
+        name="pf", host="claude", start_dir=repo, status="active", now="2026-12-29T11:00:00Z"
+    )
     store.upsert_org_node(
         node_id="proj:1",
         role="project-coordinator",
@@ -413,21 +416,20 @@ def test_all_nine_anomaly_codes_including_live_hook_env_leak(
         now="2026-12-29T11:00:05Z",
     )
 
-    # 1. layer_skip_fork (0 -> 3 directly under portfolio baton; 0 -> 2 directly under portfolio)
+    # A direct leaf is refused. A nested portfolio row records a separate layer skip.
+    with pytest.raises(PortulaError, match="portfolio coordinator may dispatch only"):
+        store.upsert_org_node(
+            node_id="skip:leaf", role="leaf-worker", parent_node_id="baton:pf",
+            now="2026-12-29T11:00:10Z",
+        )
+    assert store.list_ledger_events(node_id="skip:leaf") == []
     store.upsert_org_node(
-        node_id="skip:leaf",
-        role="leaf-worker",
-        parent_node_id="baton:pf",
-        now="2026-12-29T11:00:10Z",
-    )
-    store.upsert_org_node(
-        node_id="skip:epic",
-        role="epic-coordinator",
-        parent_node_id="baton:pf",
+        node_id="skip:portfolio",
+        role="portfolio-coordinator",
+        parent_node_id="proj:1",
         now="2026-12-29T11:00:11Z",
     )
-    assert store.list_ledger_events(node_id="skip:leaf")[-1]["anomaly_code"] == "layer_skip_fork"
-    assert store.list_ledger_events(node_id="skip:epic")[-1]["anomaly_code"] == "layer_skip_fork"
+    assert store.list_ledger_events(node_id="skip:portfolio")[-1]["anomaly_code"] == "layer_skip_fork"
 
     # 2. recursive_leaf_delegation
     store.upsert_org_node(
@@ -453,6 +455,7 @@ def test_all_nine_anomaly_codes_including_live_hook_env_leak(
         (entry / "stat").write_text(f"{pid} (agent) S {ppid} {pid} {pid} 0\n", encoding="utf-8")
     monkeypatch.setattr(process, "_PROC", proc)
     delegated_env = {
+        **build_baton_env_vars(baton, state_root=store.roots.state_root),
         "PORTULA_ROLE": "project-coordinator",
         "PORTULA_PARENT_NODE": "baton:pf",
         "PORTULA_PROJECT": "portula",

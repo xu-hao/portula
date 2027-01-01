@@ -11,11 +11,19 @@ Python code starts and supervises nothing here; it records the org chart.
 
 ## Objective and tradeoffs
 
-**Objective:** make the number of running project coordinators that stop because the portfolio's
-TUI exited, or because the baton moved, equal to 0, while 0 of them becomes a holder of the
-portfolio's baton. A **TUI** (terminal user interface) is the full-screen chat program of a host:
-Codex, Claude Code, or Antigravity. A **project coordinator** is the agent that runs one project
-for the portfolio chat.
+**Objective:** for each direct launch, minimize `D + F`, both measured as counts per launch. `D` is
+the number of extra active direct owner rows for the same launch key beyond one; `F` is the number
+of known, legitimate sessions denied their stored coordinator role when they resume. The target
+is 0 while explicitly delegated children and real successors still register. With one coordinator
+and one later inherited helper, that is 1 direct row and 0 extra rows or denied resumes. **The
+first session counts:** a helper that arrives first is recorded in the coordinator's place until
+[corrected](#correcting-a-helper-that-arrived-first), because launch values alone cannot prove
+which conversation is intended, so this objective does not prove the first conversation is the
+right one. A **launch key** is the tuple (`launch ID, parent, project, label`);
+for example, `("u2", "pf:x", "alpha", "alpha:goal")` names one assignment. A **claim** maps that
+key to the first session that registers. A **TUI** (terminal user interface) is the full-screen
+chat program of a host: Codex, Claude Code, or Antigravity. A **project coordinator** is the agent
+that runs one project for the portfolio chat.
 
 A **native subagent** is a worker that the host runs as part of itself (`spawn_agent`, `Agent`, or
 `swarm`), so portula cannot keep it alive once that host exits. A portfolio chat with 2 projects on
@@ -30,10 +38,12 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 | A launch that starts nothing is reported only after a wait | About 5 s (50 checks, 0.1 s apart) |
 | Nothing stops a coordinator automatically | 1 explicit command per coordinator |
 | The coordinator is **headless**: no person can answer its prompts | A permission prompt goes unanswered |
+| Registration goes to the first conversation that arrives with a launch's values | A helper that arrives first takes the place of 1 coordinator until 2 commands correct it |
+| A resumed, completed legacy coordinator keeps its launch claim | A successor with the same four values waits for 1 explicit `portula org done` |
 
 **Assumptions:**
 
-1. Linux with util-linux `setsid` and `flock`.
+1. Linux with util-linux `setsid` and `flock`, and a kernel UUID source at `/proc/sys/kernel/random/uuid`.
 2. A TUI ends by exiting, by a terminal hangup, or by signals to its process group or its
    descendants, not by killing everything in its control group.
 3. The launch command runs outside any sandbox that ends its children with the command or cuts off
@@ -41,6 +51,10 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 4. The portfolio and its coordinators run as one user, on one machine, with one portula store.
 5. The host CLI can finish its work headless, with the permissions the owner configured.
 6. Whatever adopts an orphaned process collects it when it exits, as PID 1 normally does.
+7. The launcher passes its environment to the host. The intended coordinator must arrive before
+   a helper to claim the launch first; portula does not bind a launch to a host conversation.
+8. All hook processes for one launch write to the same portula SQLite store, so its write
+   transaction serializes competing claims.
 
 ## From one background command to a detached launch
 
@@ -82,7 +96,11 @@ The test that recomputes these 12 outcomes puts a shell in the TUI's place.
 The template's `detach` function starts the host like this:
 
 ```sh
-as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
+as_project setsid -f sh -c '
+  read -r PORTULA_PROJECT_LAUNCH_ID </proc/sys/kernel/random/uuid &&
+  export PORTULA_PROJECT_LAUNCH_ID &&
+  echo "$$" >"$1" && shift && exec "$@"
+' sh "$dir/pid" "$@" \
   </dev/null >>"$dir/launch.log" 2>&1 9>&-
 ```
 
@@ -91,6 +109,7 @@ failure:
 
 | Part | Why it is there | What goes wrong without it |
 | --- | --- | --- |
+| `PORTULA_PROJECT_LAUNCH_ID` | A fresh **UUID**, the launch identifier, lets 2 launches use the same project assignment | The older 4-variable environment gives both launches the same assignment |
 | `sh -c 'echo "$$" >"$1" && shift && exec "$@"'` | The child writes its own PID, then `exec` turns that same process into the host | With `setsid -f` the shell never learns the PID, so there is nothing to watch or stop |
 | `</dev/null` | The coordinator has no one to read from | It keeps the launching command's input and can wait on it |
 | `>>"$dir/launch.log" 2>&1` | Output goes to a file | A host that reads the command's output through a pipe waits for the coordinator to exit: a child that runs 3 s holds the call for 3 s |
@@ -126,6 +145,7 @@ the four registration variables. For a portfolio on Antigravity with baton `ops`
 | `PORTULA_PARENT_NODE` | no | set to `baton:ops` | Places it under the portfolio in the org chart |
 | `PORTULA_PROJECT` | no | set to `retry-headers` | Its project |
 | `PORTULA_LABEL` | no | set to `retry-headers: Keep Retry-After on 429 retries` | What a person reads in the org chart |
+| `PORTULA_PROJECT_LAUNCH_ID` | no | set to a fresh UUID by `detach` | Separates successive launches with the same assignment |
 | `CLAUDE_SESSION_ID` | no | removed | Another conversation's ID |
 | `CODEX_THREAD_ID` | no | removed | The same |
 | `AGY_CONVERSATION_ID` | no | removed | The same |
@@ -146,10 +166,158 @@ refuses a caller whose `PORTULA_ROLE` differs from the baton's role (see
 
 ## Registration, liveness, and replies
 
-The coordinator's `session-start` hook reads the four variables and records
-`<host>:<its session ID>` with role `project-coordinator` under `baton:ops`. The baton still names
-conversation `front-door`, so it still has 1 holder. If no hook runs, the template's
+The coordinator's `session-start` hook reads the four registration variables and the launch ID.
+It records `<host>:<its session ID>` with role `project-coordinator` under `baton:ops`. The baton
+still names conversation `front-door`, so it still has 1 holder. If no hook runs, the template's
 `register_detached` adds the row `project:retry-headers` with the recorded PID.
+
+### The first session counts
+
+Every process below the coordinator inherits its variables, so a second host session that one of
+them starts looks like another launch. For a `project-coordinator` session that `portula coord`
+does not manage and that has a parent, project and label, the store keeps a **claim**: the
+**launch key** (parent, project, label and launch ID) mapped to the first conversation that
+registered with it. The check and the registration are one SQLite write transaction, so of 2
+hooks with 1 key, 1 adds a row and 1 adds 0 rows.
+
+The smallest arbitration has 2 arrivals and no existing claim. Session A writes the key and its
+row together; Session B then sees A's claim and adds no direct coordinator row. If the order is
+reversed, B owns the key instead. These are exact state transitions, not a probability estimate:
+
+| Event | Claim owner | Direct coordinator rows |
+| --- | --- | --- |
+| Before either hook | none | 0 |
+| A's transaction commits | A | 1 |
+| B arrives with the same key | A | 1 |
+
+The transaction prevents two simultaneous hooks from both observing an empty key. Without that
+single transaction, both could observe an empty key and leave 2 direct rows instead of 1
+(`D=1`). It cannot tell whether the first conversation is the intended coordinator; the documented
+correction is the recovery path when a helper wins.
+
+| A session that carries the same values arrives | With the same launch ID | With the older 4 variables (**legacy** values) |
+| --- | --- | --- |
+| While the coordinator is `active` or `waiting` | Not recorded | Not recorded |
+| After it is `done` | Not recorded | Recorded as the **successor**, the next coordinator of the project |
+| After it is `done`, in a process below the coordinator's | Not recorded | Not recorded |
+| After the finished coordinator was resumed with these values | Not recorded | Not recorded |
+| After `org done` explicitly closes that resumed coordinator, outside its process tree | Not recorded | Recorded as the successor |
+
+`detach` sets a fresh launch ID, so its successors always register. Legacy values come from a
+manual launcher, or from `as_project` when `agr send` resumes a coordinator. A manual launcher
+can set `PORTULA_PROJECT_LAUNCH_ID` to a fresh UUID per launch, which is exact where the legacy
+rules are inferences: a finished coordinator's helper and its successor carry the same 4 values,
+and only process ancestry or a resume tells them apart.
+
+A coordinator row added by `portula org register` (the template's `register_detached`, or a Codex
+coordinator, which does not register itself) counts as the first one, with or without a launch
+ID. It matches on parent and project, and on a label that it has or once had, or on no label.
+Running rows count; finished ones count only for processes below their recorded PID. The store
+learns such a row's launch ID only when a session arrives with it while the row is running, so
+after `done` a detached process that was never seen is recorded.
+
+A session that changes the values on purpose is not held to the claim:
+
+- A non-baton parent already recorded as a project or epic coordinator, or as a worker, is an
+  explicit ordinary delegation. Its children bypass the launch claim. For example, a coordinator
+  plus 2 children that each set `PORTULA_PARENT_NODE=claude:coordinator` produce 3 rows; both
+  children can resume and receive `project-coordinator` role context. The root launch's claim does
+  not suppress either child. This is covered by
+  `tests/test_hooks.py::test_two_delegated_project_coordinator_siblings_can_both_resume`.
+- With a launch ID, a different role, parent, project or label is the caller's own change.
+  A CLI child assigned a leaf or reviewer role must also name its owning node when
+  the inherited parent still points at the portfolio. The live portfolio refuses the
+  direct child. Retrying with the project coordinator as parent records the assignment.
+- On Linux, a worker that changes only the label below a tracked coordinator is still recognized
+  as a leaked environment: it becomes a `leaf-worker` under that coordinator, without a label.
+
+Resuming a recorded conversation keeps its row as it is, finished or not, and checks ownership in
+the same transaction used for registration. Ordinary delegated children use the exception above,
+so one sibling's resume does not claim the shared launch assignment or suppress another sibling.
+Without that exemption, the first child resume would claim the shared key and the second child's
+resume would return `{}`, making `F=1` for a valid delegated sibling.
+For legacy values, resuming a finished coordinator sets the claim's **held** flag (`held=1`): the
+claim stays with that conversation until `org done` explicitly closes it again. A resume by an
+earlier coordinator cannot replace a later generation's held claim. A different known conversation
+that no longer owns its launch ID gets no role context or host environment export on resume; the
+corrected owner continues to get its role. Once the held owner is explicitly closed, a successor
+outside the old coordinator's process tree can register with the same legacy values.
+
+The two-generation case is reproducible with
+`tests/test_hooks.py::test_resuming_an_older_legacy_coordinator_preserves_the_newer_held_claim`.
+Here `held=1` means that a completed session has resumed and reserves the launch key, and each
+coordinator row is one project coordinator recorded in `org_nodes`:
+
+| Event | Claim owner | Held | Coordinator rows |
+| --- | --- | --- | --- |
+| A starts and completes | A | 0 | 1 |
+| B starts as A's legacy successor and completes | B | 0 | 2 |
+| B resumes | B | 1 | 2 |
+| A resumes and is explicitly closed again | B | 1 | 2 |
+| Another helper arrives after A closes | B | 1 | 2 |
+| B is explicitly closed, then successor C starts | C | 0 | 3 |
+
+This scenario has one claim key and three coordinator rows at the end. Closing A changes no claim
+owned by B, so the helper still adds 0 rows. Closing B releases B's hold, so C adds 1 row. Run
+`python -m pytest -q tests/test_hooks.py -k resuming_an_older_legacy_coordinator_preserves_the_newer_held_claim`
+to check those counts and transitions.
+
+An explicit correction also works when the intended coordinator already has a known, finished
+session row. For example, coordinator C first finishes under UUID `u1`; helper H later claims
+UUID `u2`; after H is closed, `org register` adds C's exact host, session ID, parent, project and
+label as an active CLI row. C's next resume can transfer `u2` from the closed helper because the
+same transaction verifies the closed owner and the full matching row. The result is 2 rows (H
+done, C active), and a later helper adds 0. A mismatched row or an unrelated held claim is not
+transferred. This path is covered by
+`tests/test_hooks.py::test_an_already_known_coordinator_can_resume_after_a_matching_launch_correction`.
+
+### Correcting a helper that arrived first
+
+The helper's row is then the coordinator, and the intended coordinator's hook added nothing.
+Close the wrong row and register the right session, with its session ID (from the host's JSON
+output in `$dir/launch.log`) and the launch's parent, project and label:
+
+```sh
+portula org done claude:<helper session> && portula org register --role project-coordinator \
+  --id claude:<session> --host claude --session-id <session> --parent baton:ops \
+  --project retry-headers --label "retry-headers: Keep Retry-After on 429 retries"
+```
+
+The project then has 2 rows: the helper is `done` and the coordinator is `active`. When the
+registered coordinator's hook runs with the same launch ID, the store transfers the claim
+from the closed helper to that session and supplies its coordinator role. This works without
+process ancestry. Later sessions with the same values add 0. If the original helper resumes with
+that launch ID after the transfer, its hook returns `{}` and writes no role export; the corrected
+coordinator remains the owner and its ordinary resumes still return the coordinator role. The
+regression is `tests/test_hooks.py::test_a_transferred_launch_claim_rejects_the_original_helper_on_resume`.
+
+Antigravity also runs `PreInvocation` after `SessionStart`. It performs the same ownership check
+before building an injection digest or writing
+`artifactDirectoryPath/scratch/.portula_hook_state.json`. After H has been displaced, its resumed
+`SessionStart` and `PreInvocation` (`invocationNum=0`) both return `{}`; no coordinator role or
+injection-state file is produced. The corrected owner still receives its role. See
+`tests/test_hooks.py::test_antigravity_pre_invocation_suppresses_a_displaced_launch_owner`.
+
+There is no probability threshold, retry count, or capacity limit in this decision: the key is
+matched exactly and the transaction order decides the first owner. The claim must not run for an
+ordinary session with no valid coordinator role, parent, project and label, or for a coordinator
+already managed by `portula coord`. Antigravity invocations with `invocationNum=1` also return
+before this check and before state-file writes.
+
+| Sequence, 1 project | Coordinator rows | Active |
+| --- | --- | --- |
+| Coordinator, then a helper | 1 | 1 |
+| Coordinator, marked done, then a helper with its launch ID | 1 | 0 |
+| A helper first, then the coordinator | 1 (the helper's) | 1 |
+| The same, after the 2 commands above | 2 | 1 |
+| The corrected coordinator resumes with the same launch ID | 2 | 1 |
+| A known coordinator resumes after the matching UUID correction | 2 | 1 |
+| `org register` row, then a session with the same values | 1 | 1 |
+| Coordinator, then 2 workers that name it as parent | 3 | 3 |
+| Coordinator, then 2 explicitly delegated coordinator children | 3 | 3 |
+| Coordinator, marked done, then a successor with the legacy values | 2 | 1 |
+| Coordinator, marked done and resumed with the legacy values, then a helper | 1 | 0 |
+| The resumed coordinator is marked done again, then a successor uses the legacy values | 2 | 1 |
 
 Nothing tells the portfolio that a detached process finished. `watch_detached` checks the PID every
 30 s and returns when it is gone; the host runs it as a background task, whose end wakes the chat.
@@ -163,7 +331,8 @@ round choice, not a derived one: a shorter interval notices an exit sooner and c
 process's number to a new one, so it first compares two ages: if the process that has the number
 started more than 5 s after the PID file was written, it is another one and is left alone.
 
-Only the PID says whether a coordinator runs, because an org row stays `active` after a crash. To
+Use the run folder's `pid` file for these liveness checks. The org row stays `active` after a crash,
+and the hook's `pid` may identify the caller or a wrapper that has already exited. To
 send a reply, the portfolio uses `agr send` when the optional agroute is installed, which reaches a
 running worker or resumes a finished one. Otherwise it waits for the process to exit and resumes the
 conversation with the host's own resume option, again through `detach`.
@@ -211,8 +380,9 @@ There is no noise or flake rate to settle: no decision here rests on a measured 
 
 How each assumption can fail:
 
-1. **Not Linux, or no `setsid` or `flock`:** `detach` names the missing program and starts nothing.
-   The skill then uses a native subagent.
+1. **Missing launch prerequisites:** `detach` names a missing program. If the kernel UUID source
+   cannot be read, the launch stops before writing its PID and the launcher reports that nothing started.
+   The skill uses a native subagent on platforms without the Linux launch tools.
 2. **The whole control group is killed:** `setsid` does not leave the **control group**, the set of
    processes that a service manager tracks together, so stopping that service takes the coordinator
    along. A TUI that registers itself as a **subreaper** also gets its orphans back, so a walk of its
@@ -229,6 +399,23 @@ How each assumption can fail:
    coordinator stays a **zombie**, a process that has exited but is still listed. `kill -0` counts it
    as running, so `detach` refuses and `watch_detached` never returns. `ps` shows its state as `Z`;
    remove `$dir/pid` after that look.
+7. **A helper hooks first:** it is recorded as the coordinator and the real one is not. Nothing
+   detects this; read `portula org` after a launch and [correct it](#correcting-a-helper-that-arrived-first).
+   The first-session rule protects only against sessions that arrive after the coordinator.
+
+The claim has further gaps:
+
+- **A legacy helper that outlives its coordinator's process tree.** After `done`, one that is not
+  below the coordinator's recorded PID (a detached process, or no readable ancestry) is taken for a
+  successor, and the project shows as running again. Close its row with `portula org done`.
+- **A successor after a resume.** Once a finished coordinator was resumed with legacy values, the
+  launch claim stays held for that conversation until explicitly closed again. `portula org done`
+  is the normal release; a successor with the same legacy values is not recorded while the hold
+  remains. If the resumed coordinator must stay open, use a fresh launch ID for the successor or
+  add it with `portula org register`.
+- **A dead `org register` row.** While it is `active`, it keeps a new coordinator with the same
+  values out of the chart. Close it, or let `register_detached` update it.
+- **Rows from an earlier portula.** A duplicate that already exists stays until closed.
 
 Other limits:
 
@@ -247,14 +434,17 @@ Other limits:
 - **Other inherited markers.** The template removes the session variables that portula reads. Hosts
   set further markers in their tool shells, `CLAUDECODE` for one, and how each host treats an
   inherited marker is not tested here.
-- **Stand-in hosts.** The tests run the template with stand-in programs. No real host CLI or agroute
-  launch is part of them.
+- **Stand-in hosts.** The detached-launch template, sibling-resume regression, known-session
+  correction, and Antigravity pre-invocation ownership check were exercised with synthetic hooks
+  and stand-in programs on Linux. This revision was not run on Windows or macOS; in particular,
+  no Windows run verified these new regressions, the POSIX detached launcher, or Linux process
+  ancestry. Real host CLIs and live agroute launches were also outside this verification.
 
 ## Checking this report
 
 ```sh
-python -m pytest -q tests/test_detached_launch.py
+python -m pytest -q tests/test_detached_launch.py tests/test_hooks.py
 ```
 
-It runs the skill's template against real processes and recomputes the launch, variable, and org-row
-tables above. It needs Linux.
+These tests run the skill's template against real processes and check the registration outcomes
+through the CLI. The launch tests need Linux.

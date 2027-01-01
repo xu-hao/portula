@@ -8,6 +8,7 @@ import pytest
 
 from portula import quota
 from portula.config import CoordConfig
+from test_agroute_host_limit import limited
 from test_quota_refresh import (  # noqa: F401 (agr is a fixture)
     BLANK,
     FakeAgr,
@@ -55,6 +56,23 @@ def test_exhaustion_decisions(row: list[str]) -> None:
 
     assert result["exhausted"] is (exhausted == "yes")
     assert (", ".join(reason["code"] for reason in result["reasons"]) or "—") == reasons
+
+
+@pytest.mark.parametrize("row", table("Codex"), ids=" ".join)
+def test_host_limit_decisions(row: list[str]) -> None:
+    def host(cell: str) -> dict[str, object]:
+        used, cutoff = cell.split(" of ")
+        return limited(percent(used), cutoff=float(cutoff))
+
+    codex, claude, room, target_room, decision = row
+    snapshot = quota.parse_usage_snapshot(
+        raw_snapshot(codex=host(codex), claude=host(claude), agy=limited(99.0))
+    )
+    result = quota.evaluate_handoff(snapshot, active_host="codex", coord=CoordConfig(), now=at(0))
+
+    assert result["decision"] == decision
+    shown = [result["hosts"][name]["effective_headroom_pct"] for name in ("codex", "claude")]
+    assert shown == [percent(room), percent(target_room)]
 
 
 @pytest.mark.parametrize("row", table("`agy`"), ids=" ".join)

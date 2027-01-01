@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import stat
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
-from portula import config, files, state, win32
+from portula import config, files, process, state, win32
 from portula.cli import main
 from portula.hooks import _safe_non_symlink_path
 from portula.store import _check_db_symlinks
@@ -57,6 +58,7 @@ class FakeWindows:
             mkdir=self.mkdir, create_file=self.create_file,
             open_lock=self.open_lock, close=self.close,
             lock=self.lock, unlock=self.unlock, replace=self.replace,
+            named_pipe_exists=lambda name: False,
             monotonic=lambda: self.now, sleep=self.sleep,
         )
 
@@ -451,6 +453,44 @@ def test_cli_state_precedence_and_explicit_config(windows, tmp_path, monkeypatch
     assert not Path(shown["state_root"]).exists()
 
 
+@pytest.mark.parametrize("installed", [True, False])
+def test_cli_git_discovery_uses_only_the_path_exe(windows, tmp_path, monkeypatch, installed):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    planted = repo / "git.exe"
+    planted.touch()
+    monkeypatch.chdir(repo)
+    path = r"C:\Git\bin"
+    native = path + r"\git.exe"
+    executables = {path + r"\git.cmd"}
+    if installed:
+        executables.add(native)
+    resolve = process.resolve_win_executable
+
+    def resolve_from_files(command, **options):
+        return resolve(command, **{**options, "is_file": executables.__contains__})
+
+    monkeypatch.setattr(process, "resolve_win_executable", resolve_from_files)
+    launched = []
+
+    def run(argv, **options):
+        # Model a bare-name launch selecting the local file. Neither file is executed.
+        launched.append(str(planted) if argv[0] == "git" and planted.is_file() else argv[0])
+        output = ".git" if argv[-1] == "--git-common-dir" else str(repo)
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    config_file = tmp_path / "portula.toml"
+    config_file.touch()
+    out, err = io.StringIO(), io.StringIO()
+    assert main(
+        ["config", "show", "--json", "--config", str(config_file), "--state-dir", str(tmp_path / "state")],
+        env={"HOME": str(tmp_path), "PATH": path}, stdout=out, stderr=err,
+    ) == 0, err.getvalue()
+    assert launched == ([native, native] if installed else [])
+
+
 class Function:
     """A ctypes function-shaped callable that records its configured ABI."""
 
@@ -560,6 +600,29 @@ def test_ctypes_token_owner_dacl_and_memory_lifetime(tmp_path):
     assert calls.count("CloseHandle") == 2
     assert calls.count("LocalFree") == 4  # token SID, ACE SID, owner SID, security descriptor
     assert calls.count("CoTaskMemFree") == 1
+
+
+@pytest.mark.parametrize("error, present", [(0, True), (2, False), (121, True), (5, None)])
+def test_native_named_pipe_probe_without_connecting(error, present):
+    dlls = Dlls()
+    native = dlls.native()
+    name = r"\\.\pipe\C:\State\zellij\sock\contract_version_1\portula-ops"
+    dlls.error = error
+    calls = []
+
+    def wait(pipe, milliseconds):
+        calls.append((pipe, milliseconds))
+        return error == 0
+
+    dlls.library.WaitNamedPipeW.call = wait
+    if present is None:
+        with pytest.raises(OSError) as exc:
+            native.named_pipe_exists(name)
+        assert exc.value.winerror == error
+    else:
+        assert native.named_pipe_exists(name) is present
+    assert calls == [(name, 1)]
+    assert dlls.calls == []
 
 
 @pytest.mark.parametrize("write", [False, True])
@@ -757,6 +820,7 @@ def test_windows_tilde_uses_injected_profile(windows, tmp_path):
     assert state.expand_home(r"~\state", {"USERPROFILE": str(tmp_path)}) == tmp_path / "state"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX O_NOFOLLOW and modes")
 def test_posix_dispatch_never_loads_windows_dlls(tmp_path, monkeypatch):
     monkeypatch.setattr(win32, "is_windows", lambda: False)
     def forbidden():

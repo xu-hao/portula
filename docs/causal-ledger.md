@@ -207,7 +207,9 @@ $$
 $$
 
 When $\text{is\_leak}$ is true, `hooks._handle_session_start` repairs the child in one
-atomic transaction (`store.register_delegated_session`):
+atomic transaction (`store.register_delegated_session`). The one exception is a session that
+only copied a [detached project launch](detached-coordinators.md#the-first-session-counts) whose
+values are already claimed: it adds 0 rows and 0 ledger events.
 
 - `role` is demoted to `leaf-worker` in `sessions`, `org_nodes`, hook context output, and
   `CLAUDE_ENV_FILE`;

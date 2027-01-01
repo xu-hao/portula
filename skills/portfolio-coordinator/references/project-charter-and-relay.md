@@ -55,7 +55,7 @@ Role: project-coordinator
 Project: <project>
 Project scope: <behavior and tickets this project owns> (confine all edits, worktrees, issues, and PRs to this scope; other projects may be live in the same repository)
 Repositories: <repo-dir>[, <repo-dir> …]
-Parent baton node: baton:<baton-name>
+Parent portfolio node: <portfolio_node_id> (baton:<baton-name> for a managed portfolio)
 Project node ID: <project_node_id> (if unknown, resolve with `portula org --json` before dispatch)
 
 ### Coordinators Coordinate (No Long Work Inline)
@@ -70,16 +70,32 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 - End the turn after dispatch. If nested delegation is unavailable, return a self-contained
   brief to the parent for routed dispatch; do not take the long work inline.
 
-### Proportional epic-coordinator Rule (No 1:1 Pass-Through Wrapper)
-- **Skip `epic-coordinator`** when this project is a single flat epic or <= 5 standalone/leaf
-  tickets (no nested sub-epics): spawning a single 1:1 `epic-coordinator` middleman adds an
-  extra routing/communication hop with zero decomposition benefit, so run that flat DAG and
-  dispatch `leaf-worker` and `reviewer` directly.
-- **Spawn `epic-coordinator`s** when this project spans >= 2 concurrent epics / sub-epics
-  (or a large multi-wave epic with > 5 tickets / nested sub-epics): each `epic-coordinator`
-  owns one epic's internal parent/child links, dependency DAG, and worker/review loop while
-  `project-coordinator` coordinates across epics, cross-repo dependencies, and milestone
-  readiness.
+### Work-tree ownership invariant
+- A work unit is a ticket or an epic. Preserve tracker ancestry; runtime ownership is
+  separate. Under an active portfolio, exactly one project-coordinator is required for
+  each project, and the portfolio dispatches only to it.
+- At each parent, count active immediate children only. One epic child is carried directly
+  by the parent coordinator. With two or more active children including epics, give each
+  epic exactly one coordinator registered under the nearest coordinator above it, and
+  dispatch ticket children directly from their parent coordinator. All-ticket children
+  are dispatched directly. A standalone project ticket never gets an epic-coordinator.
+- Re-evaluate only the affected parent when independent work arrives. An amendment inside
+  an epic stays with its owner and is not a new work unit. A sole remaining epic is
+  short-circuited to its parent coordinator without changing tracker ancestry.
+- Re-parent in-flight workers and reviewers by their existing identities. Never re-launch,
+  duplicate dispatch, or restart them. Replayed events, waits and resumes recompute one
+  owner per scope from tracker ancestry plus live org rows.
+- If quota blocks a move, put the pending transfer on the affected org row and do not
+  dispatch a second worker. If routing is unavailable or quota is exhausted, show the
+  owner the error and stop; never override quota, bypass the plan, or run `agr config trust`.
+- A distinct project, including a different goal in one repository, goes through the
+  portfolio to its own project-coordinator. A standalone session without a portfolio keeps
+  direct leaf routing. Use a transport relay only when its coordinator explicitly asks
+  for one and the host forbids nested delegation.
+- Counts: A alone = 0 epic-coordinators; A plus standalone B = 1 for A and 0 for B; a
+  second real epic = 2, one per epic; standalone tickets only = 0.
+- Read the [coordinator work-tree report](../../../docs/coordinator-work-tree.md) for
+  worked diagrams, nested transitions and counterexamples.
 
 ### Tickets, worker routing and gates
 - One worktree per ticket. Assign the ticket before starting and name <project> in the claim
@@ -94,15 +110,19 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
 - Whether launched natively or by CLI, confirm your project row exists and carries
   `project=<project>` in its first-class `org_nodes.project` field before dispatch.
   If missing or ambiguous, resolve it with the portfolio coordinator first.
-- Give each worker its own role (epic-coordinator, leaf-worker or reviewer).
-  Never pass your project-coordinator role or the baton parent to a worker.
-- New epic-coordinator, leaf-worker and reviewer rows attached under `<project_node_id>`
-  inherit its project automatically; their children inherit in turn. Omit redundant
-  `PORTULA_PROJECT` / `--project` unless overriding membership. Reparenting an unassigned
-  worker also inherits the new parent's project. Existing assignments persist;
-  changing your project's tag does not retag existing descendants.
-- For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`, `PORTULA_PARENT_NODE="<project_node_id>"`
-  and `PORTULA_LABEL="<sub-worker-task>"` in the command wrapping `agr exec`.
+- Resolve the owner for each work unit from the immediate-child rule. Use the
+  project-coordinator for project-level tickets and a sole epic it carries; use an
+  epic-coordinator for tickets beneath an epic that has its own coordinator. Register a
+  new epic-coordinator under the nearest coordinator above that epic. Register a reviewer
+  under the worker it reviews. Never pass a portfolio baton as a worker or reviewer parent.
+- Rows attached under the resolved `<owner_node_id>` inherit that parent's project;
+  children inherit in turn. Omit redundant `PORTULA_PROJECT` / `--project` unless
+  overriding membership. Reparenting an unassigned worker also inherits the new parent's
+  project. Existing assignments persist; changing your project's tag does not retag
+  existing descendants.
+- For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`,
+  `PORTULA_PARENT_NODE="<owner_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"` in the
+  command wrapping `agr exec`.
 - For a nested CLI subprocess passively inheriting `PORTULA_ROLE`, `PORTULA_PARENT_NODE`
   and `PORTULA_LABEL`, the session-start hook uses `/proc` ancestry to find the nearest
   live tracked non-baton ancestor. When the claimed parent and role match that ancestor's
@@ -115,25 +135,28 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
   environment. These tools take no per-call `env` map. When the Claude Code or Antigravity
   hook identifies the live delegated CLI parent, it ignores inherited `PORTULA_PARENT_NODE`,
   `PORTULA_ROLE`, `PORTULA_LABEL` and `PORTULA_PROJECT` and places the worker under
-  `<project_node_id>` with the parent's stored project.
+  `<owner_node_id>` with the parent's stored project.
   Run `portula org update <worker_node_id> --role <sub-worker-role> --label "<sub-worker-task>"`.
   Repeat hooks with only inherited values preserve the role, label, project and any updated parent.
   If the host omits parent identity, inspect `portula org --json` and repair the parent with
-  `--parent "<project_node_id>"` or register a missing row.
+  `--parent "<owner_node_id>"` or register a missing row.
 - For a native Claude Code project (`claude:<portfolio_sid>:<proj_agent_id>`),
   worker hooks report the root `session_id` and the worker's `agent_id` without
-  a `parent_agent_id`. Workers initially appear under `baton:<name>`. If Claude
-  allows only one subagent level, return the worker brief to the portfolio
-  coordinator for routed dispatch. Whoever launches the worker must run
-  `portula org update <worker_node_id> --parent "<project_node_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
-  or, if the row is missing, `portula org register --parent "<project_node_id>" --id <worker_node_id> --host claude --role <sub-worker-role> --label "<sub-worker-task>"`.
+  a `parent_agent_id`. When the hook can identify only the portfolio, it leaves a new worker
+  unregistered. If Claude allows only one subagent level, return the worker brief to its owning coordinator for
+  routed dispatch when that coordinator can launch it. Do not add a transport relay unless
+  the coordinator explicitly asks for one and the host forbids nested delegation. Whoever
+  launches the worker must set its owner to `<owner_node_id>`: run
+  `portula org update <worker_node_id> --parent "<owner_node_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
+  for an existing row, or `portula org register --parent "<owner_node_id>" --host claude --session-id "<portfolio_sid>" --agent-id "<worker_agent_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
+  if the row is missing.
   Verify the worker's parent in `portula org --json` before relying on
   `portula org done <project_node_id> --recursive`. Repeat hooks with only the
   root session and no explicit override preserve this assignment.
 - Native Antigravity projects expose `parentConversationId` on worker hooks,
   so workers attach automatically under the live `agy:<proj_conv_id>` row.
 - Codex native hooks share the parent's session ID. Register each worker explicitly with
-  `portula org register --role <sub-worker-role> --id <worker_id> --parent "<project_node_id>" --host codex --label "<sub-worker-task>"`.
+  `portula org register --role <sub-worker-role> --id <worker_id> --parent "<owner_node_id>" --host codex --label "<sub-worker-task>"`.
   This lets `portula org done <project_node_id> --recursive` close the entire project subtree.
 - Leave `--outcome` out when you close a worker's row: it says how the whole project ended, and
   the portfolio coordinator records it on the project row.
@@ -188,28 +211,26 @@ project row’s `org_nodes` ID as `<project_node_id>`; run `agr send` and
 `agr close` for that route from that repository. Include the ID in the brief if
 known.
 Otherwise the child can find it with `portula org --json`. Use the recorded ID
-(for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
+(for example `project:<project>`, `agy:<conv_id>` or `claude:<portfolio_sid>:<project_agent_id>`).
 
-### Choose the launch
+### Choose the resolved plan invocation
 
-| Portfolio session | Launch the project coordinator as |
+| Resolved plan | Portfolio launch |
 | --- | --- |
-| Managed (`PORTULA_COORD_MANAGED=1`) with a CLI route | a **detached CLI process** (default) |
-| Unmanaged, or no CLI route | a native subagent (fallback) |
+| CLI plan | Use exact `invocation.argv`; in a managed session, pass it to the detached template. |
+| Native plan with `fallback.argv` | Use only the exact plan-provided `fallback.argv` for a CLI launch. |
+| Native plan without a CLI fallback | Call the native tool with exact `invocation.parameters`. |
+| No resolved plan, refused plan, quota exhaustion, or trust approval required | Stop and show the owner the error. |
 
-**Lifetime caveat of the fallback:** a native subagent runs inside the launching
-TUI's process. It stops when that TUI exits, including the exit and relaunch of a
-handoff, so keep its resumable state on the ticket. A detached CLI process has its
-own session and process group, so it keeps running.
+A host's headless CLI is not a route by itself. A CLI route exists only when the
+resolved plan supplies `invocation.argv` or `fallback.argv`. When the plan selects a
+native tool without a CLI fallback, the exact native parameters are the launch.
+Never synthesize a host command to replace a missing plan value.
 
-A **CLI route** is the command that launches the worker from a shell. With the
-optional agroute it is the planned `invocation.argv` when `execution_mode == "cli"`,
-or `fallback.argv` when it is `"native"` (the same model through the CLI: record
-feedback as `fallback.feedback` says). Without agroute it is the host's headless CLI.
-There is none when the host CLI, `setsid` or `flock` is missing, a native plan has no
-`fallback`, or the host will not let a process outlive its command. A refused plan,
-exhausted quota or a trust prompt is not one of these cases: show it to the owner and
-stop.
+**Lifetime caveat of a resolved native plan:** a native subagent runs inside the
+launching TUI's process. It stops when that TUI exits, including the exit and
+relaunch of a handoff, so keep its resumable state on the ticket. A detached CLI
+process has its own session and process group, so it keeps running.
 
 ### Detached launch template
 
@@ -217,10 +238,10 @@ stop.
 outside any host's session scratch, for example
 `${XDG_STATE_HOME:-$HOME/.local/state}/portula-coordinator/<project>`. Shell
 functions do not survive between tool calls, so set `project`, `goal` and `dir`,
-paste the block and add one call, all as a single command run from
-`<launch-repo-dir>`. `detach` locks the run folder while it works and refuses while
-the PID recorded there is alive, so one run folder never has two coordinators, even
-from two calls at once.
+paste the block and call it with the exact CLI argv from the resolved plan, all as
+a single command run from `<launch-repo-dir>`. `detach` locks the run folder while
+it works and refuses while the PID recorded there is alive, so one run folder never
+has two coordinators, even from two calls at once.
 
 ```sh detached-launch
 # Run "$@" as the project's own coordinator: with its registration variables, and
@@ -228,6 +249,7 @@ from two calls at once.
 as_project() {
   env -u PORTULA_COORD_MANAGED -u PORTULA_BATON_NAME -u PORTULA_BATON_ROLE \
       -u PORTULA_BATON_GENERATION -u PORTULA_HOST -u PORTULA_SESSION_ID \
+      -u PORTULA_PROJECT_LAUNCH_ID \
       -u CLAUDE_SESSION_ID -u CODEX_THREAD_ID \
       -u AGY_CONVERSATION_ID -u ANTIGRAVITY_CONVERSATION_ID \
       PORTULA_ROLE=project-coordinator \
@@ -253,7 +275,11 @@ detach() (
   fi
   rm -f "$dir/pid" || exit 1
   # 9>&- keeps the lock with this launch: the coordinator does not inherit it.
-  as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
+  as_project setsid -f sh -c '
+    read -r PORTULA_PROJECT_LAUNCH_ID </proc/sys/kernel/random/uuid &&
+    export PORTULA_PROJECT_LAUNCH_ID &&
+    echo "$$" >"$1" && shift && exec "$@"
+  ' sh "$dir/pid" "$@" \
     </dev/null >>"$dir/launch.log" 2>&1 9>&-
   for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done
   echo "detach: nothing started; see $dir/launch.log" >&2
@@ -287,30 +313,33 @@ stop_detached() {
 }
 ```
 
-| To launch with | Call |
+| Resolved plan field | Pass to the detached template |
 | --- | --- |
-| agroute | `detach agr exec --output-file "$dir/worker.jsonl" --stderr-file "$dir/worker.err" <route_id>` |
-| Claude Code | `detach claude -p --verbose --output-format stream-json -- "$(cat "$dir/brief.md")"` |
-| Codex | `detach codex exec --json -- "$(cat "$dir/brief.md")"` |
-| Antigravity | `detach agy --output-format stream-json -p "$(cat "$dir/brief.md")"` |
+| CLI plan | Exact `invocation.argv` |
+| Native plan with a CLI fallback | Exact `fallback.argv` |
 
 With agroute, plan with `--prompt-file "$dir/brief.md"`: `agr exec` with no `--`
 runs the route's stored worker command, brief included. Keep any `--config`,
-`--state-dir` or `--no-user-config` flags of the planned `agr exec` argv. A headless
-session cannot answer a permission prompt: rely on the permissions the owner
-configured and never add permission-bypass flags yourself.
+`--state-dir` or `--no-user-config` flags of the planned argv. A headless session
+cannot answer a permission prompt: rely on the permissions the owner configured
+and never add permission-bypass flags yourself.
 
 ### After the launch
 
 1. **It started:** `ps -o pid=,pgid=,sid=,args= -p "$(cat "$dir/pid")"` prints one
    number three times. If it is gone, read `$dir/launch.log` and `$dir/worker.err`.
    A host that sandboxes commands passes the sandbox to the child (no network, or a
-   private PID namespace that ends with the command): launch with the host's approval
-   to leave the sandbox, or use the fallback.
+   private PID namespace that ends with the command): ask the owner to approve a
+   permitted launch or return to plan resolution. Use native parameters only when
+   the resolved plan supplies them.
 2. **It registered:** `portula org --json` shows a `project-coordinator` row for
    `<project>` under `baton:<name>`, which its `session-start` hook adds from the four
    registration variables. With no hook (plugin not installed or not trusted), call
    `register_detached <host>`.
+   **The first session counts:** the first conversation that arrives with these values is the
+   coordinator, and only later ones are kept out. If the row names a helper session instead,
+   close it and register the coordinator's own session (ID from `$dir/launch.log`):
+   `portula org done <host>:<helper> && portula org register --role project-coordinator --id <host>:<session> --host <host> --session-id <session> --parent "baton:<name>" --project "<project>" --label "<project>: <goal>"`.
 3. **Record and watch:** put `$dir`, the route ID and the row ID in the portfolio
    registry. Then start the watcher as the host's background task and end your turn.
    That task is a new shell: give it the whole block again, with `dir` set, and then
@@ -326,14 +355,11 @@ configured and never add permission-bypass flags yourself.
   launching conversation has ended, so neither shows liveness.
 - On a wake-up, read its org row (`waiting` means a question), the owning ticket's
   latest comment and the end of its output.
-- Reply with `as_project agr send <route_id> "<ruling>"`: it reaches the running worker
-  or resumes a finished one. When the result says `"mode": "resumed"`, write its
-  `exec_pid` to `$dir/pid` and watch again. Without agroute, once the process has
-  exited, resume its conversation with the session ID from its org row (a row added by
-  `register_detached` has none: take it from the JSON output in `$dir/launch.log`):
-  `detach claude -p --resume <session_id> --verbose --output-format stream-json -- "<ruling>"`,
-  `detach codex exec resume --json <session_id> "<ruling>"`, or
-  `detach agy --conversation <session_id> --output-format stream-json -p "<ruling>"`.
+- Reply through the recorded route with `as_project agr send <route_id> "<ruling>"`.
+  It reaches the running worker or resumes a finished one. When the result says
+  `"mode": "resumed"`, write its `exec_pid` to `$dir/pid` and watch again. If the
+  recorded route is unavailable, stop and show the owner the error; do not construct
+  a direct host CLI resume command.
 
 ### Codex shared server
 
@@ -351,18 +377,43 @@ codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <questio
 ### Native subagent fallback
 
 Call Codex `spawn_agent`, Claude Code `Agent` or Antigravity `swarm` /
-`invoke_subagent` with the exact `invocation.parameters`. Native tools accept no
+`invoke_subagent` only when the resolved plan selects a native tool, and pass its exact
+`invocation.parameters`. Native tools accept no
 shell `env` map, so the launch sets no `PORTULA_*` variables on the native session.
-The brief carries the role, project scope, repositories and parent baton. The
+The brief carries the role, project scope, repositories and actual parent portfolio node ID. The
 portfolio coordinator records the project row with `project=<project>` in its
 first-class `project` column and uses native messages for replies.
 
 - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
-  `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
-- On Claude Code and Antigravity, `portula hook session-start` registers the
-  tracked subagent under the parent baton in `org_nodes`. The portfolio coordinator
-  runs `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`.
-  If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --project "<project>" --label "<project>: <goal>"`.
+  `portula org register --role project-coordinator --id project:<project> --parent "<portfolio_node_id>" --host codex --project "<project>" --label "<project>: <goal>"`.
+
+On Claude Code and Antigravity an ordinary native hook can identify the host session
+but cannot infer the project charter from the payload. If it would create a leaf
+directly under the live portfolio, it returns `{}` and writes no row. For the
+project you just launched, run `org register` with its actual host identity.
+This creates the missing project row or reconciles the same ID if the hook recorded it.
+
+For example, a Claude portfolio with session ID `root` launches project agent
+`proj-a` for billing. Substitute the actual portfolio node ID, root session ID,
+returned agent ID, project and label in these commands.
+
+```sh native-claude-project
+portula org register --parent baton:portfolio --host claude --session-id root --agent-id proj-a --role project-coordinator --project billing --label "billing: ship billing" --json
+portula org --project billing --json
+```
+
+For Antigravity, use the child's own conversation ID (`proj-a` in this example).
+
+```sh native-agy-project
+portula org register --parent baton:portfolio --host agy --session-id proj-a --role project-coordinator --project billing --label "billing: ship billing" --json
+portula org --project billing --json
+```
+
+Before any ticket dispatch, the portfolio and its project coordinator must confirm
+the active project row in the org view. Check the node ID (`claude:root:proj-a` or
+`agy:proj-a` here), host identity fields, parent portfolio ID, role and project slug.
+Supply that verified node ID in the child brief or a follow-up native message.
+If the launch handle or the row cannot be matched, pause dispatch and resolve the identity.
 
 ### Dedicated child baton (opt-in only)
 

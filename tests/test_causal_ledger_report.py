@@ -334,6 +334,7 @@ def _parse_anc_pid_desc(desc: str) -> tuple[int, str, bool]:
 
 
 @pytest.mark.parametrize("row", table("Case"), ids=lambda r: r[0])
+@pytest.mark.skipif(os.name == "nt", reason="checks the Linux /proc lineage model")
 def test_proc_lineage_and_env_leak_table(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: list[str]
 ) -> None:
@@ -844,6 +845,7 @@ def test_calibration_per_claim_and_aggregate_tables(repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the report scenarios include Linux /proc lineage or PID liveness")
 def test_worked_scenarios_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rows = table("Scenario")
     results: dict[str, tuple[int, int, int, int]] = {}
@@ -1103,6 +1105,7 @@ def test_worked_scenarios_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the report scenarios include Linux /proc lineage or PID liveness")
 def test_prose_invariants_immutability_policy_epochs_and_dead_pid_audit(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1250,7 +1253,7 @@ def test_prose_first_use_worked_examples_and_structure(tmp_path: Path) -> None:
     s_v.start_baton(name="v", host="claude", start_dir=r_v, status="active", now="2026-12-29T10:00:00Z")
     s_v.upsert_org_node(node_id="p:1", role="project-coordinator", parent_node_id="baton:v", now="2026-12-29T10:00:01Z")
     s_v.upsert_org_node(node_id="e:1", role="epic-coordinator", parent_node_id="p:1", now="2026-12-29T10:00:02Z")
-    s_v.upsert_org_node(node_id="w:skip", role="leaf-worker", parent_node_id="baton:v", now="2026-12-29T10:00:03Z")
+    s_v.upsert_org_node(node_id="pf:skip", role="portfolio-coordinator", parent_node_id="p:1", now="2026-12-29T10:00:03Z")
     sr_v = org.build_org_audit(s_v)["structure_residuals"]
     assert isinstance(sr_v, dict)
     assert sr_v["total_events"] == 4 and sr_v["violation_events"] == 1

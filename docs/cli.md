@@ -96,47 +96,65 @@ Work is coordinated in up to four layers, and each layer above the last can hold
 | 3 | `epic-coordinator` | One epic of a project. |
 | 4 | `leaf-worker`, `reviewer` | One ticket, or its review. These never hold a baton. |
 
-A project is defined by its intent, not by a repository. Each project gets at most
-one active `project-coordinator`, so no ticket or behavior should have two. Disjoint
+A project is defined by its intent, not by a repository. Under an active portfolio,
+each project always has exactly one `project-coordinator`, so no ticket or behavior
+should have two. Disjoint
 projects can run side by side in one repository, and one project can span several,
 with each worker routed and gated in the repository it edits.
-The `portfolio-coordinator` skill applies these rules; the store records no scope or
-repository for a project and does not enforce them. See
+The `portfolio-coordinator` skill applies the work-tree ownership rule. The store
+rejects a leaf-worker or reviewer registered directly under an active portfolio, but
+it does not read tracker ancestry or decide when an epic coordinator is needed. See
+[the coordinator work-tree report](coordinator-work-tree.md) and
 [Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
 
-**Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):** skip
-`epic-coordinator` when a semantic project consists of a single flat epic or <= 5
-standalone/leaf tickets (no nested sub-epics); spawning a 1:1 middleman adds a routing and
-communication hop with zero decomposition benefit, so `project-coordinator` runs that flat
-DAG and dispatches `leaf-worker` and `reviewer` directly. Spawn `epic-coordinator`s when
-a semantic project spans >= 2 concurrent epics / sub-epics (or a large multi-wave epic with
-> 5 tickets / nested sub-epics), with each owning one epic's internal parent/child links,
-dependency DAG, and worker/review loop while `project-coordinator` coordinates across
-epics, cross-repo dependencies, and milestone readiness. As above, the skill applies this
-policy; the store does not enforce it.
+Most owners need one baton, the global `portfolio`. The portfolio delegates each
+distinct project only to that project's `project-coordinator`. The owning
+`project-coordinator` applies the immediate-child rule and launches any required
+`epic-coordinator`; it dispatches ticket workers and reviewers for its own scope.
+The portfolio never launches an epic coordinator, leaf worker or reviewer. Start
+another baton only for a coordinator that needs its own tmux session and its own
+handoffs between hosts.
 
-Most owners need one baton, the global `portfolio`, and let that coordinator delegate
-project and epic coordinators as ordinary agent sessions. Start another baton only for a
-coordinator that needs its own tmux session and its own handoffs between hosts.
+The portfolio's direct registration uses the project-coordinator role:
+
+<!-- portfolio-direct-registration -->
+```sh
+portula org register --role project-coordinator --id project:release-24 --parent baton:portfolio --project release-24 --label "release-24: deliver the goal" --json
+```
 
 ### Project coordinators launched from the portfolio
 
 In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordinator` skill
-launches each `project-coordinator` as a detached background CLI process by default: the
-planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
-process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. On Windows, a host that is still there after the grace window is ended together
-with every live process below it; the detached process then survives only if the process that
-started it has already ended. When the host leaves by itself, the loop ends nothing below it
-(see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
-`PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes the
+launches a project coordinator only from a resolved plan. For a CLI plan, it uses the exact
+`invocation.argv` for the planned `agr exec` command, or the host's headless CLI when agroute
+is unavailable, and launches it as a detached background CLI process by default. For a
+native plan it uses the exact `fallback.argv` only when the plan supplies one. A resolved
+native plan without a CLI fallback uses its exact `invocation.parameters`. A host CLI with no
+plan is not a route. On Linux, a detached CLI process gets its own session and process group,
+so it keeps running when the coordinator TUI exits or the baton moves to another host. The
+detached CLI launch uses `setsid` and `flock`; on Windows the skill uses a native subagent,
+which stops with the TUI.
+
+If a Windows host is ended after the grace window, `TerminateJobObject` ends every member
+of its job even while the member's original launcher is alive. A child created with
+`CREATE_BREAKAWAY_FROM_JOB` is outside the job and can survive if the surrounding job policy
+permits breakaway; no current Windows detached CLI launch requests that flag. When the host
+leaves by itself, the loop ends nothing below it (see
+[the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
+`PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT`, `PORTULA_LABEL` and a fresh
+`PORTULA_PROJECT_LAUNCH_ID`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
 session.
 
-The detached launch needs Linux with util-linux `setsid` and `flock`. Without them (as on
-macOS or Windows), outside a managed session, or with no CLI route, the skill falls back to a
-native subagent, which stops with the TUI.
+The detached launch needs Linux with util-linux `setsid` and `flock`. If those are
+unavailable, use a native launch only when the resolved plan supplies exact native
+parameters; otherwise stop and show the owner the routing error. A native subagent
+stops with the TUI. For a native Claude project, the portfolio registers the project
+using the root session ID and returned agent ID. For Antigravity it uses the child's
+conversation ID. Verify the role, live parent,
+project slug and host identity in `portula org --project PROJECT --json` before
+dispatch. See the [native registration examples](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md#native-subagent-fallback).
 
 This launch is an instruction in the skill, not a portula command: portula records the
 process in the org chart, and neither supervises nor stops it. See
@@ -236,6 +254,8 @@ place of the user's file is refused.
 # disable; relative paths resolve from the configuration file's directory).
 # quota_cmd = ["agr", "usage", "show", "--json"]
 host_priority = ["agy", "claude", "codex"]
+# Used only when the quota command does not report agroute's limits. Otherwise set
+# max_session_used_pct, max_weekly_used_pct and host_reserve_pct in agroute.
 low_headroom_pct = 10.0
 min_target_headroom_pct = 25.0
 cooldown_seconds = 1800
@@ -315,6 +335,9 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   managed), and `--baton` from the environment. `--kind` sets `fiber_kind` (`delegated`
   by default, or `probe` for stateless read-only probes). `--project` defaults to `PORTULA_PROJECT`;
   with neither, an existing project is preserved, otherwise the parent's project is inherited.
+  The store checks the effective parent's role and status on registration and on changes
+  to role or parent. An active or waiting portfolio row with any ID rejects direct
+  leaf workers and reviewers before a row or event is written.
   Reconciling an existing node without `--pid` preserves any hook-discovered `pid`.
   Invalid project flags or environment values fail the command without changing the node.
   When a native helper subagent hook arrives with `agent_type` / `typeName` / `subagent_type`
@@ -358,6 +381,13 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   `raw_agent_type`, `launch_origin`), and `step_wall_seconds`. See
   [How the causal ledger tracks lineage, conformance, and audit residuals](causal-ledger.md)
   for the transition relation, anomaly precedence, and residual formulas.
+- `portula org check-ownership --tracker TRACKER.json --events EVENTS.json [--json]` —
+  check a portfolio's tracker snapshot against a complete `org events --json` export
+  without opening a store. Exit 0 reports the checked ownership, including a visible
+  pending transfer. Exit 1 identifies an inconsistent input or ownership violation.
+  JSON output maps dedicated epic scopes to coordinator IDs in `epics`, active
+  scopes to managing node IDs in `owners`, and blocked workers to destination
+  scopes in `pending`. See the [input format and worked examples](coordinator-work-tree.md#verification-and-limits).
 - `portula org audit [--baton NAME] [--project PROJECT] [--generation N] [--json]` —
   run a strictly read-only supervisory sensory audit without creating a missing store
   or mutating any row (even when detecting dead PIDs). Scope filters `--baton`,
@@ -839,12 +869,15 @@ child process in the foreground of the pane. While the host runs, the loop reads
 `coordinator_baton` every 0.5 seconds. Once `baton.generation > attached_generation`
 or `status == 'released'`, nobody has to type `/exit`: the host gets
 `handoff_grace_seconds` (default 5) to finish its output and leave by itself, then
-`SIGTERM` is sent to its process group, and `SIGKILL` after
-`handoff_terminate_seconds` (default 5). The loop then restores the terminal and goes
-on as after any exit. Only the host's own process group is ended: a process that
-started its own session, such as a detached background `project-coordinator`,
-keeps running. An unchanged baton never ends a host, a failed read of the baton
-is retried at the next poll, and `--no-loop` attachments are not ended at all.
+on Linux and macOS `SIGTERM` is sent to its process group, followed by `SIGKILL` after
+`handoff_terminate_seconds` (default 5). On Windows, the supervisor starts the host
+suspended, assigns it to a job object, then resumes it; after the grace window the job
+ends together, regardless of whether a child's launcher is still alive. A deliberate
+detached child can survive by starting with `CREATE_BREAKAWAY_FROM_JOB`. The current
+detached CLI launch template is POSIX-only. The POSIX loop then restores the terminal;
+Windows does not restore console mode after ending the job. An unchanged baton never ends
+a host, a failed read of the baton is retried at the next poll, and `--no-loop` attachments
+are not ended at all.
 Each attachment in the `--json` result of the loop says how it ended:
 `"ended": "self-exit"` or `"ended": "supervisor-terminated"`. `SIGINT` sent to the
 loop is passed on to the host; `SIGTERM` and `SIGHUP` end the host with the loop, so
@@ -887,13 +920,16 @@ whose program is on the pane's `PATH` (on Windows as a native `.exe`), the loop:
 
 The loop does **not** fail over:
 
-- a host that is only low (any headroom above 0%) or whose usage is unknown. Leaving
-  early stays the job of `portula handoff --auto`;
+- a host that is only low (no window at 100%) or whose usage is unknown. Leaving
+  early stays the job of `portula handoff --auto`. When that found no host under its host
+  limit, the loop makes the requested handoff later (see
+  [waiting for a host](#waiting-for-a-host));
 - while an org node under the baton is in `waiting` status (a pending owner approval).
   The status bar says `<host> out of quota: failover paused, <node> is waiting` until
   the node leaves that status, for example with `portula org update NODE --status active`;
 - without an eligible target. The baton stays, the status bar says
-  `<host> out of quota: no host can take over`, and every later check asks again;
+  `<host> out of quota: no host can take over`, or with agroute's limits
+  `<host> out of quota: waiting for <other> (resets <time>)`, and every later check asks again;
 - when a handoff or release reached the store first. The loop's write is refused with a
   generation conflict, and it follows the baton as after any handoff;
 - within `failover_min_interval_seconds` (default 1800) of the last `quota-exhausted`
@@ -970,10 +1006,11 @@ Without Textual the pane prints `portula org` and closes when you press Enter.
 
 **Known limits:**
 
-- None of this has been run on a Windows machine. The tests simulate the Windows calls and
-  the Zellij commands on Linux, and the Zellij part was tested on Linux builds of Zellij
-  0.44.0, 0.45.1, 0.46.1, and 0.46.2 with stand-in hosts.
-- A Zellij release newer than those is accepted without having been tried.
+- Windows CI exercises the wheel, synthetic console detach and reattach, handoff, and
+  release on Windows Server 2025 with Zellij 0.46.2 and stand-in hosts. The
+  [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows) lists the
+  remaining desktop and real-host checks.
+- Zellij releases newer than 0.46.2 are accepted without having been tried.
 - If Zellij refuses to resize the new pane, the org chart keeps half the width. Pressing
   `Ctrl+] o` several times within a moment can leave no chart or a very narrow one.
 - After `Ctrl+]`, a key that portula does not bind, such as a capital letter or punctuation,
@@ -1011,8 +1048,14 @@ one-line `portula coord: managed coordinator baton=...` banner as a visible top-
   the `/resume` picker show the managed coordinator. `--pre-create` is a no-op
   for Claude (`pre_created = false`) because the pane launches it directly.
 - **Codex (`codex`):** launches via `codex --no-daemon [prompt]` or resumes an existing
-  session via `codex resume --no-daemon <session_id> [prompt]`. By default Codex
-  terminals share one background server, which runs the hooks and tools of all of them
+  session via `codex resume --no-daemon <session_id> [prompt]`. When an active baton has
+  no recorded ID and no pending prompt, recreating its pane opens `codex resume --no-daemon`
+  so you can choose the coordinator conversation. This covers an exit before the trusted
+  session-start hook records the ID. After its hook records your choice, later attaches
+  resume that exact conversation. New generations (`--force-new` included) and pending
+  prompts without an ID start fresh. See the
+  [conversation recovery rule](baton-protocol.md#recovering-the-coordinators-conversation).
+  By default Codex terminals share one background server, which runs the hooks and tools of all of them
   with the environment of the terminal that started it. A coordinator there could get
   another baton's environment, and portula could not tell it from other sessions.
   portula looks for the option in `codex --help` at each launch and leaves it out for an
@@ -1043,11 +1086,11 @@ parts of it as commands, so portula never starts a host that way:
 - Automatic host selection skips such a host, also with `--force`, and gives the
   reason under `hosts` or in the error.
 
-`agr` may be a batch file, because its arguments are fixed; what such a file can run from
-the current folder is tracked in [#88](https://github.com/xu-hao/portula/issues/88). `[coord].quota_cmd` may be
-one unless its path or an argument holds a character that `cmd.exe` acts on. This has
-been tested with an injected Windows lookup, not on a Windows host. See
-[host programs and batch files](mux-backend.md#host-programs-and-batch-files).
+Windows allows a batch `agr` or custom `[coord].quota_cmd` when its path and
+arguments pass the checks for characters interpreted by `cmd.exe`. Each invocation
+runs in a fresh, initially empty, user-only directory under `portula-quota` in
+Local AppData. If portula cannot prepare and verify that directory, the command
+does not run. See the [Windows report](windows-and-mux-backend.md#what-still-needs-a-run-on-windows).
 
 ### Conversations
 
@@ -1090,7 +1133,10 @@ fails is not replaced, and a replacement is never retried. Antigravity starts a 
 silently when the saved one cannot be reopened, so attach cannot see that case.
 
 Until the Codex plugin hook is trusted (see [session hooks](#session-hooks)), no Codex
-conversation is recorded, so `portula attach` starts a new Codex conversation, as it did before.
+conversation ID is recorded. Recreating an active baton with no ID and no pending prompt
+opens Codex's resume picker; choose the coordinator conversation. New launches and pending
+prompts without an ID stay fresh. A trusted hook records your choice for later attaches;
+see the [recovery decision](baton-protocol.md#recovering-the-coordinators-conversation).
 Antigravity sends `rootConversationId` only from CLI 1.5.22 on. An older one gets the role,
 but its conversation is not recorded on the baton, so `portula attach` starts a new
 conversation.
@@ -1106,21 +1152,73 @@ or implicit host selection runs, `portula` invokes `[coord].quota_cmd` (or
 `agroute-usage-snapshot-v1`. For `--auto` and `--check` the command runs in the
 baton's start folder, so the answer does not depend on where you run portula; if that
 folder is gone, and when `portula coord` chooses a host for a new baton, it runs in the
-current folder:
+current folder. On Windows, a batch quota command always uses the private scratch
+directory described under [hosts on Windows](#hosts-on-windows). Use absolute
+paths for project files because relative paths resolve inside that empty directory.
 
-- The active host is low-credit when `eligible_as_host_native` is `false` or
-  `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
-  is `min(100 - used_pct)` across non-null `session_5h` and `weekly_7d` windows.
-- Another host (`!= active_host`) is an eligible target when it is not refused as a
-  batch file (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
-  `rate_limited` is `false`, `cooldown_until` is `null`,
-  `eligible_as_host_native` is `true`, and
-  `effective_headroom_pct >= min_target_headroom_pct`, ranked by highest
-  headroom then `host_priority`.
-- `--auto` enforces `cooldown_seconds` against `last_handoff_at` (`--force`
-  bypasses cooldown and hysteresis). When no target meets hysteresis, `--auto`
-  returns a structured `no_eligible_target` result without releasing the active
-  baton.
+- **agroute's host limit decides** when the snapshot has agroute's `quota_limits`. The host
+  limit is the cutoff minus the host reserve, for example 95% - 5% = 90% used, or less when
+  agroute's dollar reserve is worth more. `effective_headroom_pct` is the smallest
+  "host limit minus used" over the reported windows: at 84% used it is 6.
+  - The active host is low-credit exactly when `eligible_as_host_native` is `false`.
+  - Another host is an eligible target exactly when agroute allows it: `enabled` is `true`,
+    `rate_limited` is `false`, `cooldown_until` is `null`, and `eligible_as_host_native` is
+    `true`. With a limit of 90%, 89.9% used is accepted and 90% is not. `--force` does not
+    change this.
+  - A host limit of 100% leaves no reserve; `handoff --check` prints a `note:` line about it.
+- **portula's percentages decide** when the snapshot has no such limits (an older agroute, or
+  another `quota_cmd`). `effective_headroom_pct` is then `min(100 - used_pct)`; the active host
+  is also low-credit at `effective_headroom_pct <= low_headroom_pct`, and a target also needs
+  `effective_headroom_pct >= min_target_headroom_pct`, which `--force` waives.
+- Under either rule targets are ranked by highest headroom, then `host_priority`, and a host
+  that is only a batch file (see [hosts on Windows](#hosts-on-windows)) is never one. The
+  first host of a new baton is chosen by the same rule.
+- The output names the rule: `rule` in JSON (`agroute_host_limit` or `portula_percentages`,
+  also for each host) and a `rule:` line in text. If the configuration sets
+  `low_headroom_pct` or `min_target_headroom_pct` while agroute's limits decide, `notices`
+  and a `note:` line say that they are not used and what to set in agroute instead. The text
+  compares headroom with `low_headroom_pct` only when `portula_percentages` decides; with
+  agroute's limits, headroom is explained against the host limit.
+- `--auto` enforces `cooldown_seconds` against `last_handoff_at`, which `--force` bypasses.
+  When there is no eligible target, `--auto` returns a structured `no_eligible_target` result
+  without releasing the active baton.
+
+[Leaving early](quota-exhaustion.md#leaving-early-agroutes-host-limit) derives the rule, with
+worked numbers and the cases where it must not trigger.
+
+#### Waiting for a host
+
+With agroute's limits, `no_eligible_target` means that portula waits. `waiting` in the JSON
+result, a `waiting:` line, and the status bar name the hosts whose quota comes back, the first
+one first, and when, if agroute reports the time (`next_reset_at`). A model-tier refusal is
+included, and its reset time is shown when agroute reports it:
+
+```text
+waiting: agroute allows neither codex nor another host now; portula keeps the baton on codex, waiting for claude (resets 2026-12-16T10:00:00Z)
+```
+
+`handoff --check` is read-only; it does not keep a request. When `waiting` is set and
+`handoff_requested` is `false`, run `handoff --auto --prompt-file PATH --reason TEXT` to
+register one. It keeps the prompt and reason in `handoff-request-<hash>.json` in the state
+folder (`handoff_requested` is then `true`, there and in `--check`). If agroute refuses the
+active host and `--auto` cannot hand off because the cooldown is active, it also keeps or
+replaces the request and reports `handoff_requested: true`.
+
+The request is bound to the active baton generation and the reset time of the limiting active
+window. It is dropped when that reset passes, when the active host becomes allowed again, or
+by any handoff, release or new baton. A current request with `"reset_at": null` stays loadable
+and cannot expire by time alone, while portula drops a legacy request missing the `reset_at`
+key on first read after upgrade because its age is unknown.
+
+A running pane loop checks again every `quota_check_seconds` and makes the handoff, with
+trigger `low-credit`, as soon as agroute allows a host, the cooldown has passed and no org
+node under the baton is `waiting`. A closed pane looks again after
+`portula attach`; an attachment started with `--no-loop` does not. `--pre-create` and
+`--resume-session-id` are not kept. If the active host becomes hard-exhausted while a pending
+request has no prompt, the pane uses the normal failover path and sends its recovery prompt.
+
+A later `--auto` replaces the request. It is dropped when the active host is under its limit
+again, and by any handoff, release or new baton. To cancel it, delete the file.
 
 #### Live refresh and hard exhaustion
 
@@ -1151,7 +1249,7 @@ rules, with worked cases and limits.
   `weekly_7d` window is at 100% used and has not reset, or when it is `rate_limited`. Unknown
   usage and low but nonzero headroom are not exhaustion. An eligible target passes the
   availability rules above (the batch-file rule only when the caller gives the refused hosts
-  as `unstartable`), has known headroom above 0% and at least
+  as `unstartable`), without agroute's limits also has known headroom above 0% and at least
   `min_target_headroom_pct`, and is ordered by `host_priority` (not by headroom). It does not
   apply `cooldown_seconds`.
 
@@ -1188,6 +1286,10 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     when inherited from an open baton, with `PORTULA_LABEL` as its label and
     `PORTULA_PROJECT` as its project, otherwise inheriting the parent's project). Invalid
     project environment values are ignored so the hook can still record the node.
+    For a detached project coordinator the first session counts: a later conversation that only
+    inherited its launch values creates no org row, while a helper that arrives first takes the
+    coordinator's place until corrected. A coordinator added by `org register` counts as the first.
+    See [the rules, their limits and the correction](detached-coordinators.md#the-first-session-counts).
     Before registering the session, the hook also walks `/proc/<pid>/stat` parent PIDs
     via `ancestor_pids()` strictly above the current host CLI process (unwrapping any
     hook wrapper shell so a same-process `/clear` or `/new` conversation is never
@@ -1246,9 +1348,12 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     preserves the worker's explicit role, label and project. Only a descendant can
     replace that parent through `PORTULA_PARENT_NODE`. After a project moves, the
     worker inherits its recorded parent's current baton on refresh.
-    For native Claude projects, worker hooks identify only the root session
-    and worker agent. Use `portula org update <worker_node_id> --parent <project_node_id>`
-    and verify the link with `portula org --json` before recursive cleanup.
+    A helper whose initial role would be a leaf or reviewer directly under a live
+    portfolio gets `{}` and no row. Native Claude workers share the portfolio session
+    ID, so the project coordinator registers its worker with
+    `org register --host claude --session-id ID --agent-id ID --role leaf-worker --parent PROJECT_NODE`.
+    For an existing worker, use `org update WORKER_NODE --parent PROJECT_NODE`.
+    Verify the link with `portula org --json` before recursive cleanup.
     Repeat hooks without explicit overrides (including when the worker passively inherits
     the parent's own `PORTULA_PARENT_NODE`) preserve that link without reparenting the
     worker back up to the baton.
@@ -1266,8 +1371,9 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
 Codex runs a plugin's hooks only after you trust them: open `/hooks` in Codex and
 approve portula's, again after an update changes them. Until then a Codex coordinator
 runs and can hand off, but it is not told its role, baton, or generation, its
-session is not recorded in `portula status`, and `portula attach` starts a new Codex
-conversation instead of resuming its own.
+session is not recorded in `portula status`. If it exits with no recorded ID or pending
+prompt, `portula attach` opens Codex's resume picker so you can choose its conversation.
+The trusted hook records the selected ID for later attaches.
 
 Each of a hook's two waits, for portula's store lock and for SQLite's busy timeout, is at most
 2 seconds. When one runs out, the hook changes nothing and prints `{}`.

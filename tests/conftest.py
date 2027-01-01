@@ -1,20 +1,27 @@
 """Keep every test away from the real user's host, configuration, and state folders."""
 
 from collections.abc import Callable
+from dataclasses import replace
 import os
 from pathlib import Path
-import pwd
-import shutil
 import sys
 import tempfile
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 
+from portula import win32
 from portula.process import find_executable
 
 ROOT = Path(__file__).resolve().parents[1]
-_REAL_HOMES = {Path(pwd.getpwuid(os.getuid()).pw_dir), Path(os.environ.get("HOME") or "/nonexistent")}
+_REAL_HOMES = {Path.home()}
+if os.environ.get("HOME"):
+    _REAL_HOMES.add(Path(os.environ["HOME"]).absolute())
+if sys.platform != "win32":
+    import pwd
+
+    _REAL_HOMES.add(Path(pwd.getpwuid(os.getuid()).pw_dir))
 _FORBIDDEN = tuple(
     home / name for home in _REAL_HOMES for name in (".codex", ".claude", ".gemini", ".config", ".local/state")
 )
@@ -59,7 +66,7 @@ def real_path_violation(event: str, args: tuple[object, ...]) -> str | None:
             continue
         text = os.fsdecode(raw)
         if event == "sqlite3.connect" and text.startswith("file:"):
-            text = unquote(urlsplit(text).path)
+            text = url2pathname(urlsplit(text).path)
         path = Path(os.path.abspath(text))
         if _within(path, _ALLOWED) or _is_test_path(path):
             continue
@@ -82,8 +89,9 @@ def subprocess_violation(argv: object, env: object, tmp: Path) -> str | None:
         if seen.get(name) and _within(Path(seen[name]), _FORBIDDEN) and not _is_test_path(Path(seen[name])):
             return f"subprocess {argv!r} runs with {name}={seen[name]!r}"
     first = os.fsdecode(argv[0]) if isinstance(argv, (list, tuple)) and argv else str(argv)
-    if Path(first).name in _HOSTS:
-        found = shutil.which(first, path=seen.get("PATH"))
+    name = Path(first).stem.lower() if sys.platform == "win32" else Path(first).name
+    if name in _HOSTS:
+        found = find_executable(first, path=seen.get("PATH"))
         if found is not None and not Path(found).is_relative_to(tmp):
             return f"subprocess {argv!r} runs a real host"
     return None
@@ -125,6 +133,15 @@ def path_without_companions(
     )
 
 
+@pytest.fixture
+def tmp_path(tmp_path: Path) -> Path:
+    """Make fixture files inherit a private DACL when the store checks them on Windows."""
+    if sys.platform == "win32":
+        tmp_path.rmdir()
+        win32.make_private_directory(tmp_path)
+    return tmp_path
+
+
 @pytest.fixture(autouse=True)
 def private_home(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
@@ -145,9 +162,18 @@ def private_home(
         ("XDG_CACHE_HOME", ".cache"),
     ):
         monkeypatch.setenv(name, str(home / sub))
+    if sys.platform == "win32":
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("LOCALAPPDATA", os.environ["XDG_STATE_HOME"])
+        monkeypatch.setenv("APPDATA", os.environ["XDG_CONFIG_HOME"])
+        appdata = {name: os.environ[name] for name in ("LOCALAPPDATA", "APPDATA")}
+        monkeypatch.setattr(win32, "_ops", replace(win32.get_ops(), known_folder=appdata.get))
     temporary = tmp_path / "_tmp"
     temporary.mkdir()
     monkeypatch.setenv("TMPDIR", str(temporary))
+    if sys.platform == "win32":
+        monkeypatch.setenv("TEMP", str(temporary))
+        monkeypatch.setenv("TMP", str(temporary))
     monkeypatch.setattr(tempfile, "tempdir", None)  # gettempdir() caches its first answer
     _violations.clear()
     _active_tmp = tmp_path_factory.getbasetemp()

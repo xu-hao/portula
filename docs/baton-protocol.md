@@ -101,6 +101,66 @@ Omitting `baton_holder` would accept the sixth row. Omitting the managed check w
 the fifth. When a baton leaves a session, only rows with `baton_holder = 1` are marked
 released, so a delegated session keeps working even if a baton names its ID.
 
+## Recovering the coordinator's conversation
+
+**Objective:** recreate an exited Codex coordinator with zero automatic selections of an
+unknown conversation. A **session-start hook** is the host's notification that a conversation
+has started: one notification carrying `conv-1` lets portula save that exact ID. Codex can
+exit before the plugin is trusted or the hook runs, leaving an active baton with no ID.
+The recovery rule trades automatic reopening for one choice in Codex's resume picker, the
+interactive list of saved conversations.
+
+The rule assumes that the hook reports the coordinator's own ID, that the saved conversation
+still exists, and that Codex supports its normal `resume` picker. It uses only the baton;
+it does not read Codex's conversation files. The process identity and conversation ownership
+checks described above still apply when a chosen conversation reports its hook.
+
+Start with generation 1 and no conversation ID. Its status is `pending_launch`, meaning
+that the pane has not activated this generation. The pane records `active` and launches
+fresh Codex. If it exits without a hook, the ID is still absent, but the status is now
+`active`. A later attach therefore runs `codex resume` without an ID and lets the operator
+choose the coordinator conversation. If its trusted hook reports `conv-1`, the baton keeps
+generation 1 and records `conv-1`; the next attach names that exact ID. No generation is
+added because this is the same holder, rather than a handoff.
+
+| Codex baton before activation | Saved ID | Pending prompt | Host command |
+| --- | --- | --- | --- |
+| First launch or explicit replacement, `pending_launch` | absent | absent | `codex --no-daemon` |
+| New launch or handoff, `pending_launch` | absent | `Continue.` | `codex --no-daemon Continue.` |
+| Reattach, `active` | absent | absent | `codex resume --no-daemon` |
+| Reattach, `active` | absent | `- Continue.` | `codex --no-daemon -- '- Continue.'` |
+| Reattach, `active` | `conv-1` | absent | `codex resume --no-daemon conv-1` |
+| Handoff or reattach | `conv-1` | `Continue.` | `codex resume --no-daemon conv-1 Continue.` |
+
+The table shows a Codex with `--no-daemon`; the option is omitted when `codex --help` does
+not advertise it. The decision uses the status **before activation**, because a first
+launch also becomes `active` before its host starts. `--force-new` creates a new
+`pending_launch` generation and must stay fresh. A pending prompt without an ID must also
+stay fresh: `codex resume` has an optional positional session ID, so appending `Continue.`
+would treat the prompt as the ID. A leading `-` gets the `--` option terminator as usual.
+A known ID takes precedence and receives the prompt after that ID.
+
+An automatic choice based on the most recent conversation could open a newer, unrelated
+chat from the same directory. The picker requires an explicit choice instead. If it exits
+or fails while the ID is still unknown, portula makes no replacement launch; another attach
+offers the picker again. The existing one-replacement rule applies only to a failed resume
+of a known ID. Once a hook records a choice, later attaches use it directly. A conversation
+already owned by another open baton is refused by the hook and never replaces this baton's ID.
+
+Missing hook data remains a limit: the picker cannot prove which unowned conversation the
+operator should choose, and a hook that remains disabled cannot save that choice. `active`
+records activation, not successful host startup, so a host that failed before creating any
+conversation can also lead to the picker. The operator can start fresh explicitly with
+`portula coord --force-new`. There is no cross-machine conversation lookup or automatic
+repair of deleted host history. These limits are independent of refresh timing, runtime,
+and quota: none of those values participates in this recovery decision.
+
+The CLI regression in `tests/test_conversation_resume.py` recomputes the cold start,
+missing-hook recovery, chosen-ID resume, pending-prompt and picker-exit scenarios using
+stand-in hosts. `tests/test_codex_shared_server.py` checks the printed attach plan and the
+launch sequence with and without `--no-daemon`. Run both with
+`python -m pytest -q tests/test_conversation_resume.py tests/test_codex_shared_server.py`.
+
 ## Which role does a session get?
 
 A new baton is one layer below its parent, unless `--role` says otherwise. The lowest
@@ -125,6 +185,10 @@ exports. The table is for helpers of type `reviewer` below a `project-coordinato
 | `project-coordinator` | — | `reviewer` |
 | `epic-coordinator` | — | `epic-coordinator` |
 | `project-coordinator` | `Epic 3` | `project-coordinator` |
+
+For a [detached project launch](detached-coordinators.md#the-first-session-counts) the first
+session counts: a CLI session that copies the launch's values after the coordinator arrived adds
+0 coordinator rows.
 
 ## Native helpers of delegated sessions
 
@@ -167,12 +231,14 @@ the store keeps the existing parent, role, label and project in the same write
 transaction that refreshes the row. This also protects an edit made after parent lookup.
 The worker takes its recorded parent's current baton when available.
 
-A native Claude project and its worker share a root session ID. Without a
-parent agent ID, both initially appear under the baton. Move the worker under
-the project with `portula org update --parent` and verify with `portula org --json`.
-A repeated hook that sees only the baton and no explicit assignment keeps
-this more specific link. A worker still directly under the baton follows the
-original baton rules. Codex needs explicit worker registration.
+A native Claude project and its worker share a root session ID. When the hook
+identifies only a live portfolio parent, an ordinary helper adds zero rows.
+The portfolio explicitly registers the project coordinator with the root
+session ID and the project's agent ID. After verifying this row, the project
+coordinator can register a worker using the worker's own agent ID and the
+project row as its parent. A later hook with only the shared root preserves
+the assigned worker parent. An Antigravity worker can identify its project
+from the parent conversation ID. See the [worked bootstrap](coordinator-work-tree.md#project-boundary).
 
 ## Ending the host whose baton has left
 
@@ -193,9 +259,11 @@ coordinator.
 
 **Assumptions:**
 
-5. The host and what it starts stay in the host's process group, except what is meant to
-   outlive it.
-6. A host that gets `SIGTERM` leaves, or can be killed.
+5. On Linux and macOS, the host and what it starts stay in the host's process group,
+   except what is meant to outlive it. On Windows, the host is assigned to a job before
+   its primary thread resumes, and children inherit the job unless they request breakaway.
+6. On Linux and macOS, a host that gets `SIGTERM` leaves or can be killed. On Windows,
+   the kernel can end the assigned job.
 7. The store can be read again a moment after a failed read.
 
 ### The three bounds
@@ -206,12 +274,14 @@ The baton *has left* when its generation is higher than the one the host was att
 
 1. The host has the **grace window** to finish and leave by itself. Without it, a host that
    prints one more line after `portula handoff` returns would lose that line every time.
-2. Then the supervisor sends `SIGTERM`, the signal that asks a process to leave, to the
-   host's **process group**: the host and every process it started that did not move away.
-   Sending it to the host alone would leave its children holding the terminal.
-3. After the **termination bound** it sends `SIGKILL`, which no process can refuse, to
-   whatever is left of the group. Without it, a host that ignores `SIGTERM` would block the
-   successor for ever.
+2. On Linux and macOS, the supervisor sends `SIGTERM`, the signal that asks a process to
+   leave, to the host's **process group**: the host and every process it started that did
+   not move away. Sending it to the host alone would leave its children holding the terminal.
+   On Windows, the supervisor ends the host's job object after the grace window.
+3. On Linux and macOS, after the **termination bound** it sends `SIGKILL`, which no process
+   can refuse, to whatever is left of the group. Without it, a host that ignores `SIGTERM`
+   would block the successor for ever. Windows has no cooperative signal phase; it ends all
+   job members in one call, so `handoff_terminate_seconds` does not add time there.
 
 | Bound | Default | Lowest | Highest |
 | --- | --- | --- | --- |
@@ -219,8 +289,9 @@ The baton *has left* when its generation is higher than the one the host was att
 | `handoff_terminate_seconds` | 5 | 0.1 | 60 |
 | poll interval | 0.5 | 0.5 | 0.5 |
 
-The two settings live under `[coord]`; the poll interval is fixed. The worst case is the sum
-of the three, because each step starts only when the one before it has run out:
+The two settings live under `[coord]`; the poll interval is fixed. On Linux and macOS, the
+worst case is the sum of the three, because each step starts only when the one before it has
+run out:
 
 | Settings | Poll | Grace | Termination | Longest time to end the host |
 | --- | --- | --- | --- | --- |
@@ -231,7 +302,10 @@ of the three, because each step starts only when the one before it has run out:
 So with the defaults the successor starts at most about 10.5 seconds after the handoff, and
 a host that leaves by itself is noticed within 0.05 seconds, which is how often the
 supervisor looks at its child. The simplest alternative, waiting for the host to exit, has
-no bound at all.
+no bound at all. On Windows the job ends after the poll and grace phases: the defaults give
+a 5.5-second normal path, and the lowest and highest settings give 0.5 and 60.5 seconds.
+If Windows does not report the host gone after termination, the loop waits up to 10 more
+seconds and fails instead of starting a second host beside it.
 
 ### What ending the host looks like
 
@@ -245,7 +319,9 @@ no bound at all.
 
 A negative status is the number of the signal that ended the host: 15 is `SIGTERM` and 9 is
 `SIGKILL`. Each attachment that `portula _coord-run --json` reports carries this as `ended`.
-In the last row the host is never signalled; it exits when its own work is done.
+Those signal statuses are for Linux and macOS. Windows ends the job with exit code 1 after
+the grace window; the `handoff_terminate_seconds` phase is not used. In the last row the
+host is never signalled; it exits when its own work is done.
 
 ### What the supervisor leaves alone
 
@@ -264,6 +340,47 @@ the baton. A host that suspends itself (`Ctrl+Z`) is resumed at once, because th
 no shell that could resume it. A host that is stopped for reading a keyboard that the
 supervisor does not own either (a loop started in the background of a shell) stays
 stopped, as any background job does, until the supervisor ends it.
+
+On Windows, ending the job does not restore console mode. A host that leaves full-screen
+mode or changes console settings can leave those settings behind for the next host.
+
+### Windows job boundary
+
+Windows has no POSIX process groups or sessions for this cleanup. The supervisor creates a
+per-host **job object**, a kernel container that tracks the host and its descendants
+independently of live parent links. It creates the host with `CREATE_SUSPENDED`, assigns it
+to the job, and resumes its primary thread only after assignment. This order prevents a
+fast-starting host from making a child outside the job before the supervisor can attach it.
+At handoff or release, one `TerminateJobObject` call ends every ordinary job member.
+
+The job enables `JOB_OBJECT_LIMIT_BREAKAWAY_OK`. A process that deliberately creates a
+child with `CREATE_BREAKAWAY_FROM_JOB` makes that child a breakaway worker outside the job.
+For example, if host PID 456 and ordinary child PID 457 are members while worker PID 458
+was started with the breakaway flag, ending this job ends 2 processes and leaves 1 worker.
+Without that creation flag, PID 458 would inherit the job and end with the host. The
+worker may still be constrained by a surrounding job. The injected Win32 test checks those
+exact membership counts and verifies assignment precedes resume. [Windows process identity
+and launch origin](win32-process.md) documents the API boundary and its failure cases.
+
+The detached CLI launch template is POSIX-only today, so Windows does not yet have a
+detached CLI path that requests breakaway. GitHub Actions run `53099983797`, associated
+with PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24`, passed native jobs
+`164430588227` (Windows / Python 3.11) and `164430588193` (Windows / Python 3.15).
+Both checked out PR merge commit `df95ac82dffef99e64e14d69bf17f3088015b103` and
+passed `test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive`, which
+exercises normal job assignment, resume and termination with a detached stand-in. This
+run predates the cleanup-failure changes in this revision. It did not exercise nested-job
+assignment refusal, native `TerminateJobObject` failure, breakaway under an outer job's
+restrictions, or a Windows detached CLI launch. Linux and macOS continue to use the
+existing process-group behavior; macOS was not run for this fix.
+
+The follow-up Windows Actions run `53105438558`, associated with fixed code head
+`8d63f4c59032874111e1917847cc43b78f6cde04` and checking out merge commit
+`d00484a5378d123111869d6a7d35b930666f3c74`, passed native jobs `164447471608`
+(Python 3.11) and `164447471303` (Python 3.15), plus suite jobs `164447471615`
+(Python 3.11) and `164447471659` (Python 3.15). The native jobs passed the detached-worker
+regression, and both suite logs show the two injected cleanup tests passing. These injected
+tests do not cover refusal by a real enclosing job or a real `TerminateJobObject` failure.
 
 ## Failing over when the holder has no quota left
 
@@ -304,7 +421,7 @@ it off itself, and without ever recording a second holder.
 | Term | Plain meaning | Number to show |
 | --- | --- | --- |
 | Hard exhaustion | The host can do nothing now: a `session_5h` or `weekly_7d` window at 100% that has not reset, or `rate_limited` | 99% used is not exhaustion |
-| Eligible target | Another host that is enabled, not refused, and has at least `min_target_headroom_pct` left | 25: a host at 75% used qualifies, one at 76% does not |
+| Eligible target | Another host that agroute allows: enabled, not refused, and under its [host limit](quota-exhaustion.md#leaving-early-agroutes-host-limit). Without agroute's limits, one with at least `min_target_headroom_pct` left | Host limit 90: 89.9% used qualifies, 90% does not. Without limits, 75% used qualifies, 76% does not |
 | Check interval | How long the supervisor waits after one look at the quota before the next, `quota_check_seconds` | 60 s |
 | Minimum interval | How long after one failover of a baton the next may happen, `failover_min_interval_seconds` | 1800 s |
 | Trigger | The word in the handoff log that says why a baton moved | `quota-exhausted`, next to `manual` and `low-credit` |
@@ -319,12 +436,12 @@ simplest rule is "holder at 100%, so move the baton to Codex". Each of the follo
 conditions is there because that rule goes wrong without it.
 
 1. **Only hard exhaustion.** At 99% used the holder has 1% left and can still run
-   `portula handoff --auto`, which acts at 10% left and writes its notes to the tickets
+   `portula handoff --auto`, which acts at agroute's host limit and writes its notes to the tickets
    first. Moving the baton from outside at 99% would throw those notes away. Unknown usage
    is not exhaustion either: a host that reports nothing would otherwise be ended on no
    evidence.
-2. **A target with room.** Codex must be an eligible target. Without
-   `min_target_headroom_pct` a target at 99% used would qualify, and the baton would move
+2. **A target with room.** Codex must be an eligible target. Without a limit
+   a target at 99% used would qualify, and the baton would move
    to a host that stops within minutes. The targets are tried in `host_priority` order,
    and one whose program is not on `PATH`, or is only a batch file on Windows, is passed
    over, because a successor that cannot start would close the pane.
@@ -367,7 +484,8 @@ conditions is there because that rule goes wrong without it.
    readings of every host's usage, which the next refresh needs in order to date a
    reset, and no decision is taken from them without a snapshot read for the new holder.
 
-The supervisor's decision, for a baton held by Antigravity (`agy`). A percentage is the
+The supervisor's decision, for a baton held by Antigravity (`agy`) and a snapshot without
+agroute's limits, so that the targets need 25% left. A percentage is the
 used share of the host's fullest window, and "—" in the last column but one means that
 no node waits and no failover has happened yet:
 
@@ -391,6 +509,44 @@ The order of the checks is the order of the list: not exhausted, a waiting node,
 target, the minimum interval. Only `failover` changes the store. The other three results
 are shown in the status bar until the holder is no longer exhausted, and each is said
 once in the pane's log for each time that a host holds the baton.
+
+With agroute's limits, `no-target` is a wait: the status bar then says
+`agy out of quota: waiting for claude (resets 2026-12-16T10:00:00Z)` instead of
+`no host can take over`.
+
+### A requested handoff that waits
+
+A host at agroute's host limit still works, so the supervisor does not end it on its own: the
+coordinator would lose its turn and its notes. `handoff --check` is read-only. After it reports
+that no host is allowed, or that cooldown blocks a handoff under agroute's host-limit rule,
+the coordinator writes current ticket state and runs `portula handoff --auto --prompt-file ...`
+to register a request. The request is kept in the
+state folder, with its prompt, reason, active window reset time, baton, host and generation.
+At each check the supervisor does the first of these that applies:
+
+| Situation | What happens |
+| --- | --- |
+| The holder is under its limit again, or the saved active window has reset | The request is dropped |
+| No request, or no host allowed | The baton stays; the status bar says what portula waits for, or which host can take over |
+| An org node under the baton is `waiting` | The handoff is paused, and the status bar names the node |
+| Less than `cooldown_seconds` (1800) since the last handoff | The handoff waits for that; a holder at 100% does not |
+| Otherwise | The baton moves with trigger `low-credit` and the coordinator's own prompt |
+
+For example, Codex is at 95% with a host limit of 90%, Claude and Antigravity are at 99%, and
+Claude's week resets at 10:00. The request is made at 08:00. The checks from 08:00 to 10:00
+change nothing. At the first check after 10:00 that shows Claude's new window, the baton moves
+to Claude, and Codex gets the normal grace window. A handoff, a release or a new baton in
+between makes the request void, because it holds for one generation only.
+
+A later `--auto` replaces the prompt even if an eligible host became available during cooldown;
+the pane still waits until cooldown ends. If the active host becomes exhausted and the saved
+request has no prompt, the supervisor uses the normal quota failover and its recovery prompt.
+When agroute reports no reset time for the active limit, the request cannot expire by time
+alone.
+
+The cost: the coordinator may be in the middle of a turn when the handoff comes. It is told to
+keep its tickets current while a request waits, and to mark a node `waiting` during work that
+must not be cut off.
 
 ### How long the baton stays on an exhausted host
 
@@ -508,7 +664,7 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | The holder crashes | The baton stays with it. `portula attach` resumes it, or `--force-new` replaces it. |
 | A released baton is started again | The generation keeps growing, so an old writer still conflicts. |
 | **Must not act:** a delegated session is resumed in the pane | It keeps its own role, and the baton and its row do not change. |
-| **Must not act:** a helper starts below a coordinator | It gets a node in the org chart and never the baton. |
+| **Must not act:** a helper starts below a coordinator | It leaves the baton alone. A helper that can identify only a portfolio parent needs its coordinator to register the intended assignment. |
 | The holder runs out of quota | At the next check the supervisor moves the baton to the first eligible target with the trigger `quota-exhausted`, ends the old host without a grace window, and launches the successor with the recovery prompt. Generation 1 becomes 2. |
 | The holder's window resets before anything moved | The next check finds it not exhausted. The note leaves the status bar and nothing else changes. |
 | The first check of a pane | Its refresh starts at the first poll, half a second after the host starts, with no earlier snapshot. A host that is already exhausted is failed over as soon as the result is in. |
@@ -521,6 +677,7 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | A host gets the baton back, still exhausted and still without a target | The reason is shown in the status bar and said in the log again: both belong to one holding of the baton. |
 | **Must not act:** no `agr` and no `quota_cmd`, `quota_cmd = []`, or a quota command that fails | The check is skipped, which is said once. The session runs as if the check did not exist, and the next check tries again. |
 | **Must not act:** the holder is not in the snapshot, or its usage is unknown | Unknown is never exhaustion. |
+| **Must not act:** the holder is past agroute's host limit but not exhausted, and nobody asked for a handoff | The status bar says which host can take over, or what portula waits for. The coordinator hands off at its next turn boundary. |
 | **Must not act:** `portula attach --no-loop` | A single attachment has no successor, so its quota is not even asked. |
 
 ## Limits
@@ -533,10 +690,10 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | Visible processes | A sandbox can hide `/proc`. | portula then relies on the environment and session ID. |
 | Callers act at once | B may read *after* A's handoff, and then moves the baton on to generation 3. | This is allowed. `--expected-generation 1` refuses it. |
 | The host's processes stay in its group | A child that starts its own session survives, wanted or not. One that stays in the group is ended, also when it was meant to outlive the host. | Start what must survive detached. Nothing ends a leftover detached process. |
-| `SIGTERM` or `SIGKILL` ends the host | A process that the kernel cannot end blocks the pane. | After 10 more seconds the loop fails with an error instead of starting a second host next to it. |
+| The OS can end the host | A process that the kernel cannot end blocks the pane. | POSIX sends `SIGTERM` and then `SIGKILL`; Windows ends the job. If Windows rejects `TerminateJobObject`, the loop errors without starting a successor and job members may remain. If a successful termination still leaves the host, either platform waits at most 10 more seconds before failing. |
 | The store can be read again | While every read fails, a handoff is not noticed. | The host can still exit by itself, and the loop then follows the baton as before. |
 | The grace window is long enough | A host that needs more than 5 seconds loses the end of its answer. | `handoff_grace_seconds`, up to 60. The state is on the tickets, not in the answer. |
-| A terminal on Linux or macOS | Windows has no process groups or sessions, and no signal that asks one console program to leave. After the grace window the host and every live process below it are ended at once; the termination bound is not used, and the console mode is not restored. A detached worker survives only if the process that started it has exited, which breaks the chain of parents. | Only the [verified process tree](win32-process.md) is ended, never a process that reused a PID. |
+| A Windows host stays in its job unless a child deliberately breaks away | A child with `CREATE_BREAKAWAY_FROM_JOB` survives this job's termination; an ordinary child is ended with the host. An outer job can still constrain a breakaway worker. | The host starts suspended. Startup cleanup reports the assignment exception and cleanup failures together, and says when process exit cannot be confirmed. Native Windows jobs covered the normal detached-worker path; suite jobs passed both injected cleanup tests. Nested-job assignment refusal, native `TerminateJobObject` failure, outer-job breakaway restrictions, and a Windows detached CLI launch remain untested. |
 
 | The snapshot is right about the holder | A snapshot that wrongly shows 100% ends a host that was working, in the middle of its turn. One that wrongly shows room, or nothing, leaves an exhausted host in the pane. | The first: one wrong move per minimum interval, 1800 seconds. The second: nothing automatic; `portula handoff --to HOST` from a plain terminal moves the baton. |
 | Approvals are recorded as `waiting` nodes | An approval that was only asked in the chat does not pause the failover, and the successor does not know of it. A node stays `waiting` until its coordinator sets it back, and an exhausted holder cannot do that: the pause then lasts until a person acts. | The prompt tells the successor to reconcile the tickets first, and an approval is asked again. Nothing ends the pause by itself. The status bar names the node; `portula org update NODE --status active` ends the pause, and `portula handoff --to HOST` from a plain terminal moves the baton at once. |
@@ -545,6 +702,8 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | The successor has quota | A successor that is exhausted too keeps the baton until the minimum interval is over. | `failover_min_interval_seconds`, 0 to 86400. `0` removes the wait and with it the bound on back-and-forth moves. |
 | A refresh ends before the next holder needs one | A refresh that is still running when the baton changes hands is finished first and then dropped, which delays the first check of the new holder by up to one refresh. | 124 seconds with the default timeouts: 254.5 seconds in all, against 190. |
 | The quota command ends | A refresh still running when the pane closes is not ended by portula. The pane does not wait for it. | The snapshot command and the probe have their own timeouts while the loop runs: 124 seconds for one refresh. |
+| Somebody looks again for a waiting request | Only a running pane does. A closed pane, or `--no-loop`, leaves the request where it is. | `portula attach` starts the pane, which finds the request. |
+| The coordinator keeps its tickets current while a request waits | The prompt was written when the request was made and may be days old. | A new `portula handoff --auto` replaces it. Nothing else does. |
 | Somebody reads the log | What the supervisor has to say is held back while a host owns the screen and written when that host has left. If the pane closes then, the lines go with it. | The reasons for a pause are in the status bar while they last, and a failover with its reason is in the handoff log and the ledger. |
 
 The protocol limits who is *recorded* as holder. Inside the pane the supervisor ends an old

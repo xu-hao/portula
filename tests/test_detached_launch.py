@@ -10,19 +10,21 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import time
+from uuid import UUID
 
 from markdown_it import MarkdownIt
 import pytest
 
 from portula import process
 from portula.coord import build_baton_env_vars
-from test_hooks import clean_env, repo, start_baton, store_for  # noqa: F401 (repo is a fixture)
+from test_hooks import clean_env, hook, repo, run, start_baton, store_for  # noqa: F401 (repo is a fixture)
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux" or shutil.which("setsid") is None,
@@ -52,7 +54,10 @@ record = {{
 if os.environ.get("FAKE_HOOK"):
     hook = subprocess.run(
         [sys.executable, "-m", "portula", "hook", "session-start", "--host", "claude"],
-        input=json.dumps({{"session_id": "child-1", "cwd": os.getcwd()}}),
+        input=json.dumps({{
+            "session_id": os.environ.get("FAKE_SESSION_ID", "child-1"), "cwd": os.getcwd(),
+            "source": os.environ.get("FAKE_SOURCE", "startup"),
+        }}),
         capture_output=True, text=True, check=True,
     )
     record["hook"] = json.loads(hook.stdout)
@@ -84,14 +89,63 @@ def read_pid(path: Path) -> int:
 
 
 def wait_gone(pid: int) -> None:
-    """Wait until *pid* has exited and been collected. Where pytest is PID 1 it adopts detached
-    processes, so it collects this one, as init does elsewhere."""
+    """Wait until *pid* has exited, collecting it if pytest adopted it."""
     def gone() -> bool:
         with contextlib.suppress(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
-        return not Path(f"/proc/{pid}").exists()
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except (FileNotFoundError, ProcessLookupError):  # collected before the open, or before the read
+            return True
+        return stat.rpartition(")")[2].split()[0] == "Z"
 
     wait_for(gone, f"process {pid} to be gone")
+
+
+@contextlib.contextmanager
+def unreaped_child() -> Iterator[tuple[int, subprocess.Popen]]:
+    """A child that has exited and stays a zombie until its parent, also yielded, reads end of input."""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", "import subprocess, sys; "
+         "child = subprocess.Popen([sys.executable, '-c', 'pass']); "
+         "print(child.pid, flush=True); sys.stdin.read(); child.wait()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert parent.stdout is not None
+        pid = int(parent.stdout.readline())
+        stat_path = Path(f"/proc/{pid}/stat")
+        wait_for(lambda: stat_path.read_text().rpartition(")")[2].split()[0] == "Z",
+                 "child to become a zombie")
+        yield pid, parent
+    finally:
+        assert parent.stdin is not None
+        parent.stdin.close()
+        parent.wait(timeout=10)
+        if parent.stdout is not None:
+            parent.stdout.close()
+
+
+def test_wait_gone_accepts_an_unreaped_zombie() -> None:
+    with unreaped_child() as (pid, _):
+        print(f"child {pid} state Z (unreaped)")
+        wait_gone(pid)
+
+
+def test_wait_gone_accepts_a_child_reaped_while_it_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    open_path = Path.open
+    with unreaped_child() as (pid, parent):
+        def open_then_reap(path: Path, *args, **kwargs):
+            handle = open_path(path, *args, **kwargs)
+            if path == Path(f"/proc/{pid}/stat") and parent.returncode is None:
+                assert parent.stdin is not None
+                parent.stdin.close()
+                parent.wait(timeout=10)  # collects the child between the open and the read
+            return handle
+
+        monkeypatch.setattr(Path, "open", open_then_reap)
+        wait_gone(pid)
+        assert parent.returncode == 0, "the child was not reaped during the read"
 
 
 def processes_mentioning(text: str) -> list[int]:
@@ -144,7 +198,10 @@ class Portfolio:
 
     def env(self, **extra: str) -> dict[str, str]:
         hosts = {name: f"portfolio-{name.lower()}" for name in HOST_SESSION_VARS}
-        stale = {"PORTULA_PARENT_NODE": "stale", "PORTULA_PROJECT": "stale", "PORTULA_LABEL": "stale"}
+        stale = {
+            "PORTULA_PARENT_NODE": "stale", "PORTULA_PROJECT": "stale", "PORTULA_LABEL": "stale",
+            "PORTULA_PROJECT_LAUNCH_ID": "b119b6c1-5465-40f2-a91e-97756bf01d29",
+        }
         return clean_env(
             **{**hosts, **stale, **self.pane,
                "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC),
@@ -243,6 +300,43 @@ def test_the_session_start_hook_registers_the_detached_coordinator(tmp_path: Pat
     assert store_for(repo).get_baton("ops")["session_id"] == "front-door"
 
 
+def test_a_detached_launch_can_resume_a_coordinator_or_start_a_successor(
+    tmp_path: Path, repo: Path  # noqa: F811
+) -> None:
+    portfolio = Portfolio(tmp_path, repo)
+    first = portfolio.launch(FAKE_HOOK="1")
+
+    assert portfolio.run("stop_detached").returncode == 0
+    wait_gone(first["pid"])
+    portfolio.record_path.unlink()
+    resumed = portfolio.launch(FAKE_HOOK="1", FAKE_SOURCE="resume")
+    assert "role=project-coordinator" in json.dumps(resumed["hook"])
+    for session, record in (("helper-first", first), ("helper-resume", resumed)):
+        assert hook(
+            "session-start", {"thread_id": session, "source": "startup"},
+            cwd=repo, host="codex",
+            **{k: v for k, v in record["env"].items() if k.startswith("PORTULA_")},
+        ) == {}
+
+    assert portfolio.run("stop_detached").returncode == 0
+    wait_gone(resumed["pid"])
+    portfolio.record_path.unlink()
+    state = {"PORTULA_STATE_DIR": portfolio.pane["PORTULA_STATE_DIR"]}
+    code, _, err = run(["org", "done", "claude:child-1", "--outcome", "completed"], cwd=repo, **state)
+    assert code == 0, err
+    successor = portfolio.launch(FAKE_HOOK="1", FAKE_SESSION_ID="child-2")
+    assert "role=project-coordinator" in json.dumps(successor["hook"])
+    assert len({record["env"]["PORTULA_PROJECT_LAUNCH_ID"] for record in (first, resumed, successor)}) == 3
+
+    code, out, err = run(["org", "--all", "--json"], cwd=repo, **state)
+    assert code == 0, err
+    rows = [row for row in json.loads(out)["nodes"] if row["project"] == PROJECT]
+    assert [(row["node_id"], row["role"], row["status"]) for row in rows] == [
+        ("claude:child-1", "project-coordinator", "done"),
+        ("claude:child-2", "project-coordinator", "active"),
+    ]
+
+
 def test_register_detached_adds_the_row_when_no_hook_did(tmp_path: Path, repo: Path) -> None:  # noqa: F811
     portfolio = Portfolio(tmp_path, repo)
     portfolio.launch()
@@ -332,41 +426,30 @@ def test_detach_names_the_util_linux_tool_that_is_missing(
     assert not (portfolio.run_dir / "pid").exists()
 
 
-def launch_calls() -> dict[str, str]:
-    """The reference's table of what to call ``detach`` with, by program."""
-    calls = {}
-    for line in REFERENCE.read_text(encoding="utf-8").splitlines():
-        if line.startswith("| ") and "| `detach " in line:
-            program, call = (cell.strip() for cell in line.strip("|").split("|"))
-            calls[program] = call.strip("`")
-    return calls
-
-
-LAUNCH_ARGV = {
-    "agroute": ["exec", "--output-file", "{dir}/worker.jsonl", "--stderr-file", "{dir}/worker.err",
-                "route-0123456789ab"],
-    "Claude Code": ["-p", "--verbose", "--output-format", "stream-json", "--", "{brief}"],
-    "Codex": ["exec", "--json", "--", "{brief}"],
-    "Antigravity": ["--output-format", "stream-json", "-p", "{brief}"],
+PLAN_ARGV = {
+    "agr": ["exec", "--output-file", "{dir}/worker.jsonl", "--stderr-file", "{dir}/worker.err",
+            "route-0123456789ab"],
+    "claude": ["-p", "--verbose", "--output-format", "stream-json", "--", "{brief}"],
+    "codex": ["exec", "--json", "--", "{brief}"],
+    "agy": ["--output-format", "stream-json", "-p", "{brief}"],
 }
 
 
-@pytest.mark.parametrize("program", LAUNCH_ARGV)
-def test_each_listed_launch_call_reaches_its_program(
+@pytest.mark.parametrize("program", PLAN_ARGV)
+def test_detach_passes_resolved_plan_argv_to_its_program(
     tmp_path: Path, repo: Path, program: str  # noqa: F811
 ) -> None:
     portfolio = Portfolio(tmp_path, repo)
     brief = 'Role: project-coordinator\nGoal: keep "Retry-After"; leave $HOME alone'
     portfolio.run_dir.mkdir(parents=True)
     (portfolio.run_dir / "brief.md").write_text(brief + "\n", encoding="utf-8")
-    calls = launch_calls()
-    assert list(calls) == list(LAUNCH_ARGV)
+    plan_argv = [program, *(part.format(dir=portfolio.run_dir, brief=brief) for part in PLAN_ARGV[program])]
 
-    done = portfolio.run(calls[program].replace("<route_id>", "route-0123456789ab"))
+    done = portfolio.run(f"detach {shlex.join(plan_argv)}")
     assert done.returncode == 0, done.stderr
     wait_for(portfolio.record_path.is_file, "the stand-in host")
     argv = json.loads(portfolio.record_path.read_text(encoding="utf-8"))["argv"]
-    assert argv == [part.format(dir=portfolio.run_dir, brief=brief) for part in LAUNCH_ARGV[program]]
+    assert argv == plan_argv[1:]
 
 
 @pytest.mark.parametrize("shell", SHELLS)
@@ -533,6 +616,9 @@ def test_report_what_each_variable_of_the_pane_becomes(tmp_path: Path, repo: Pat
             assert name not in env, name
         elif outcome == "kept":
             assert env[name] == pane[name], name
+        elif name == "PORTULA_PROJECT_LAUNCH_ID":
+            assert UUID(env[name]).version == 4
+            assert env[name] != portfolio.env()[name]
         else:
             assert outcome == f"set to {env[name]}", name
 
@@ -542,7 +628,10 @@ def test_report_what_a_shared_session_id_costs(tmp_path: Path, repo: Path, kept:
     portfolio = Portfolio(tmp_path, repo)
     label = "inherits the pane's host and session ID" if kept else "has them removed"
     (row,) = [row for row in table("Registering worker") if row[0] == label]
-    register = [f"portula org register --role leaf-worker --parent baton:ops --label {name}"
+    store_for(repo).upsert_org_node(
+        node_id="project:billing", role="project-coordinator", parent_node_id="baton:ops",
+    )
+    register = [f"portula org register --role leaf-worker --parent project:billing --label {name}"
                 for name in ("one", "two")]
     body = "\n".join(register if kept else [f"as_project {line}" for line in register])
     done = portfolio.run(body)

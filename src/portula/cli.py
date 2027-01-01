@@ -46,8 +46,10 @@ from .org import (
     resolve_org_output_format,
     validate_mobile_width,
 )
+from .quota import RULE_HOST_LIMIT
 from .state import expand_home
 from .store import BatonStore
+from .work_tree import check_ownership
 from .validation import (
     COORDINATOR_ROLES,
     DEFAULT_BATON_NAME,
@@ -496,6 +498,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include only events with conformance = 'violation'.",
     )
 
+    ownership = org_sub.add_parser(
+        "check-ownership", parents=[common], help="Compare tracker ancestry with an org event export."
+    )
+    ownership.add_argument("--tracker", required=True, metavar="PATH", help="Tracker snapshot JSON.")
+    ownership.add_argument("--events", required=True, metavar="PATH", help="Complete org events --json export.")
+
     org_audit_parser = org_sub.add_parser(
         "audit",
         parents=[common],
@@ -572,8 +580,8 @@ def _format_config_text(config: Config) -> str:
             "coord:",
             f"  quota_cmd = {quota_display}",
             f"  host_priority = {', '.join(config.coord.host_priority)}",
-            f"  low_headroom_pct = {config.coord.low_headroom_pct}",
-            f"  min_target_headroom_pct = {config.coord.min_target_headroom_pct}",
+            f"  low_headroom_pct = {config.coord.low_headroom_pct} (only without agroute's limits)",
+            f"  min_target_headroom_pct = {config.coord.min_target_headroom_pct} (only without agroute's limits)",
             f"  cooldown_seconds = {config.coord.cooldown_seconds}",
             f"  handoff_grace_seconds = {config.coord.handoff_grace_seconds}",
             f"  handoff_terminate_seconds = {config.coord.handoff_terminate_seconds}",
@@ -650,6 +658,19 @@ def _format_status_text(status: Mapping[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_rule_lines(decided: Mapping[str, object]) -> list[str]:
+    """Say which rule decided, and what a reader could otherwise miss about it."""
+    rule = (
+        "agroute's host limit (cutoff minus host reserve)"
+        if decided["rule"] == RULE_HOST_LIMIT
+        else "portula's own percentages (low_headroom_pct, min_target_headroom_pct): "
+        "the quota command reports no agroute limits"
+    )
+    notices = decided["notices"]
+    assert isinstance(notices, list)
+    return [f"rule: {rule}", *(f"note: {notice}" for notice in notices)]
+
+
 def _format_coord_text(result: Mapping[str, object]) -> str:
     baton = result.get("baton")
     if not result["attached"]:
@@ -671,6 +692,7 @@ def _format_coord_text(result: Mapping[str, object]) -> str:
                 f"host_command: {plan['command']}",
                 f"attach_command: {tmux['attach_command']}",
                 f"attach: {result['attach_hint']}",
+                *(_format_rule_lines(result["quota_selection"]) if result["quota_selection"] else ()),
             ]
         ) + "\n"
     return _format_attach_exit_text(result)
@@ -689,14 +711,26 @@ def _format_attach_exit_text(result: Mapping[str, object]) -> str:
     )
 
 
+def _format_wait(check: Mapping[str, object]) -> str:
+    waiting = check["waiting"]
+    assert isinstance(waiting, Mapping)
+    return (
+        f"agroute allows neither {check['active_host']} nor another host now; "
+        f"portula keeps the baton on {check['active_host']}, {waiting['summary']}"
+    )
+
+
 def _format_handoff_check_text(result: Mapping[str, object]) -> str:
     lines = [
         f"baton: {result['name']} (gen={result['generation']}, host={result['active_host']})",
         f"decision: {result['decision']} (should_handoff={str(result['should_handoff']).lower()})",
         f"recommended_target: {result['recommended_target'] or '(none)'}",
         f"cooldown_remaining_seconds: {result['cooldown_remaining_seconds']}",
-        "hosts:",
+        *_format_rule_lines(result),
     ]
+    if result["waiting"] is not None:
+        lines.append(f"waiting: {_format_wait(result)}")
+    lines.append("hosts:")
     hosts = result["hosts"]
     assert isinstance(hosts, Mapping)
     for host, info in hosts.items():
@@ -718,11 +752,23 @@ def _format_handoff_result_text(result: Mapping[str, object]) -> str:
     if not result["handed_off"]:
         baton = result["baton"]
         assert isinstance(baton, Mapping)
-        return (
+        lines = [
             f"No handoff performed ({result['status']}); baton remains active on "
-            f"{baton['host']} (baton={result['name']}, gen={baton['generation']}).\n"
-        )
+            f"{baton['host']} (baton={result['name']}, gen={baton['generation']})."
+        ]
+        check = result["check"]
+        assert isinstance(check, Mapping)
+        if check["waiting"] is not None:
+            lines.append(f"waiting: {_format_wait(check)}")
+        if result["handoff_requested"]:
+            lines.append(
+                f"The request is kept. If the baton's pane loop is running, it looks again every "
+                f"{result['check_again_seconds']:g} s and hands off by itself when its quota and cooldown checks allow it."
+            )
+        return "\n".join([*lines, *_format_rule_lines(check)]) + "\n"
     lines = [str(result["instructions"])]
+    if result["check"] is not None:
+        lines.extend(_format_rule_lines(result["check"]))
     if result.get("pre_create_skipped_reason"):
         lines.append(f"note: {result['pre_create_skipped_reason']}")
     return "\n".join(lines) + "\n"
@@ -797,6 +843,15 @@ def main(
                 env_map = {**env_map, "PWD": args.cwd}
                 cwd = Path(args.cwd)
         start_dir = cwd if cwd is not None else _working_directory(env_map)
+        if args.command == "org" and args.org_command == "check-ownership":
+            result = check_ownership(start_dir / args.tracker, start_dir / args.events)
+            if args.as_json:
+                _write_json(out_stream, result)
+            else:
+                out_stream.write(f"Ownership verified: {len(result['epics'])} epic coordinators, "
+                                 f"{len(result['pending'])} pending transfers.\n")
+            return 0
+
         if args.command == "hook":
             raw_stdin = in_stream.read()
             out_payload = run_hook(
@@ -1055,6 +1110,7 @@ def main(
                 )
                 if tmux_target.session != args.mux_session:
                     raise PortulaError("_coord-run: zellij session does not match the state root")
+                mux.ZELLIJ_BACKEND.record_pane_identity(tmux_target, env_map)
             elif args.tmux_socket is not None and args.tmux_session is not None:
                 tmux_target = TMUX_BACKEND.resolve_target(
                     state_root=config.roots.state_root,

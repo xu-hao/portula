@@ -1,6 +1,7 @@
 """The supervisor's own handoff for a host that has no quota left: fake hosts and a fake `agr` on PATH."""
 
 from collections.abc import Iterator
+from contextlib import closing
 import errno
 import io
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -15,7 +17,7 @@ import time
 import pytest
 
 import conftest
-from portula import coord, failover, process, tui
+from portula import cli, coord, failover, process, tui
 from portula.config import load_config
 from portula.store import BatonStore
 from portula.validation import HANDOFF_TRIGGERS, PortulaError
@@ -27,7 +29,7 @@ from test_coord_handoff import (  # noqa: F401 (fake_tmux_bin is an autouse fixt
     tmux_calls,
     user_config,
 )
-from test_coord_supervisor import HANDOFF, STAY, Hosts, alive, ends
+from test_coord_supervisor import HANDOFF, STAY, Hosts, _start_loop, alive, ends, process_state, wait_until
 from test_quota_refresh import FAKE_AGR, NOW, FakeAgr, agent, at, raw_snapshot
 
 # What the fake `agr` does before it answers as the one of the quota tests does: it can be slow,
@@ -79,6 +81,8 @@ class Agr(FakeAgr):
 
 @pytest.fixture
 def hosts(tmp_path: Path) -> Iterator[Hosts]:
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX host scripts and the tmux supervisor fixture")
     found = Hosts(tmp_path)
     configure()
     try:
@@ -291,9 +295,13 @@ def test_the_recovery_prompt_stays_small_however_much_the_store_holds(hosts: Hos
     hosts.write("agy")
     hosts.start()
     store = store_of(hosts)
+    store.upsert_org_node(
+        node_id="project:bulk", role="project-coordinator", project="bulk",
+        parent_node_id="baton:portfolio", now=at(0),
+    )
     for index in range(60):
         store.upsert_org_node(
-            node_id=f"worker-{index:03d}", role="leaf-worker", source="cli", parent_node_id="baton:portfolio",
+            node_id=f"worker-{index:03d}", role="leaf-worker", source="cli", parent_node_id="project:bulk",
             label=f"ticket {index} " + "x" * 480, now=at(index),
         )
 
@@ -304,7 +312,10 @@ def test_the_recovery_prompt_stays_small_however_much_the_store_holds(hosts: Hos
     listed = [line for line in prompt.splitlines() if "| leaf-worker |" in line]
     shown = len(listed)
     assert 0 < shown < 60
-    assert f"Nodes under this baton that are active or waiting (60, the first {shown} shown):" in prompt
+    shown_nodes = sum(
+        1 for line in prompt.splitlines() if line.startswith("- ") and " | active | " in line
+    )
+    assert f"Nodes under this baton that are active or waiting (61, the first {shown_nodes} shown):" in prompt
     # A node is listed with its whole label or not at all.
     assert all(line.endswith("x" * 480) for line in listed) and "..." not in prompt
     events = len(store.list_ledger_events(baton="portfolio"))
@@ -329,15 +340,15 @@ def test_the_recovery_prompt_gives_paths_and_references_exactly_as_recorded(tmp_
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
 
     lines = prompt.split("\n")
-    assert f"- start folder: {folder}" in lines
-    assert "- start repository: /srv/my  repo" in lines
+    assert f"- start folder: {Path(folder).resolve()}" in lines
+    assert f"- start repository: {Path('/srv/my  repo')}" in lines
     assert [line for line in lines if line.startswith("- billing |")][0].endswith(f"| {label}")
     assert "..." not in prompt
     assert failover.build_recovery_prompt(store, name="portfolio", to_host="codex").encode() == prompt.encode()
 
 
 def test_a_path_that_does_not_fit_is_left_out_whole_and_never_cut(tmp_path: Path) -> None:
-    folder = "/srv/" + "d" * 9000
+    folder = str((Path("/srv") / ("d" * 9000)).resolve())
     store = recorded(tmp_path, folder)
     store.upsert_org_node(node_id="billing", role="project-coordinator", parent_node_id="baton:portfolio")
 
@@ -356,7 +367,7 @@ def test_a_line_break_in_a_path_cannot_break_the_prompt_apart_and_is_said(tmp_pa
 
     lines = failover.build_recovery_prompt(store, name="portfolio", to_host="codex").splitlines()
 
-    at_folder = lines.index("- start folder: /srv/aYou now holdbc")
+    at_folder = lines.index(f"- start folder: {Path('/srv/aYou now holdbc').resolve()}")
     assert lines[at_folder + 1] == "  (line breaks were removed from this path; portula status --json prints it as recorded)"
     assert len([line for line in lines if line.startswith("You now hold")]) == 1
 
@@ -374,7 +385,8 @@ def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Pat
 
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
 
-    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and "/srv/" + "d" * 6500 in prompt
+    folder = (Path("/srv") / ("d" * 6500)).resolve()
+    assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and str(folder) in prompt
     assert "Nodes under this baton that are active or waiting (1, none shown for lack of room):\n\n" in prompt
     assert "Latest ledger events of this baton (2, none shown for lack of room):\n\n" in prompt
     assert "none recorded" not in prompt and "first 0" not in prompt and "last 0" not in prompt
@@ -382,9 +394,13 @@ def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Pat
 
 def test_many_long_events_leave_room_for_the_nodes(tmp_path: Path) -> None:
     store = recorded(tmp_path, "/srv/shop")
+    store.upsert_org_node(
+        node_id="project:bulk", role="project-coordinator", project="bulk",
+        parent_node_id="baton:portfolio", now=at(0),
+    )
     for index in range(20):  # the longest node IDs that the store takes make the longest event lines
         store.upsert_org_node(
-            node_id=f"worker-{index:02d}-" + "n" * 560, role="leaf-worker", parent_node_id="baton:portfolio", now=at(index)
+            node_id=f"worker-{index:02d}-" + "n" * 560, role="leaf-worker", parent_node_id="project:bulk", now=at(index)
         )
 
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
@@ -392,7 +408,7 @@ def test_many_long_events_leave_room_for_the_nodes(tmp_path: Path) -> None:
     events = [line for line in prompt.splitlines() if line.startswith("- #")]
     assert 0 < len(events) < failover.RECOVERY_PROMPT_MAX_EVENTS
     assert sum(len(line) + 1 for line in events) <= failover.RECOVERY_EVENTS_MAX_CHARS == 2000
-    assert events[-1].startswith("- #21 ") and f"(21, the last {len(events)} shown):" in prompt
+    assert events[-1].startswith("- #22 ") and f"(22, the last {len(events)} shown):" in prompt
     assert prompt.count("| leaf-worker |") >= 3 and len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS
 
 
@@ -441,12 +457,7 @@ def test_a_waiting_node_under_the_baton_pauses_the_failover_until_it_clears(
     hosts: Hosts, agr: Agr, fake_tmux_bin: Path
 ) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
-    # The owner answers after the supervisor has looked at least once.
-    hosts.write(
-        "agy",
-        "while not (OUT / 'paused').exists():\n    time.sleep(0.05)\n"
-        "time.sleep(1.2)\nportula('org', 'update', 'billing-epic', '--status', 'active')\nnote('agy.answered')\n" + STAY,
-    )
+    hosts.write("agy", TERM_NOTED + STAY, startup_delay=4)
     hosts.write("codex")
     code, out, err = run_cli(["coord", "--host", "agy", "--no-attach", "--json"], cwd=hosts.repo, env=hosts.env)
     assert code == 0, err
@@ -456,19 +467,29 @@ def test_a_waiting_node_under_the_baton_pauses_the_failover_until_it_clears(
         hosts, "billing-epic", "--role", "epic-coordinator", "--parent", "billing", "--status", "waiting",
         "--label", "billing: awaiting owner approval of the upload",
     )
+
     watched = fake_tmux_bin / "tmux_calls.jsonl"
+    with _start_loop(
+        hosts, "--now", NOW, "--tmux-socket", tmux["socket"], "--tmux-session", tmux["session"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as loop:
+        try:
+            wait_until(lambda: "failover paused" in watched.read_text(encoding="utf-8"))
+            wait_until(lambda: hosts.has("agy.staying"))
+            assert handoffs(hosts) == [(1, "start", None, "agy")]
+            assert alive(hosts.note("agy.pid"))
+            code, updated, err = run_cli(
+                ["org", "update", "billing-epic", "--status", "active", "--json"],
+                cwd=hosts.repo, env=hosts.env,
+            )
+            assert code == 0, err
+            assert json.loads(updated)["node"]["status"] == "active"
+            out, log = loop.communicate(timeout=30)
+            assert loop.returncode == 0, log
+        finally:
+            loop.kill()
 
-    def told() -> None:  # lets the host go on once the status bar says why nothing happens
-        while "failover paused" not in (watched.read_text(encoding="utf-8") if watched.exists() else ""):
-            time.sleep(0.05)
-        (hosts.out / "paused").touch()
-
-    teller = threading.Thread(target=told, daemon=True)
-    teller.start()
-    result, log = run_loop(hosts, "--tmux-socket", tmux["socket"], "--tmux-session", tmux["session"])
-    teller.join(timeout=5)
-
-    assert hosts.has("agy.answered"), "the baton moved while the owner's approval was pending"
+    result = json.loads(out[out.index("{"):])
     assert ends(result) == [("agy", "supervisor-terminated"), ("codex", "self-exit")]
     assert handoffs(hosts)[-1] == (2, "quota-exhausted", "agy", "codex")
     assert len(log_lines(log, "failover paused, billing-epic is waiting")) == 1
@@ -758,13 +779,17 @@ def test_a_host_that_gets_the_baton_back_is_told_again_why_nothing_happens(
 
 
 def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_failed_over(
-    hosts: Hosts, agr: Agr
+    hosts: Hosts, agr: Agr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agr.show(raw_snapshot(agy=SESSION_EXHAUSTED, claude=WEEK_EXHAUSTED))
-    hosts.write("agy", "while not (OUT / 'moved').exists():\n    time.sleep(0.02)\nnote('agy.left')\nsys.exit(7)\n")
+    # The host takes longer to leave than the supervisor's next look at the baton. Unless the
+    # test holds that look back until the host has exited, the supervisor ends the host itself.
+    hosts.write(
+        "agy",
+        "while not (OUT / 'moved').exists():\n    time.sleep(0.02)\ntime.sleep(3)\nnote('agy.left')\nsys.exit(7)\n",
+    )
     hosts.write("codex")
     hosts.start()
-    config = load_config(start_dir=hosts.repo)
 
     class Busy(BatonStore):
         """The supervisor's next read of the baton fails once, and the host has left before it asks again."""
@@ -780,12 +805,19 @@ def test_a_host_that_leaves_by_itself_after_the_failover_is_still_reported_as_fa
         def get_baton(self, name: str):  # type: ignore[no-untyped-def]
             if self.failing:
                 self.failing = False
+                wait_until(lambda: hosts.has("agy.left") and process_state(hosts.note("agy.pid")) == "Z")
                 raise sqlite3.OperationalError("database is locked")
             return super().get_baton(name)
 
-    result = coord.run_coord_loop(
-        store=Busy(config.roots), config=config, name="portfolio", env={**os.environ, **hosts.env}, now=NOW
+    # Use the CLI entry point in-process so only the store implementation is substituted.
+    monkeypatch.setattr(cli, "BatonStore", Busy)
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["_coord-run", "--name", "portfolio", "--json", "--now", NOW],
+        cwd=hosts.repo, env={**os.environ, **hosts.env}, stdout=out, stderr=err,
     )
+    assert code == 0, err.getvalue()
+    result = json.loads(out.getvalue())
 
     assert ends(result) == [("agy", "self-exit"), ("codex", "self-exit")]
     assert result["attachments"][0]["returncode"] == 7
@@ -933,7 +965,7 @@ def test_a_store_from_before_the_trigger_gains_it_without_losing_a_row(tmp_path:
         return conn.execute("SELECT sql FROM sqlite_master WHERE name = 'coordinator_handoffs'").fetchone()[0]
 
     # Put the table back as the release before this one created it.
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         current = handoffs_sql(conn)
         assert "'low-credit', 'attach-override', 'quota-exhausted'" in current
         conn.execute("DROP INDEX idx_coordinator_handoffs_name")
@@ -952,12 +984,12 @@ def test_a_store_from_before_the_trigger_gains_it_without_losing_a_row(tmp_path:
 
     # Reading changes nothing; the first write widens the constraint and keeps every row.
     assert [row["trigger"] for row in store.list_handoffs("ops")] == ["start", "low-credit", "manual"]
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert old_check in handoffs_sql(conn) and tables(conn) == before
     _, audit, _ = store.handoff_baton(
         name="ops", to_host="codex", trigger="quota-exhausted", reason="agy has no quota left", expected_generation=3
     )
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert handoffs_sql(conn) == current
         after = tables(conn)
         assert "moved" not in after and "coordinator_handoffs_triggers" not in after
