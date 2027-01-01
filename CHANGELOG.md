@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Linux detached assignments can now register a recovery watcher that survives
+  portfolio exits, checks missed exits on startup and hands unfinished work back
+  or resumes its recorded route once. `portula recover status` shows the checkpoint,
+  disposition and next safe action for blocked assignments (#142).
+
 ### Changed
 
 - Quota refresh keeps an unavailable default `agr` lookup's failure kind, so `agr_not_found`
