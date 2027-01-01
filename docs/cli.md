@@ -96,48 +96,59 @@ Work is coordinated in up to four layers, and each layer above the last can hold
 | 3 | `epic-coordinator` | One epic of a project. |
 | 4 | `leaf-worker`, `reviewer` | One ticket, or its review. These never hold a baton. |
 
-A project is defined by its intent, not by a repository. Each project gets at most
-one active `project-coordinator`, so no ticket or behavior should have two. Disjoint
+A project is defined by its intent, not by a repository. Under an active portfolio,
+each project always has exactly one `project-coordinator`, so no ticket or behavior
+should have two. Disjoint
 projects can run side by side in one repository, and one project can span several,
 with each worker routed and gated in the repository it edits.
-The `portfolio-coordinator` skill applies these rules; the store records no scope or
-repository for a project and does not enforce them. See
+The `portfolio-coordinator` skill applies the work-tree ownership rule. The store
+rejects a leaf-worker or reviewer registered directly under an active portfolio, but
+it does not read tracker ancestry or decide when an epic coordinator is needed. See
+[the coordinator work-tree report](coordinator-work-tree.md) and
 [Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
 
-**Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):** skip
-`epic-coordinator` when a semantic project consists of a single flat epic or <= 5
-standalone/leaf tickets (no nested sub-epics); spawning a 1:1 middleman adds a routing and
-communication hop with zero decomposition benefit, so `project-coordinator` runs that flat
-DAG and dispatches `leaf-worker` and `reviewer` directly. Spawn `epic-coordinator`s when
-a semantic project spans >= 2 concurrent epics / sub-epics (or a large multi-wave epic with
-> 5 tickets / nested sub-epics), with each owning one epic's internal parent/child links,
-dependency DAG, and worker/review loop while `project-coordinator` coordinates across
-epics, cross-repo dependencies, and milestone readiness. As above, the skill applies this
-policy; the store does not enforce it.
+Most owners need one baton, the global `portfolio`. The portfolio delegates each
+distinct project only to that project's `project-coordinator`. The owning
+`project-coordinator` applies the immediate-child rule and launches any required
+`epic-coordinator`; it dispatches ticket workers and reviewers for its own scope.
+The portfolio never launches an epic coordinator, leaf worker or reviewer. Start
+another baton only for a coordinator that needs its own tmux session and its own
+handoffs between hosts.
 
-Most owners need one baton, the global `portfolio`, and let that coordinator delegate
-project and epic coordinators as ordinary agent sessions. Start another baton only for a
-coordinator that needs its own tmux session and its own handoffs between hosts.
+The portfolio's direct registration uses the project-coordinator role:
+
+<!-- portfolio-direct-registration -->
+```sh
+portula org register --role project-coordinator --id project:release-24 --parent baton:portfolio --project release-24 --label "release-24: deliver the goal" --json
+```
 
 ### Project coordinators launched from the portfolio
 
 In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordinator` skill
-launches each `project-coordinator` as a detached background CLI process by default: the
-planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
-process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. On Windows, a host that is still there after the grace window is ended together
-with every live process below it; the detached process then survives only if the process that
-started it has already ended. When the host leaves by itself, the loop ends nothing below it
-(see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
+launches a project coordinator only from a resolved plan. For a CLI plan it uses the exact
+`invocation.argv`; for a native plan it uses the exact `fallback.argv` only when the plan
+supplies one. A resolved native plan without a CLI fallback uses its exact
+`invocation.parameters`. A host CLI with no plan is not a route. A detached CLI process gets
+its own session and process group, so it keeps running when the coordinator TUI exits or
+the baton moves to another host. On Windows, a host that is still there after the grace
+window is ended together with every live process below it; the detached process then
+survives only if the process that started it has already ended. When the host leaves by
+itself, the loop ends nothing below it (see
+[the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT`, `PORTULA_LABEL` and a fresh
 `PORTULA_PROJECT_LAUNCH_ID`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
 session.
 
-The detached launch needs Linux with util-linux `setsid` and `flock`. Without them (as on
-macOS or Windows), outside a managed session, or with no CLI route, the skill falls back to a
-native subagent, which stops with the TUI.
+The detached launch needs Linux with util-linux `setsid` and `flock`. If those are
+unavailable, use a native launch only when the resolved plan supplies exact native
+parameters; otherwise stop and show the owner the routing error. A native subagent
+stops with the TUI. For a native Claude project, the portfolio registers the project
+using the root session ID and returned agent ID. For Antigravity it uses the child's
+conversation ID. Verify the role, live parent,
+project slug and host identity in `portula org --project PROJECT --json` before
+dispatch. See the [native registration examples](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md#native-subagent-fallback).
 
 This launch is an instruction in the skill, not a portula command: portula records the
 process in the org chart, and neither supervises nor stops it. See
@@ -318,6 +329,9 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   managed), and `--baton` from the environment. `--kind` sets `fiber_kind` (`delegated`
   by default, or `probe` for stateless read-only probes). `--project` defaults to `PORTULA_PROJECT`;
   with neither, an existing project is preserved, otherwise the parent's project is inherited.
+  The store checks the effective parent's role and status on registration and on changes
+  to role or parent. An active or waiting portfolio row with any ID rejects direct
+  leaf workers and reviewers before a row or event is written.
   Reconciling an existing node without `--pid` preserves any hook-discovered `pid`.
   Invalid project flags or environment values fail the command without changing the node.
   When a native helper subagent hook arrives with `agent_type` / `typeName` / `subagent_type`
@@ -361,6 +375,13 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   `raw_agent_type`, `launch_origin`), and `step_wall_seconds`. See
   [How the causal ledger tracks lineage, conformance, and audit residuals](causal-ledger.md)
   for the transition relation, anomaly precedence, and residual formulas.
+- `portula org check-ownership --tracker TRACKER.json --events EVENTS.json [--json]` —
+  check a portfolio's tracker snapshot against a complete `org events --json` export
+  without opening a store. Exit 0 reports the checked ownership, including a visible
+  pending transfer. Exit 1 identifies an inconsistent input or ownership violation.
+  JSON output maps dedicated epic scopes to coordinator IDs in `epics`, active
+  scopes to managing node IDs in `owners`, and blocked workers to destination
+  scopes in `pending`. See the [input format and worked examples](coordinator-work-tree.md#verification-and-limits).
 - `portula org audit [--baton NAME] [--project PROJECT] [--generation N] [--json]` —
   run a strictly read-only supervisory sensory audit without creating a missing store
   or mutating any row (even when detecting dead PIDs). Scope filters `--baton`,
@@ -1309,9 +1330,12 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     preserves the worker's explicit role, label and project. Only a descendant can
     replace that parent through `PORTULA_PARENT_NODE`. After a project moves, the
     worker inherits its recorded parent's current baton on refresh.
-    For native Claude projects, worker hooks identify only the root session
-    and worker agent. Use `portula org update <worker_node_id> --parent <project_node_id>`
-    and verify the link with `portula org --json` before recursive cleanup.
+    A helper whose initial role would be a leaf or reviewer directly under a live
+    portfolio gets `{}` and no row. Native Claude workers share the portfolio session
+    ID, so the project coordinator registers its worker with
+    `org register --host claude --session-id ID --agent-id ID --role leaf-worker --parent PROJECT_NODE`.
+    For an existing worker, use `org update WORKER_NODE --parent PROJECT_NODE`.
+    Verify the link with `portula org --json` before recursive cleanup.
     Repeat hooks without explicit overrides (including when the worker passively inherits
     the parent's own `PORTULA_PARENT_NODE`) preserve that link without reparenting the
     worker back up to the baton.

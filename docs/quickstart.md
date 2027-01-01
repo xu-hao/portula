@@ -103,7 +103,7 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   logs"* is one project), and one repository may hold several disjoint projects at once
   (cursor pagination in `sdk` while the retry fix is still running). See
   [Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
-- **Responsive single chat:** it delegates at most one background `project-coordinator`
+- **Responsive single chat:** it delegates to exactly one background `project-coordinator`
   per semantic project and ends its turn right away so you can steer several projects
   concurrently from one prompt. Inside `portula coord` each one is by default a detached
   CLI process (the planned `agr exec`, or the host's headless CLI without agroute),
@@ -124,15 +124,15 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   background child coordinators (`project-coordinator` / `epic-coordinator`) or
   dedicated `leaf-worker` / `reviewer` sessions. Child coordinators delegate
   execution too, ending the turn after dispatch to keep communication available.
-- **Proportional `epic-coordinator` Rule (No 1:1 Pass-Through Wrapper):** skip
-  `epic-coordinator` when a semantic project is a single flat epic or <= 5 standalone/leaf
-  tickets (no nested sub-epics), so `project-coordinator` runs the flat DAG and dispatches
-  `leaf-worker` and `reviewer` directly without a 1:1 middleman hop. Spawn
-  `epic-coordinator`s when a semantic project spans >= 2 concurrent epics / sub-epics (or a
-  large multi-wave epic with > 5 tickets / nested sub-epics), with each owning one epic's
-  internal parent/child links, dependency DAG, and worker/review loop while
-  `project-coordinator` coordinates across epics, cross-repo dependencies, and milestone
-  readiness.
+- **Work-tree ownership:** under the portfolio, every project gets one required
+  `project-coordinator`; the portfolio dispatches only to it. Keep ticket and epic ancestry
+  intact. At each parent count active immediate children only: a sole epic is carried by
+  its parent coordinator, while each epic among two or more active children gets one
+  `epic-coordinator`; ticket children are dispatched directly. Standalone tickets never
+  get an epic coordinator. Re-parent active workers by identity without relaunch when a
+  branch appears or short-circuits. If routing or quota is unavailable, show the owner the
+  error and stop. See the [coordinator work-tree report](coordinator-work-tree.md) for
+  counts, nested examples, handoffs and counterexamples.
 - **Quiet execution, bubble-up Q&A, and pause/stop:** background projects emit no
   recurring status spam; they wake the chat only on unsettled decisions, per-operation
   live approvals, cross-project bugs/dependencies, external blockers, or completion. Say

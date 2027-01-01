@@ -49,6 +49,7 @@ from .org import (
 from .quota import RULE_HOST_LIMIT
 from .state import expand_home
 from .store import BatonStore
+from .work_tree import check_ownership
 from .validation import (
     COORDINATOR_ROLES,
     DEFAULT_BATON_NAME,
@@ -497,6 +498,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include only events with conformance = 'violation'.",
     )
 
+    ownership = org_sub.add_parser(
+        "check-ownership", parents=[common], help="Compare tracker ancestry with an org event export."
+    )
+    ownership.add_argument("--tracker", required=True, metavar="PATH", help="Tracker snapshot JSON.")
+    ownership.add_argument("--events", required=True, metavar="PATH", help="Complete org events --json export.")
+
     org_audit_parser = org_sub.add_parser(
         "audit",
         parents=[common],
@@ -836,6 +843,15 @@ def main(
                 env_map = {**env_map, "PWD": args.cwd}
                 cwd = Path(args.cwd)
         start_dir = cwd if cwd is not None else _working_directory(env_map)
+        if args.command == "org" and args.org_command == "check-ownership":
+            result = check_ownership(start_dir / args.tracker, start_dir / args.events)
+            if args.as_json:
+                _write_json(out_stream, result)
+            else:
+                out_stream.write(f"Ownership verified: {len(result['epics'])} epic coordinators, "
+                                 f"{len(result['pending'])} pending transfers.\n")
+            return 0
+
         if args.command == "hook":
             raw_stdin = in_stream.read()
             out_payload = run_hook(
