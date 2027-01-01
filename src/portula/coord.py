@@ -80,6 +80,7 @@ _SESSION_ENV_KEYS_TO_STRIP: tuple[str, ...] = (
     "PORTULA_PARENT_NODE",
     "PORTULA_LABEL",
     "PORTULA_PROJECT",
+    "PORTULA_PROJECT_LAUNCH_ID",
     # 0.1.0 and 0.2.0 exported or read these.
     "PORTULA_BATON_WORKSTREAM",
     "PORTULA_WORKSTREAM",
