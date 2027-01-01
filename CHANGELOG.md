@@ -20,8 +20,10 @@
   or relaunched work. The portfolio skill also requires a resolved route plan. At
   reviewed head `1ee66bd2`, Windows run 53093292184 passed native and suite jobs on
   Python 3.11 and 3.15; both then-existing identity regressions passed in both suite
-  jobs. macOS was not run. The current round's additional tests were not run on
-  Windows or macOS (#132).
+  jobs. At head `2cf08833`, Windows run 53108778837 passed native and suite jobs on
+  Python 3.11 and 3.15; the round-6 project-coordinator continuity and
+  indeterminate-identity regressions passed in both suite jobs, each with 1,469
+  passed and 357 skipped. macOS was not run (#132).
 
 - Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
   when that is worth more) instead of portula's own percentages. The active host is left when

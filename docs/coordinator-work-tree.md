@@ -266,7 +266,10 @@ Windows run 53093292184 at reviewed head `1ee66bd2` passed native and suite jobs
 on Python 3.11 and 3.15 with Zellij 0.46.2. Both
 `test_c6_resume_keeps_epic_coordinator_identity` and
 `test_c6_resume_keeps_claude_agent_identity_for_in_flight_worker` passed in the
-Python 3.11 and 3.15 suite jobs. macOS was not run. The current round's new
-project-coordinator continuity and indeterminate-identity tests were not run on
-Windows or macOS. Coverage excludes visual browser rendering of the Mermaid
-diagrams and real host or live quota sessions on all platforms.
+Python 3.11 and 3.15 suite jobs.
+Windows run [53108778837](https://github.com/xu-hao/portula/actions/runs/53108778837)
+at head `2cf08833` passed native and suite jobs on Python 3.11 and 3.15. The round-6
+project-coordinator continuity and indeterminate-identity regressions passed in
+both suite jobs; each reported 1,469 passed and 357 skipped. macOS was not run.
+Coverage excludes visual browser rendering of the Mermaid diagrams and real host
+or live quota sessions on all platforms.
