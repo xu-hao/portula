@@ -367,7 +367,7 @@ def test_project_environment_alone_never_makes_an_ordinary_session_delegated(rep
 
 
 def test_claude_helper_project_marker_updates_baton_root_assignment(repo: Path) -> None:
-    start_baton(repo, session_id="root")
+    start_baton(repo, role="project-coordinator", session_id="root")
     code, _, err = run(
         ["org", "register", "--id", "epic", "--role", "epic-coordinator", "--parent", "baton:ops", "--project", "old"],
         cwd=repo,
