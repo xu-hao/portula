@@ -4,7 +4,7 @@ For Linux, see the [Linux guide](install-linux.md).
 
 Use a normal PowerShell window opened without “Run as administrator”. Claude Code and Codex inherit administrator rights from an elevated window, and portula may refuse its state files with “belongs to another user”.
 
-No step in this guide has been run on Windows; commands and behavior require a Windows test.
+No step was run manually on Windows. [Windows CI](windows-and-mux-backend.md#what-still-needs-a-run-on-windows) exercises wheel installation, Zellij 0.46.2, coordinator launch and reattachment with stand-in hosts. Real hosts, interactive keys and the complete walkthrough still need a Windows test.
 
 ## 1. Python
 
@@ -60,35 +60,43 @@ The executable path and a version of 0.44.0 or newer except 0.46.0 appear. Resta
 
 ### Purpose
 
-Install at least one supported host using its native Windows installation instructions. Choose [Codex](https://developers.openai.com/codex/cli/), [Claude Code](https://code.claude.com/docs/en/setup), or [Antigravity](https://antigravity.google/docs/install/?tab=cli). Put its native `.exe` on PATH. A command shim alone is insufficient. The minimum Codex release for this workflow is unverified and still needs confirmation.
+Install at least one supported host using its native Windows installation instructions. Choose [Codex](https://developers.openai.com/codex/cli/), [Claude Code](https://code.claude.com/docs/en/setup), or [Antigravity](https://antigravity.google/docs/install/?tab=cli). Put its native `.exe` on PATH. A command shim alone is insufficient. [Codex CLI 0.20.0](https://github.com/openai/codex/releases/tag/rust-v0.20.0) first shipped a native Windows x64 executable. Step 7 requires [Codex CLI 0.131.0](https://github.com/openai/codex/blob/rust-v0.131.0/codex-rs/cli/src/plugin_cmd.rs) or newer, the first stable version with `plugin add`. Install the current release.
 
 ### Commands
 
 ```powershell
 Get-Command codex.exe
+codex.exe plugin marketplace add --help
+codex.exe plugin add --help
 # For Claude Code: Get-Command claude.exe
 # For Antigravity: Get-Command agy.exe
 ```
 
 ### Expected result
 
-The path to the selected native executable appears. The examples below use Codex. Step 7 has commands for each host.
+The path to the selected native executable appears. For Codex, both plugin commands print usage instructions. The examples below use Codex. Step 7 has commands for each host.
 
 ## 5. agroute and howhard
 
 ### Purpose
 
-Both CLIs are required for every coordinator launch. The first Windows-capable releases of agroute (`<AGROUTE_WINDOWS_VERSION>`) and howhard (`<HOWHARD_WINDOWS_VERSION>`) still need confirmation. Agroute 0.20.0 and howhard 7.3.3 lack Windows support. Once the versions are confirmed, follow the [agroute](https://github.com/xu-hao/agroute) and [howhard](https://github.com/xu-hao/howhard) instructions to install the Windows-capable releases and their host skills.
+Both CLIs are required for every coordinator launch. Native Windows support starts with [agroute 0.21.0](https://github.com/xu-hao/agroute/releases/tag/v0.21.0) and [howhard 7.4.0](https://github.com/xu-hao/howhard/releases/tag/v7.4.0). Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and restart PowerShell.
 
 ### Commands
 
 ```powershell
-Get-Command agr, howhard
+uv tool install "agroute>=0.21.0"
+uv tool install "howhard>=7.4.0"
+uv tool update-shell
+# Open a fresh PowerShell window before continuing.
+Get-Command agr.exe, howhard.exe
+agr.exe --version
+howhard.exe --version
 ```
 
 ### Expected result
 
-Both commands show paths. Portfolio routing also requires both installed skills in the host and a project Git checkout.
+Check both paths and versions. Portfolio routing also requires both installed skills in the host and a project Git checkout.
 
 ## 6. portula
 
@@ -117,7 +125,7 @@ The portula plugin supplies the coordinator skills and session-start integration
 
 ### Commands
 
-Run the commands for the host you chose in step 4. For Claude Code or Antigravity, use the step 5 links for the companion skills.
+Run the commands for the host you chose in step 4.
 
 **Codex**
 
@@ -133,6 +141,8 @@ codex.exe plugin add portula@portula
 **Claude Code**
 
 ```powershell
+claude.exe plugin marketplace add xu-hao/agroute
+claude.exe plugin marketplace add xu-hao/howhard
 claude.exe plugin marketplace add xu-hao/portula
 claude.exe plugin install portula@portula
 ```
@@ -140,12 +150,16 @@ claude.exe plugin install portula@portula
 **Antigravity**
 
 ```powershell
+agy.exe plugin install https://github.com/xu-hao/agroute
+agy.exe plugin install https://github.com/xu-hao/howhard
 agy.exe plugin install https://github.com/xu-hao/portula
 ```
 
 ### Expected result
 
-The host reports that portula is installed. In Codex, open `/hooks` and approve the plugin hook so portula can discover the coordinator's role and resume its conversation.
+The host reports that portula is installed. For Codex, sign in as described in step 8, then start `codex.exe`, open `/hooks` and approve the plugin hook so portula can discover the coordinator's role and resume its conversation.
+
+Until Codex trusts the hook, portula cannot record the coordinator conversation ID. If the host exits, choose the coordinator conversation in the resume picker on reattach. Once the hook records its ID, later attaches resume it directly. See [conversation recovery](baton-protocol.md#recovering-the-coordinators-conversation).
 
 ## 8. Sign in to the host
 
@@ -181,7 +195,7 @@ portula coord --host codex
 
 ### Expected result
 
-A Zellij session opens with your host and a portula status bar. Ask it to coordinate a project.
+A Zellij session opens with your host and the coordinator status in the tab title. Ask it to coordinate a project.
 
 ## 10. Detach and return
 
@@ -240,7 +254,7 @@ Resolve missing prerequisites or unsafe state ownership before trying again.
 
 ### Commands
 
-Use the host you selected in step 9.
+Before uninstalling, use the host you selected in step 9.
 
 ```powershell
 portula coord --host codex

@@ -2,7 +2,7 @@
 
 For Windows, see the [Windows guide](install-windows.md).
 
-The Linux walkthrough did not run steps 7–10.
+The isolated Linux walkthrough used a test host for coordinator checks. Interactive plugin approval and account sign-in require your own host.
 
 ## 1. Python
 
@@ -117,7 +117,7 @@ The portula plugin supplies the coordinator skills and session-start integration
 
 ### Commands
 
-Run the commands for the host you chose in step 4. For Claude Code or Antigravity, use the step 5 links for the companion skills.
+Run the commands for the host you chose in step 4.
 
 **Codex**
 
@@ -133,6 +133,8 @@ codex plugin add portula@portula
 **Claude Code**
 
 ```sh
+claude plugin marketplace add xu-hao/agroute
+claude plugin marketplace add xu-hao/howhard
 claude plugin marketplace add xu-hao/portula
 claude plugin install portula@portula
 ```
@@ -140,12 +142,16 @@ claude plugin install portula@portula
 **Antigravity**
 
 ```sh
+agy plugin install https://github.com/xu-hao/agroute
+agy plugin install https://github.com/xu-hao/howhard
 agy plugin install https://github.com/xu-hao/portula
 ```
 
 ### Expected result
 
-The host reports that portula is installed. In Codex, open `/hooks` and approve the plugin hook so portula can discover the coordinator's role and resume its conversation.
+The host reports that portula is installed. For Codex, sign in as described in step 8, then start `codex`, open `/hooks` and approve the plugin hook so portula can discover the coordinator's role and resume its conversation.
+
+Until Codex trusts the hook, portula cannot record the coordinator conversation ID. If the host exits, choose the coordinator conversation in the resume picker on reattach. Once the hook records its ID, later attaches resume it directly. See [conversation recovery](baton-protocol.md#recovering-the-coordinators-conversation).
 
 ## 8. Sign in to the host
 
@@ -240,7 +246,7 @@ Resolve missing prerequisites or unsafe state ownership before trying again.
 
 ### Commands
 
-Use the host you selected in step 9.
+Before uninstalling, use the host you selected in step 9.
 
 ```sh
 portula coord --host codex

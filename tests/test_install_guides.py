@@ -12,7 +12,7 @@ FENCED_BLOCK = re.compile(
 
 POWERSHELL_FORMS = re.compile(
     r"^[ \t]*(?:PS[ \t]+.*>|&[ \t]+|(?:pwsh|powershell)\b)"
-    r"|\$\{?env:|\b[\w-]+\.(?:exe|ps1)\b"
+    r"|\$HOME\\|\$\{?env:|\b[\w-]+\.(?:exe|ps1)\b"
     r"|(?<!\w)(?:[a-z]:\\|\.\.?\\)"
     r"|\b(?:add|clear|copy|enter|expand|export|foreach|get|import|invoke|join|move|new|"
     r"out|pop|push|read|remove|rename|resolve|select|set|split|start|stop|test|where|write)"
@@ -56,5 +56,7 @@ def test_install_guide_commands_are_platform_specific():
         blocks = list(FENCED_BLOCK.finditer(guide))
         assert blocks, f'{platform} guide has no fenced command blocks'
         for block in blocks:
+            shell = "sh" if platform == "Linux" else "powershell"
+            assert block[0].splitlines()[0] == block["fence"] + shell
             for line in block['commands'].splitlines():
                 assert not foreign_forms.search(line), f'{platform} guide has foreign shell syntax: {line}'
