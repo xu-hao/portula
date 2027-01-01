@@ -213,26 +213,24 @@ known.
 Otherwise the child can find it with `portula org --json`. Use the recorded ID
 (for example `project:<project>`, `agy:<conv_id>` or `claude:<portfolio_sid>:<project_agent_id>`).
 
-### Choose the launch
+### Choose the resolved plan invocation
 
-| Portfolio session | Launch the project coordinator as |
+| Resolved plan | Portfolio launch |
 | --- | --- |
-| Managed (`PORTULA_COORD_MANAGED=1`) with a CLI route | a **detached CLI process** (default) |
-| Unmanaged, or no CLI route | a native subagent (fallback) |
+| CLI plan | Use exact `invocation.argv`; in a managed session, pass it to the detached template. |
+| Native plan with `fallback.argv` | Use only the exact plan-provided `fallback.argv` for a CLI launch. |
+| Native plan without a CLI fallback | Call the native tool with exact `invocation.parameters`. |
+| No resolved plan, refused plan, quota exhaustion, or trust approval required | Stop and show the owner the error. |
 
-**Lifetime caveat of the fallback:** a native subagent runs inside the launching
-TUI's process. It stops when that TUI exits, including the exit and relaunch of a
-handoff, so keep its resumable state on the ticket. A detached CLI process has its
-own session and process group, so it keeps running.
+A host's headless CLI is not a route by itself. A CLI route exists only when the
+resolved plan supplies `invocation.argv` or `fallback.argv`. When the plan selects a
+native tool without a CLI fallback, the exact native parameters are the launch.
+Never synthesize a host command to replace a missing plan value.
 
-A **CLI route** is the command that launches the worker from a shell. With the
-optional agroute it is the planned `invocation.argv` when `execution_mode == "cli"`,
-or `fallback.argv` when it is `"native"` (the same model through the CLI: record
-feedback as `fallback.feedback` says). Without agroute it is the host's headless CLI.
-There is none when the host CLI, `setsid` or `flock` is missing, a native plan has no
-`fallback`, or the host will not let a process outlive its command. A refused plan,
-exhausted quota or a trust prompt is not one of these cases: show it to the owner and
-stop.
+**Lifetime caveat of a resolved native plan:** a native subagent runs inside the
+launching TUI's process. It stops when that TUI exits, including the exit and
+relaunch of a handoff, so keep its resumable state on the ticket. A detached CLI
+process has its own session and process group, so it keeps running.
 
 ### Detached launch template
 
@@ -240,10 +238,10 @@ stop.
 outside any host's session scratch, for example
 `${XDG_STATE_HOME:-$HOME/.local/state}/portula-coordinator/<project>`. Shell
 functions do not survive between tool calls, so set `project`, `goal` and `dir`,
-paste the block and add one call, all as a single command run from
-`<launch-repo-dir>`. `detach` locks the run folder while it works and refuses while
-the PID recorded there is alive, so one run folder never has two coordinators, even
-from two calls at once.
+paste the block and call it with the exact CLI argv from the resolved plan, all as
+a single command run from `<launch-repo-dir>`. `detach` locks the run folder while
+it works and refuses while the PID recorded there is alive, so one run folder never
+has two coordinators, even from two calls at once.
 
 ```sh detached-launch
 # Run "$@" as the project's own coordinator: with its registration variables, and
@@ -315,26 +313,25 @@ stop_detached() {
 }
 ```
 
-| To launch with | Call |
+| Resolved plan field | Pass to the detached template |
 | --- | --- |
-| agroute | `detach agr exec --output-file "$dir/worker.jsonl" --stderr-file "$dir/worker.err" <route_id>` |
-| Claude Code | `detach claude -p --verbose --output-format stream-json -- "$(cat "$dir/brief.md")"` |
-| Codex | `detach codex exec --json -- "$(cat "$dir/brief.md")"` |
-| Antigravity | `detach agy --output-format stream-json -p "$(cat "$dir/brief.md")"` |
+| CLI plan | Exact `invocation.argv` |
+| Native plan with a CLI fallback | Exact `fallback.argv` |
 
 With agroute, plan with `--prompt-file "$dir/brief.md"`: `agr exec` with no `--`
 runs the route's stored worker command, brief included. Keep any `--config`,
-`--state-dir` or `--no-user-config` flags of the planned `agr exec` argv. A headless
-session cannot answer a permission prompt: rely on the permissions the owner
-configured and never add permission-bypass flags yourself.
+`--state-dir` or `--no-user-config` flags of the planned argv. A headless session
+cannot answer a permission prompt: rely on the permissions the owner configured
+and never add permission-bypass flags yourself.
 
 ### After the launch
 
 1. **It started:** `ps -o pid=,pgid=,sid=,args= -p "$(cat "$dir/pid")"` prints one
    number three times. If it is gone, read `$dir/launch.log` and `$dir/worker.err`.
    A host that sandboxes commands passes the sandbox to the child (no network, or a
-   private PID namespace that ends with the command): launch with the host's approval
-   to leave the sandbox, or use the fallback.
+   private PID namespace that ends with the command): ask the owner to approve a
+   permitted launch or return to plan resolution. Use native parameters only when
+   the resolved plan supplies them.
 2. **It registered:** `portula org --json` shows a `project-coordinator` row for
    `<project>` under `baton:<name>`, which its `session-start` hook adds from the four
    registration variables. With no hook (plugin not installed or not trusted), call
@@ -358,14 +355,11 @@ configured and never add permission-bypass flags yourself.
   launching conversation has ended, so neither shows liveness.
 - On a wake-up, read its org row (`waiting` means a question), the owning ticket's
   latest comment and the end of its output.
-- Reply with `as_project agr send <route_id> "<ruling>"`: it reaches the running worker
-  or resumes a finished one. When the result says `"mode": "resumed"`, write its
-  `exec_pid` to `$dir/pid` and watch again. Without agroute, once the process has
-  exited, resume its conversation with the session ID from its org row (a row added by
-  `register_detached` has none: take it from the JSON output in `$dir/launch.log`):
-  `detach claude -p --resume <session_id> --verbose --output-format stream-json -- "<ruling>"`,
-  `detach codex exec resume --json <session_id> "<ruling>"`, or
-  `detach agy --conversation <session_id> --output-format stream-json -p "<ruling>"`.
+- Reply through the recorded route with `as_project agr send <route_id> "<ruling>"`.
+  It reaches the running worker or resumes a finished one. When the result says
+  `"mode": "resumed"`, write its `exec_pid` to `$dir/pid` and watch again. If the
+  recorded route is unavailable, stop and show the owner the error; do not construct
+  a direct host CLI resume command.
 
 ### Codex shared server
 
@@ -383,7 +377,8 @@ codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <questio
 ### Native subagent fallback
 
 Call Codex `spawn_agent`, Claude Code `Agent` or Antigravity `swarm` /
-`invoke_subagent` with the exact `invocation.parameters`. Native tools accept no
+`invoke_subagent` only when the resolved plan selects a native tool, and pass its exact
+`invocation.parameters`. Native tools accept no
 shell `env` map, so the launch sets no `PORTULA_*` variables on the native session.
 The brief carries the role, project scope, repositories and actual parent portfolio node ID. The
 portfolio coordinator records the project row with `project=<project>` in its

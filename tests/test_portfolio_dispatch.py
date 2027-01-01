@@ -6,6 +6,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import sys
 
@@ -63,6 +65,9 @@ def register(
     parent: str | None = None,
     project: str | None = "release-24",
     label: str | None = None,
+    host: str | None = None,
+    session_id: str | None = None,
+    agent_id: str | None = None,
 ) -> dict[str, object]:
     argv = ["org", "register", "--id", node_id, "--role", role]
     if parent is not None:
@@ -71,10 +76,23 @@ def register(
         argv.extend(("--project", project))
     if label is not None:
         argv.extend(("--label", label))
+    if host is not None:
+        argv.extend(("--host", host))
+    if session_id is not None:
+        argv.extend(("--session-id", session_id))
+    if agent_id is not None:
+        argv.extend(("--agent-id", agent_id))
     result = run_json(argv, cwd=cwd, state_dir=state_dir)
     node = result["node"]
     assert isinstance(node, dict)
     return node
+
+
+def documented_command(path: Path, marker: str) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    match = re.search(rf"<!-- {re.escape(marker)} -->\s*```sh\s*\n(.*?)\n```", text, re.DOTALL)
+    assert match is not None, f"missing runnable documentation block {marker!r} in {path.name}"
+    return shlex.split(match.group(1))
 
 
 def update(cwd: Path, state_dir: Path, node_id: str, *options: str) -> dict[str, object]:
@@ -148,6 +166,54 @@ def test_standalone_project_coordinator_keeps_direct_leaf_routing(tmp_path: Path
 
     assert worker["parent_node_id"] == "baton:standalone"
     assert worker["role"] == "leaf-worker"
+
+
+def test_documented_portfolio_delegation_registers_no_epic_coordinator_under_portfolio(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    seed_portfolio(tmp_path, state_dir)
+    command = documented_command(_ROOT / "docs" / "cli.md", "portfolio-direct-registration")
+
+    assert command[0] == "portula"
+    result = run_json(command[1:], cwd=tmp_path, state_dir=state_dir)
+    child = result["node"]
+
+    assert child["role"] == "project-coordinator"
+    assert child["parent_node_id"] == "baton:portfolio"
+    direct_children = [
+        node for node in run_json(["org", "tree"], cwd=tmp_path, state_dir=state_dir)["nodes"]
+        if node["parent_node_id"] == "baton:portfolio"
+    ]
+    assert [node["role"] for node in direct_children] == ["project-coordinator"]
+
+
+def test_portfolio_launch_instructions_require_a_resolved_plan() -> None:
+    skill = (_ROOT / "skills" / "portfolio-coordinator" / "SKILL.md").read_text(encoding="utf-8")
+    marker = "| Plan state | Portfolio action |"
+    assert marker in skill, "portfolio launch policy must state how each resolved-plan state is handled"
+    table = skill[skill.index(marker):].split("\n\n", 1)[0]
+    assert "| Resolved CLI | exact `invocation.argv` |" in table
+    assert "| Resolved native with `fallback.argv` | exact plan-provided `fallback.argv` |" in table
+    assert "| Resolved native without CLI fallback | native tool with exact `invocation.parameters` |" in table
+    assert "| Unavailable, refused, quota exhausted, or awaiting trust approval | stop and show the owner the error |" in table
+
+    reference = (_ROOT / "skills" / "portfolio-coordinator" / "references" / "project-charter-and-relay.md").read_text(
+        encoding="utf-8"
+    )
+    assert "| Resolved plan | Portfolio launch |" in reference
+    assert "| CLI plan | Use exact `invocation.argv`; in a managed session, pass it to the detached template. |" in reference
+    assert "| Native plan without a CLI fallback | Call the native tool with exact `invocation.parameters`. |" in reference
+
+    for path in (
+        _ROOT / "skills" / "portfolio-coordinator" / "SKILL.md",
+        _ROOT / "skills" / "portfolio-coordinator" / "references" / "project-charter-and-relay.md",
+        _ROOT / "docs" / "cli.md",
+    ):
+        text = path.read_text(encoding="utf-8").lower()
+        assert "without agroute it is the host's headless cli" not in text
+        assert "without agroute, the host's headless cli" not in text
+        assert re.search(r"\bdetach\s+(?:claude|codex|agy)\b", text) is None
 
 
 def test_diagram_checker_accepts_shipped_report_and_rejects_structural_errors(tmp_path: Path) -> None:

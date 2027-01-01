@@ -31,14 +31,16 @@ checks, tracker/DAG upkeep (the dependency graph between tickets), routing,
 Q&A relay, and org-chart hygiene. They must never do long or multi-turn work
 inline.
 
-**All long or multi-turn work MUST be delegated** to background child
-coordinators (`project-coordinator` / `epic-coordinator`) or dedicated
-`leaf-worker` / `reviewer` sessions. This includes multi-file research,
-architecture/design specifications, technical reports, implementation, bug
-fixes, and reviews. Child coordinators follow the same rule and delegate the
-execution. After dispatch, end the turn so coordination and communication stay
-available. If the host restricts nested delegation, return the self-contained
-brief to the parent for routed dispatch; do not absorb the work inline.
+**All long or multi-turn work MUST be delegated** by its owning coordinator.
+The portfolio launches only a `project-coordinator` for each distinct project.
+That project's coordinator applies the work-tree rule: it launches an
+`epic-coordinator` when required, or dispatches ticket `leaf-worker`s and
+`reviewer`s for work it owns. An epic coordinator follows the same rule within
+its epic. This includes multi-file research, architecture/design specifications,
+technical reports, implementation, bug fixes, and reviews. After dispatch, end
+the turn so coordination and communication stay available. If the host restricts
+nested delegation, return the self-contained brief to the owning parent for
+routed dispatch; do not absorb the work inline.
 
 ## Work-tree ownership invariant
 
@@ -172,27 +174,33 @@ never dispatches a leaf worker or reviewer:
    `price_request` and `needs_review` per those skills. If routing or quota is
    unavailable or trust approval is required, show the owner the error and stop.
    Never run `agr config trust` automatically or bypass the plan.
-3. Launch the resolved plan **in the background** in that repository.
-   Save the route, handle, launch checkout and project row’s `org_nodes` ID as
+3. Launch only the **resolved plan** in that repository. Use its exact invocation:
+
+   | Plan state | Portfolio action |
+   | --- | --- |
+   | Resolved CLI | exact `invocation.argv` |
+   | Resolved native with `fallback.argv` | exact plan-provided `fallback.argv` |
+   | Resolved native without CLI fallback | native tool with exact `invocation.parameters` |
+   | Unavailable, refused, quota exhausted, or awaiting trust approval | stop and show the owner the error |
+
+   Never create a host command when the plan has no CLI invocation or fallback.
+   Save the route, handle, launch checkout and project row's `org_nodes` ID as
    `<project_node_id>`.
-   - **Default in a managed session (`PORTULA_COORD_MANAGED=1`): a detached CLI
-     process,** so that it outlives this TUI and a `portula handoff`. It runs the
-     plan's `agr exec` (`invocation.argv`, or `fallback.argv` for a native plan;
-     without agroute, `claude -p`, `codex exec` or `agy -p`). Use the
-     [detached launch template](references/project-charter-and-relay.md): it gives
-     the process its own session, sets `PORTULA_ROLE`, `PORTULA_PARENT_NODE`,
-     `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes this pane's identity. The
-     child's `session-start` hook adds `<project_node_id>` (`<host>:<session_id>`)
-     under `baton:<name>`; confirm it in `portula org --json` and arm the watcher.
-   - **Fallback, outside a managed session or with no CLI route:** call
-     `spawn_agent`, `Agent`, `swarm` or `invoke_subagent` with the plan's exact
-     `invocation.parameters`. A native subagent **stops when this TUI exits**,
-     handoffs included: tell the owner. Native tools accept no shell `env`
-     map, so this launch sets no `PORTULA_*` variables on the native session. Put
-     `Role: project-coordinator`, `Project: <project>`,
-     `Project scope: <scope and tickets>`, `Repositories: <repo-dir>, …` and
-     the actual parent portfolio node ID from `portula org --json` in the brief,
-     and record the project node yourself.
+   - When the resolved plan provides CLI argv, a managed session may wrap that
+     exact argv with the [detached launch template](references/project-charter-and-relay.md).
+     The template gives the process its own session, sets `PORTULA_ROLE`,
+     `PORTULA_PARENT_NODE`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes
+     this pane's identity. The child's `session-start` hook adds
+     `<project_node_id>` (`<host>:<session_id>`) under `baton:<name>`; confirm it
+     in `portula org --json` and arm the watcher.
+   - For a resolved native plan, call `spawn_agent`, `Agent`, `swarm` or
+     `invoke_subagent` only with its exact `invocation.parameters`. A native
+     subagent **stops when this TUI exits**, handoffs included: tell the owner.
+     Native tools accept no shell `env` map, so this launch sets no `PORTULA_*`
+     variables on the native session. Put `Role: project-coordinator`,
+     `Project: <project>`, `Project scope: <scope and tickets>`,
+     `Repositories: <repo-dir>, …` and the actual parent portfolio node ID from
+     `portula org --json` in the brief, and record the project node yourself.
      - Codex hooks share the parent's `session_id`; register explicitly with
        `portula org register --role project-coordinator --id project:<project> --parent "<portfolio_node_id>" --host codex --project "<project>" --label "<project>: <goal>"`.
      - On Claude Code and Antigravity, run `portula org register` as
@@ -208,13 +216,9 @@ never dispatches a leaf worker or reviewer:
    - On Codex's shared server, also export `PORTULA_PARENT_SESSION_ID` and include
      the `codex queue` wakeup in the brief before planning (see the
      [wakeup recipe](references/project-charter-and-relay.md)).
-   - Only if the owner explicitly requests a dedicated tmux pane with independent
-     cross-host handoffs, use a child baton instead of background delegation via
-     `(cd <launch-repo-dir> && portula coord --name <project> --parent "${PORTULA_BATON_NAME:-portfolio}" --no-attach)`.
-     `portula coord --name <project>` strips the caller's `PORTULA_PROJECT`,
-     `PORTULA_PARENT_NODE`, and `PORTULA_LABEL`, so the baton starts unassigned;
-     to tag it before dispatch, run
-     `portula org update baton:<project> --project "<project>"`.
+   - An owner-requested dedicated child baton still needs a resolved plan for its
+     coordinator launch. Use only that plan's exact invocation; if it supplies no
+     CLI command or native parameters, stop and show the owner the routing error.
    - **The first session counts** for a detached coordinator: a helper that arrives
      before it is recorded in its place. Correct that with `portula org done` on the
      wrong row and `portula org register` for the right session (see the

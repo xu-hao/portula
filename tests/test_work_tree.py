@@ -30,12 +30,12 @@ class Scenario:
         self.kinds[name] = kind
         self.active.add(name)
 
-    def add(self, node, role, scope, parent):
+    def add(self, node, role, scope, parent, **identity):
         self.bindings[node] = scope
         project = scope
         while self.parents[project] is not None:
             project = self.parents[project]
-        register(self.folder, self.state, node, role, parent=parent, project=project)
+        register(self.folder, self.state, node, role, parent=parent, project=project, **identity)
 
     def dispatch(self, ticket, parent):
         self.add("W" + ticket, "leaf-worker", ticket, parent)
@@ -236,6 +236,44 @@ def test_controls(tmp_path, case, expected):
     elif case == "C8":
         s.move("WT2", "--parent", "PC")
     assert s.check()[0] == 1
+
+
+def test_c6_resume_keeps_epic_coordinator_identity(tmp_path):
+    s = Scenario(tmp_path)
+    flat(s)
+    expand(s)
+    s.remember()
+
+    s.move("EA", "--status", "waiting")
+    for worker in ("WA1", "WA2"):
+        s.move(worker, "--parent", "PC")
+    s.finish("EA")
+    s.add("EA2", "epic-coordinator", "A", "PC")
+    for worker in ("WA1", "WA2"):
+        s.move(worker, "--parent", "EA2")
+
+    code, out, err = s.check()
+    print("C6 coordinator identity", err.strip() or out.strip())
+    assert code == 1, (code, out, err)
+    assert "A: in-flight epic coordinator changed from EA to EA2" in err
+
+
+def test_c6_resume_keeps_claude_agent_identity_for_in_flight_worker(tmp_path):
+    s = Scenario(tmp_path)
+    s.unit("T", "ticket", "P")
+    s.add("WT", "leaf-worker", "T", "PC", host="claude", session_id="root", agent_id="worker-a")
+    s.add("RT", "reviewer", "T", "WT")
+    s.remember()
+
+    s.add("WT", "leaf-worker", "T", "PC", host="claude", session_id="root", agent_id="worker-b")
+    worker_events = [event for event in s.events()["events"] if event["node_id"] == "WT"]
+    assert {event["agent_id"] for event in worker_events} == {"worker-a", "worker-b"}
+    assert {event["session_id"] for event in worker_events} == {"root"}
+
+    code, out, err = s.check()
+    print("C6 worker identity", err.strip() or out.strip())
+    assert code == 1, (code, out, err)
+    assert "WT: lost in-flight leaf-worker" in err
 
 
 @pytest.mark.parametrize(("step", "expected", "owner"), [

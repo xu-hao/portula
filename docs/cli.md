@@ -107,31 +107,46 @@ it does not read tracker ancestry or decide when an epic coordinator is needed. 
 [the coordinator work-tree report](coordinator-work-tree.md) and
 [Project Charter and relay patterns](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
 
-Most owners need one baton, the global `portfolio`, and let that coordinator delegate
-project and epic coordinators as ordinary agent sessions. Start another baton only for a
-coordinator that needs its own tmux session and its own handoffs between hosts.
+Most owners need one baton, the global `portfolio`. The portfolio delegates each
+distinct project only to that project's `project-coordinator`. The owning
+`project-coordinator` applies the immediate-child rule and launches any required
+`epic-coordinator`; it dispatches ticket workers and reviewers for its own scope.
+The portfolio never launches an epic coordinator, leaf worker or reviewer. Start
+another baton only for a coordinator that needs its own tmux session and its own
+handoffs between hosts.
+
+The portfolio's direct registration uses the project-coordinator role:
+
+<!-- portfolio-direct-registration -->
+```sh
+portula org register --role project-coordinator --id project:release-24 --parent baton:portfolio --project release-24 --label "release-24: deliver the goal" --json
+```
 
 ### Project coordinators launched from the portfolio
 
 In a `portula coord` session (`PORTULA_COORD_MANAGED=1`), the `portfolio-coordinator` skill
-launches each `project-coordinator` as a detached background CLI process by default: the
-planned `agr exec`, or the host's headless CLI without agroute. It gets its own session and
-process group, so it keeps running when the coordinator TUI exits or the baton moves to
-another host. On Windows, a host that is still there after the grace window is ended together
-with every live process below it; the detached process then survives only if the process that
-started it has already ended. When the host leaves by itself, the loop ends nothing below it
-(see [the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
+launches a project coordinator only from a resolved plan. For a CLI plan it uses the exact
+`invocation.argv`; for a native plan it uses the exact `fallback.argv` only when the plan
+supplies one. A resolved native plan without a CLI fallback uses its exact
+`invocation.parameters`. A host CLI with no plan is not a route. A detached CLI process gets
+its own session and process group, so it keeps running when the coordinator TUI exits or
+the baton moves to another host. On Windows, a host that is still there after the grace
+window is ended together with every live process below it; the detached process then
+survives only if the process that started it has already ended. When the host leaves by
+itself, the loop ends nothing below it (see
+[the baton protocol](baton-protocol.md#limits)). The launch sets `PORTULA_ROLE=project-coordinator`,
 `PORTULA_PARENT_NODE=baton:<name>`, `PORTULA_PROJECT`, `PORTULA_LABEL` and a fresh
 `PORTULA_PROJECT_LAUNCH_ID`, and removes the
 pane's `PORTULA_COORD_MANAGED`, `PORTULA_BATON_*`, `PORTULA_HOST` and `PORTULA_SESSION_ID`
 along with the hosts' conversation IDs, so the process does not pose as the portfolio's
 session.
 
-The detached launch needs Linux with util-linux `setsid` and `flock`. Without them (as on
-macOS or Windows), outside a managed session, or with no CLI route, the skill falls back to a
-native subagent, which stops with the TUI. For a native Claude project, the
-portfolio registers the project using the root session ID and returned agent ID.
-For Antigravity it uses the child's conversation ID. Verify the role, live parent,
+The detached launch needs Linux with util-linux `setsid` and `flock`. If those are
+unavailable, use a native launch only when the resolved plan supplies exact native
+parameters; otherwise stop and show the owner the routing error. A native subagent
+stops with the TUI. For a native Claude project, the portfolio registers the project
+using the root session ID and returned agent ID. For Antigravity it uses the child's
+conversation ID. Verify the role, live parent,
 project slug and host identity in `portula org --project PROJECT --json` before
 dispatch. See the [native registration examples](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md#native-subagent-fallback).
 

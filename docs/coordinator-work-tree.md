@@ -153,7 +153,9 @@ Worked example 6 (closing): S completes, so ES is closed and the count goes from
 - C3 B completes while A is active: the count returns to 0, and A's workers are re-parented without relaunch.
 - C4 B grows into a second real epic: 2 epic coordinators, one per epic.
 - C5 Standalone tickets only: 0 epic coordinators whatever their number.
-- C6 Resume, replay or wait: the same owners, the same worker identities, no duplicate coordinator.
+- C6 Resume, replay or wait: the same required coordinator identities and the
+  same recorded host/session/agent identities for in-flight workers and reviewers;
+  no duplicate coordinator.
 - C7 Quota blocks a move: the pending transfer stays visible, and no second dispatch is made.
 - C8 Distinct project in the same repository: routed through the portfolio; this project's owners do not change.
 - N1 to N5: the nested steps above, with the counts in the table.
@@ -221,15 +223,23 @@ sessions yet. For a handoff, save the tracker parent map, org-to-tracker binding
 `head_seq` before the move. Supply them as `previous_parents`, `previous_bindings` and `checkpoint`
 alongside the current tracker. At N2, the checker compares the pre-move WS1,
 WS2 and WS3 identities with the final rows and checks for replacement forks
-during the move. A transfer blocked by quota keeps the original worker under
-its live coordinator. Its row label records `transfer pending to S (quota exhausted)`,
+during the move. For every currently dedicated epic with a live coordinator at
+the checkpoint, it also requires that same coordinator row to remain live and
+compares any recorded host, session ID and agent ID. In-flight workers and
+reviewers keep their fiber ID, role and recorded host, session ID and agent ID;
+Claude's agent ID distinguishes subagents sharing one root session. A transfer
+blocked by quota keeps the original worker under its live coordinator. Its row
+label records `transfer pending to S (quota exhausted)`,
 where S is the destination tracker scope. Use `(routing unavailable)` for a route
 failure. The verdict lists each pending worker and destination.
 
 The checker trusts the supplied tracker identities, bindings and checkpoint. A
-missing historical snapshot limits what it can establish about earlier ancestry
-and dispatch. It checks the exported state at the chosen boundary. It cannot
-certify a tracker's accuracy, inspect a running host or launch a replacement.
+missing historical snapshot or missing host-specific field limits what it can
+establish about earlier ancestry and dispatch; it cannot reconstruct an absent
+agent ID. It checks the exported state at the chosen boundary. It cannot certify
+a tracker's accuracy, inspect a running host or launch a replacement. A scope
+that no longer requires an epic coordinator can still short-circuit to its parent
+coordinator.
 A tracker outage, unavailable route or exhausted quota requires the coordinator
 to stop and show the owner the error.
 
@@ -243,5 +253,6 @@ with the N2 snapshots. The ten rows are checked against their corresponding
 exports in the test suite.
 
 Windows native and suite jobs passed on Python 3.11 and 3.15 with Zellij 0.46.2
-at the reviewed revision. macOS was not run. Coverage excludes visual browser
-rendering of the Mermaid diagrams and real host or live quota sessions on all platforms, including Windows.
+at the reviewed revision. The new identity-continuity regressions were not run on
+Windows or macOS. Coverage excludes visual browser rendering of the Mermaid
+diagrams and real host or live quota sessions on all platforms, including Windows.

@@ -9,10 +9,13 @@
   waiting portfolio, including custom IDs. The native launch workflow registers
   the Claude or Antigravity project by host identity and verifies its row before dispatch.
   Replace the old proportional epic rule with immediate-child ownership that preserves
-  tracker ancestry and in-flight worker identities; add the work-tree report and CLI
-  checks for the nested counts and counterexamples. `portula org check-ownership`
-  compares tracker ancestry with an org event export and identifies incorrect
-  dispatch, changed ancestry and lost or relaunched work during a handoff (#132).
+  tracker ancestry and in-flight coordinator and worker identities; add the work-tree
+  report and CLI checks for the nested counts and counterexamples.
+  `portula org check-ownership` compares tracker ancestry with an org event export and identifies
+  incorrect dispatch, changed ancestry, coordinator substitution, host/session/agent
+  identity changes, and lost or relaunched work during a handoff. The portfolio docs
+  now scope launches by role and require the resolved route plan. Not run on Windows
+  (#132).
 
 - Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
   when that is worth more) instead of portula's own percentages. The active host is left when

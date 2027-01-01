@@ -129,9 +129,38 @@ def live_assignments(rows, bindings, active, kinds, portfolio):
     return by_role
 
 
-def check_continuity(before, changes, bindings, active, kinds):
+def recorded_identity_changed(original, event):
+    # A field can be absent when the row was first recorded. Preserve every
+    # host-specific value that the checkpoint actually knew, including Claude's
+    # agent ID when several subagents share one root session.
+    return any(
+        original.get(field) is not None and event.get(field) != original.get(field)
+        for field in ("host", "session_id", "agent_id")
+    )
+
+
+def check_continuity(before, changes, rows, bindings, active, kinds, dedicated):
     # A handoff concerns sessions already in flight at its checkpoint. A new ticket
     # may acquire its first worker afterwards, including when an old ticket becomes an epic.
+    before_epics = {
+        bindings[node]: node for node, event in before.items()
+        if bindings.get(node) in dedicated and live(event) and event["to_role"] == "epic-coordinator"
+    }
+    final_epics = {
+        bindings[node]: node for node, event in rows.items()
+        if bindings.get(node) in dedicated and live(event) and event["to_role"] == "epic-coordinator"
+    }
+    for scope, original_node in before_epics.items():
+        final_node = final_epics.get(scope)
+        if final_node != original_node:
+            if final_node is None:
+                raise PortulaError(f"{scope}: lost in-flight epic coordinator {original_node}")
+            raise PortulaError(
+                f"{scope}: in-flight epic coordinator changed from {original_node} to {final_node}"
+            )
+        if recorded_identity_changed(before[original_node], rows[original_node]):
+            raise PortulaError(f"{scope}: lost in-flight epic coordinator {original_node}")
+
     protected = {
         node: event for node, event in before.items()
         if bindings.get(node) in active and kinds[bindings[node]] == "ticket"
@@ -151,7 +180,7 @@ def check_continuity(before, changes, bindings, active, kinds):
         original = protected[node]
         role = original["to_role"]
         if (not live(event) or event["fiber_id"] != original["fiber_id"] or event["to_role"] != role
-                or (original.get("session_id") and event.get("session_id") != original["session_id"])):
+                or recorded_identity_changed(original, event)):
             raise PortulaError(f"{node}: lost in-flight {role}")
 
 
@@ -182,7 +211,7 @@ def check_ownership(tracker_path: Path, events_path: Path) -> dict:
         if not live(before.get(epics[unit], {})):
             raise PortulaError(f"{unit}: redundant epic coordinator {epics[unit]}")
 
-    check_continuity(before, changes, bindings, active, kinds)
+    check_continuity(before, changes, rows, bindings, active, kinds, dedicated)
     owners, target_scope, pending = {}, {}, {}
     for unit in order:
         parent = parents[unit]
