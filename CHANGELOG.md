@@ -65,8 +65,9 @@
   `96c4092586c101d3a25fac6264a3f61894ceb7ac` (exit 1, empty stdout and a single
   `portula: ` stderr line). Unexpected failures were 0/384. The probe saves the
   before/after event exports for every attempt. `pytest-probability` remains
-  test and development only. The trial suites were run on Linux and not on
-  Windows or macOS (#133).
+  test and development only. The reported paired before/after verification was
+  run on Linux; the Windows workflow also collects the default-source checker
+  matrix in its ordinary suite. No macOS verification is reported (#133).
 
 - Require portfolio work to pass through its project coordinator, and reject every
   other role under an active or waiting portfolio on registration, re-parenting or
