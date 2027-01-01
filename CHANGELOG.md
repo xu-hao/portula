@@ -358,6 +358,22 @@
   command echoes keep the logical host name on every platform. The gate was
   tested on Linux only and has not been run on macOS or Windows (#97).
 
+- A session that only inherited a detached coordinator's launch values is no longer recorded as a
+  second coordinator of the project (#98). The first session counts: the rule holds for sessions
+  that arrive after the coordinator, so a helper that arrives first is recorded in its place until
+  `portula org done` closes it and `portula org register` adds the right session. A coordinator
+  added by `org register` counts as the first. After correction, its resume hook takes over
+  the closed helper's launch claim and returns the coordinator role. A resume by an earlier
+  generation cannot replace a later generation's held legacy claim, and a displaced helper's
+  resume gets no role context or role export. A matching correction also works when the intended
+  coordinator already has a known session row. Explicitly parented project-coordinator children
+  keep ordinary resume behavior even when they share inherited launch values. A displaced
+  Antigravity helper receives no role at SessionStart or PreInvocation and writes no injection
+  state. The claim remains held until its owner is explicitly closed again; `portula org done` is
+  the normal release, after which a successor can register with the same legacy values.
+  Workers that set their own values still register. See
+  [detached coordinators](https://github.com/xu-hao/portula/blob/main/docs/detached-coordinators.md#the-first-session-counts).
+
 - `portula hook session-start` now walks `/proc/<pid>/stat` parent PIDs via
   `ancestor_pids()` strictly above the current host CLI process (unwrapping any hook
   wrapper shell so same-process `/clear` or `/new` conversations are never mistaken for

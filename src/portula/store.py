@@ -161,6 +161,13 @@ CREATE INDEX IF NOT EXISTS idx_org_nodes_project
 CREATE INDEX IF NOT EXISTS idx_org_nodes_fiber_id
     ON org_nodes (fiber_id);
 
+CREATE TABLE IF NOT EXISTS project_coordinator_launches (
+    launch_key TEXT PRIMARY KEY,
+    launch_id TEXT,
+    node_id TEXT NOT NULL,
+    held INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS org_outcomes (
     node_id     TEXT PRIMARY KEY,
     outcome     TEXT NOT NULL CHECK (outcome IN ('completed', 'stopped', 'paused', 'handed-over')),
@@ -319,6 +326,139 @@ class BatonSnapshot:
             if row["host"] == host and row["session_id"] == session_id:
                 return row
         return None
+
+
+@dataclass(frozen=True)
+class ProjectCoordinatorLaunch:
+    """The assignment passed to one detached launch, including its ID when available."""
+
+    parent_node_id: str
+    project: str
+    label: str
+    launch_id: str | None
+    ancestors: tuple[int, ...] = ()
+    """PIDs strictly above the host process that runs the hook."""
+
+    @property
+    def key(self) -> str:
+        return json.dumps([self.launch_id, self.parent_node_id, self.project, self.label])
+
+
+def _is_running(row: sqlite3.Row | None) -> bool:
+    return row is not None and row["status"] not in TERMINAL_ORG_STATUSES
+
+
+def _coordinator_row(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str
+) -> str | None:
+    """A recorded coordinator of this assignment that keeps a new session from being one.
+
+    It was added by ``org register``, or, without a launch ID, by any session. It counts while it
+    is running, and afterwards for the processes below it.
+    """
+    rows = conn.execute(
+        """
+        SELECT node_id, status, pid FROM org_nodes
+        WHERE project = ? AND parent_node_id = ? AND role = 'project-coordinator'
+            AND agent_id IS NULL AND node_id != ?
+            AND (source = 'cli' OR (? AND session_id IS NOT NULL))
+            AND (label = ? OR (label IS NULL AND source = 'cli') OR EXISTS (
+                SELECT 1 FROM ledger_events
+                WHERE ledger_events.node_id = org_nodes.node_id AND ledger_events.label = ?
+            ))
+        ORDER BY created_at, node_id
+        """,
+        (
+            launch.project, launch.parent_node_id, node_id, launch.launch_id is None,
+            launch.label, launch.label,
+        ),
+    )
+    for row in rows:
+        if _is_running(row) or row["pid"] in launch.ancestors:
+            return str(row["node_id"])
+    return None
+
+
+def _set_launch_claim(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str, *, held: bool = False
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO project_coordinator_launches (launch_key, launch_id, node_id, held) "
+        "VALUES (?, ?, ?, ?)",
+        (launch.key, launch.launch_id, node_id, held),
+    )
+
+
+def _ordinary_project_launch_delegation(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch
+) -> bool:
+    """Whether the launch values describe an explicit assignment below a tracked coordinator."""
+    if launch.parent_node_id.startswith("baton:"):
+        return False
+    parent = conn.execute(
+        "SELECT role FROM org_nodes WHERE node_id = ?", (launch.parent_node_id,)
+    ).fetchone()
+    return parent is not None and parent["role"] != "portfolio-coordinator"
+
+
+def _claim_project_launch_in_tx(
+    conn: sqlite3.Connection, launch: ProjectCoordinatorLaunch, node_id: str, *, is_coordinator: bool = True
+) -> bool:
+    """Whether *node_id* may be recorded: the first session with a launch's values counts."""
+    # No launch puts a coordinator below a worker or another project's coordinator: the caller
+    # named this parent itself, so this is an ordinary delegation.
+    if _ordinary_project_launch_delegation(conn, launch):
+        return True
+    claimed = conn.execute(
+        "SELECT node_id, held FROM project_coordinator_launches WHERE launch_key = ?", (launch.key,)
+    ).fetchone()
+    if claimed is not None:
+        if claimed["node_id"] == node_id:
+            return True
+        owner = conn.execute(
+            "SELECT status, pid FROM org_nodes WHERE node_id = ?", (claimed["node_id"],)
+        ).fetchone()
+        # Closing a helper and explicitly registering the correct conversation transfers its
+        # launch ID when that conversation starts. Match the recorded assignment and session.
+        if (
+            launch.launch_id is not None
+            and is_coordinator
+            and owner is not None
+            and not _is_running(owner)
+            and conn.execute(
+                """
+                SELECT 1 FROM org_nodes
+                WHERE node_id = ? AND source = 'cli' AND role = 'project-coordinator'
+                    AND status IN ('active', 'waiting') AND agent_id IS NULL
+                    AND node_id = host || ':' || session_id
+                    AND parent_node_id = ? AND project = ? AND label = ?
+                """,
+                (node_id, launch.parent_node_id, launch.project, launch.label),
+            ).fetchone() is not None
+        ):
+            _set_launch_claim(conn, launch, node_id)
+            return True
+        # A UUID claim otherwise stays with its owner. A successor can reuse legacy values
+        # once the coordinator is finished and has released any hold from a resume.
+        if (
+            launch.launch_id is not None
+            or claimed["held"]
+            or _is_running(owner)
+            or (owner is not None and owner["pid"] in launch.ancestors)
+        ):
+            return False
+    elif launch.launch_id is not None and conn.execute(
+        "SELECT 1 FROM project_coordinator_launches WHERE launch_id = ?", (launch.launch_id,)
+    ).fetchone():
+        return True  # Same launch, different values: the caller changed them itself.
+
+    previous = _coordinator_row(conn, launch, node_id)
+    if previous is not None:
+        _set_launch_claim(conn, launch, previous)
+        return False
+    if is_coordinator:  # Process lineage may have classified this session as a worker.
+        _set_launch_claim(conn, launch, node_id)
+    return True
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -2138,6 +2278,21 @@ class BatonStore:
                 timestamp=timestamp,
             )
 
+    def claim_resumed_project_launch(self, launch: ProjectCoordinatorLaunch, *, node_id: str) -> bool:
+        """Bind the launch values of a resumed coordinator without altering its org row.
+
+        A finished coordinator that resumes holds legacy values until explicitly closed again.
+        Return whether this conversation owns the claim after the transaction.
+        """
+        with self.write_transaction() as conn:
+            if _ordinary_project_launch_delegation(conn, launch):
+                return True
+            row = conn.execute("SELECT status FROM org_nodes WHERE node_id = ?", (node_id,)).fetchone()
+            if not _claim_project_launch_in_tx(conn, launch, node_id):
+                return False
+            _set_launch_claim(conn, launch, node_id, held=row is not None and not _is_running(row))
+            return True
+
     def register_delegated_session(
         self,
         *,
@@ -2166,9 +2321,10 @@ class BatonStore:
         actor_host: str | None = None,
         actor_session_id: str | None = None,
         launch_origin: str | None = None,
+        project_launch: ProjectCoordinatorLaunch | None = None,
         now: str | None = None,
-    ) -> tuple[dict[str, object], dict[str, object]]:
-        """Atomically record a delegated session and its ``org_nodes`` row in one transaction."""
+    ) -> tuple[dict[str, object], dict[str, object]] | None:
+        """Record the session and org row together, unless another session claimed the launch."""
         if clear_label and label is not None:
             raise PortulaError("org: cannot combine label and clear_label")
         norm_host = normalize_host(host)
@@ -2195,6 +2351,10 @@ class BatonStore:
         timestamp = utc_now(now)
 
         with self.write_transaction() as conn:
+            if project_launch is not None and not _claim_project_launch_in_tx(
+                conn, project_launch, norm_id, is_coordinator=norm_role == "project-coordinator"
+            ):
+                return None
             session = self._register_session_in_tx(
                 conn,
                 host=norm_host,
@@ -4139,6 +4299,11 @@ class BatonStore:
                     )
                     updated_ids.append(cid)
 
+            conn.executemany(
+                "UPDATE project_coordinator_launches SET held = 0 "
+                "WHERE node_id = ? AND launch_id IS NULL AND held = 1",
+                ((finished_id,) for finished_id in updated_ids),
+            )
             return _written_org_node(conn, root_row), updated_ids
 
     def list_ledger_events(
