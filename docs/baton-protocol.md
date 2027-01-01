@@ -310,7 +310,7 @@ it off itself, and without ever recording a second holder.
 | Term | Plain meaning | Number to show |
 | --- | --- | --- |
 | Hard exhaustion | The host can do nothing now: a `session_5h` or `weekly_7d` window at 100% that has not reset, or `rate_limited` | 99% used is not exhaustion |
-| Eligible target | Another host that is enabled, not refused, and has at least `min_target_headroom_pct` left | 25: a host at 75% used qualifies, one at 76% does not |
+| Eligible target | Another host that agroute allows: enabled, not refused, and under its [host limit](quota-exhaustion.md#leaving-early-agroutes-host-limit). Without agroute's limits, one with at least `min_target_headroom_pct` left | Host limit 90: 89.9% used qualifies, 90% does not. Without limits, 75% used qualifies, 76% does not |
 | Check interval | How long the supervisor waits after one look at the quota before the next, `quota_check_seconds` | 60 s |
 | Minimum interval | How long after one failover of a baton the next may happen, `failover_min_interval_seconds` | 1800 s |
 | Trigger | The word in the handoff log that says why a baton moved | `quota-exhausted`, next to `manual` and `low-credit` |
@@ -325,12 +325,12 @@ simplest rule is "holder at 100%, so move the baton to Codex". Each of the follo
 conditions is there because that rule goes wrong without it.
 
 1. **Only hard exhaustion.** At 99% used the holder has 1% left and can still run
-   `portula handoff --auto`, which acts at 10% left and writes its notes to the tickets
+   `portula handoff --auto`, which acts at agroute's host limit and writes its notes to the tickets
    first. Moving the baton from outside at 99% would throw those notes away. Unknown usage
    is not exhaustion either: a host that reports nothing would otherwise be ended on no
    evidence.
-2. **A target with room.** Codex must be an eligible target. Without
-   `min_target_headroom_pct` a target at 99% used would qualify, and the baton would move
+2. **A target with room.** Codex must be an eligible target. Without a limit
+   a target at 99% used would qualify, and the baton would move
    to a host that stops within minutes. The targets are tried in `host_priority` order,
    and one whose program is not on `PATH`, or is only a batch file on Windows, is passed
    over, because a successor that cannot start would close the pane.
@@ -373,7 +373,8 @@ conditions is there because that rule goes wrong without it.
    readings of every host's usage, which the next refresh needs in order to date a
    reset, and no decision is taken from them without a snapshot read for the new holder.
 
-The supervisor's decision, for a baton held by Antigravity (`agy`). A percentage is the
+The supervisor's decision, for a baton held by Antigravity (`agy`) and a snapshot without
+agroute's limits, so that the targets need 25% left. A percentage is the
 used share of the host's fullest window, and "—" in the last column but one means that
 no node waits and no failover has happened yet:
 
@@ -397,6 +398,44 @@ The order of the checks is the order of the list: not exhausted, a waiting node,
 target, the minimum interval. Only `failover` changes the store. The other three results
 are shown in the status bar until the holder is no longer exhausted, and each is said
 once in the pane's log for each time that a host holds the baton.
+
+With agroute's limits, `no-target` is a wait: the status bar then says
+`agy out of quota: waiting for claude (resets 2026-12-16T10:00:00Z)` instead of
+`no host can take over`.
+
+### A requested handoff that waits
+
+A host at agroute's host limit still works, so the supervisor does not end it on its own: the
+coordinator would lose its turn and its notes. `handoff --check` is read-only. After it reports
+that no host is allowed, or that cooldown blocks a handoff under agroute's host-limit rule,
+the coordinator writes current ticket state and runs `portula handoff --auto --prompt-file ...`
+to register a request. The request is kept in the
+state folder, with its prompt, reason, active window reset time, baton, host and generation.
+At each check the supervisor does the first of these that applies:
+
+| Situation | What happens |
+| --- | --- |
+| The holder is under its limit again, or the saved active window has reset | The request is dropped |
+| No request, or no host allowed | The baton stays; the status bar says what portula waits for, or which host can take over |
+| An org node under the baton is `waiting` | The handoff is paused, and the status bar names the node |
+| Less than `cooldown_seconds` (1800) since the last handoff | The handoff waits for that; a holder at 100% does not |
+| Otherwise | The baton moves with trigger `low-credit` and the coordinator's own prompt |
+
+For example, Codex is at 95% with a host limit of 90%, Claude and Antigravity are at 99%, and
+Claude's week resets at 10:00. The request is made at 08:00. The checks from 08:00 to 10:00
+change nothing. At the first check after 10:00 that shows Claude's new window, the baton moves
+to Claude, and Codex gets the normal grace window. A handoff, a release or a new baton in
+between makes the request void, because it holds for one generation only.
+
+A later `--auto` replaces the prompt even if an eligible host became available during cooldown;
+the pane still waits until cooldown ends. If the active host becomes exhausted and the saved
+request has no prompt, the supervisor uses the normal quota failover and its recovery prompt.
+When agroute reports no reset time for the active limit, the request cannot expire by time
+alone.
+
+The cost: the coordinator may be in the middle of a turn when the handoff comes. It is told to
+keep its tickets current while a request waits, and to mark a node `waiting` during work that
+must not be cut off.
 
 ### How long the baton stays on an exhausted host
 
@@ -527,6 +566,7 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | A host gets the baton back, still exhausted and still without a target | The reason is shown in the status bar and said in the log again: both belong to one holding of the baton. |
 | **Must not act:** no `agr` and no `quota_cmd`, `quota_cmd = []`, or a quota command that fails | The check is skipped, which is said once. The session runs as if the check did not exist, and the next check tries again. |
 | **Must not act:** the holder is not in the snapshot, or its usage is unknown | Unknown is never exhaustion. |
+| **Must not act:** the holder is past agroute's host limit but not exhausted, and nobody asked for a handoff | The status bar says which host can take over, or what portula waits for. The coordinator hands off at its next turn boundary. |
 | **Must not act:** `portula attach --no-loop` | A single attachment has no successor, so its quota is not even asked. |
 
 ## Limits
@@ -551,6 +591,8 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | The successor has quota | A successor that is exhausted too keeps the baton until the minimum interval is over. | `failover_min_interval_seconds`, 0 to 86400. `0` removes the wait and with it the bound on back-and-forth moves. |
 | A refresh ends before the next holder needs one | A refresh that is still running when the baton changes hands is finished first and then dropped, which delays the first check of the new holder by up to one refresh. | 124 seconds with the default timeouts: 254.5 seconds in all, against 190. |
 | The quota command ends | A refresh still running when the pane closes is not ended by portula. The pane does not wait for it. | The snapshot command and the probe have their own timeouts while the loop runs: 124 seconds for one refresh. |
+| Somebody looks again for a waiting request | Only a running pane does. A closed pane, or `--no-loop`, leaves the request where it is. | `portula attach` starts the pane, which finds the request. |
+| The coordinator keeps its tickets current while a request waits | The prompt was written when the request was made and may be days old. | A new `portula handoff --auto` replaces it. Nothing else does. |
 | Somebody reads the log | What the supervisor has to say is held back while a host owns the screen and written when that host has left. If the pane closes then, the lines go with it. | The reasons for a pause are in the status bar while they last, and a failover with its reason is in the handoff log and the ledger. |
 
 The protocol limits who is *recorded* as holder. Inside the pane the supervisor ends an old

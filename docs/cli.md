@@ -233,6 +233,8 @@ place of the user's file is refused.
 # disable; relative paths resolve from the configuration file's directory).
 # quota_cmd = ["agr", "usage", "show", "--json"]
 host_priority = ["agy", "claude", "codex"]
+# Used only when the quota command does not report agroute's limits. Otherwise set
+# max_session_used_pct, max_weekly_used_pct and host_reserve_pct in agroute.
 low_headroom_pct = 10.0
 min_target_headroom_pct = 25.0
 cooldown_seconds = 1800
@@ -894,13 +896,16 @@ whose program is on the pane's `PATH` (on Windows as a native `.exe`), the loop:
 
 The loop does **not** fail over:
 
-- a host that is only low (any headroom above 0%) or whose usage is unknown. Leaving
-  early stays the job of `portula handoff --auto`;
+- a host that is only low (no window at 100%) or whose usage is unknown. Leaving
+  early stays the job of `portula handoff --auto`. When that found no host under its host
+  limit, the loop makes the requested handoff later (see
+  [waiting for a host](#waiting-for-a-host));
 - while an org node under the baton is in `waiting` status (a pending owner approval).
   The status bar says `<host> out of quota: failover paused, <node> is waiting` until
   the node leaves that status, for example with `portula org update NODE --status active`;
 - without an eligible target. The baton stays, the status bar says
-  `<host> out of quota: no host can take over`, and every later check asks again;
+  `<host> out of quota: no host can take over`, or with agroute's limits
+  `<host> out of quota: waiting for <other> (resets <time>)`, and every later check asks again;
 - when a handoff or release reached the store first. The loop's write is refused with a
   generation conflict, and it follows the baton as after any handoff;
 - within `failover_min_interval_seconds` (default 1800) of the last `quota-exhausted`
@@ -1118,19 +1123,69 @@ current folder. On Windows, a batch quota command always uses the private scratc
 directory described under [hosts on Windows](#hosts-on-windows). Use absolute
 paths for project files because relative paths resolve inside that empty directory.
 
-- The active host is low-credit when `eligible_as_host_native` is `false` or
-  `effective_headroom_pct <= low_headroom_pct`, where `effective_headroom_pct`
-  is `min(100 - used_pct)` across non-null `session_5h` and `weekly_7d` windows.
-- Another host (`!= active_host`) is an eligible target when it is not refused as a
-  batch file (see [hosts on Windows](#hosts-on-windows)), `enabled` is `true`,
-  `rate_limited` is `false`, `cooldown_until` is `null`,
-  `eligible_as_host_native` is `true`, and
-  `effective_headroom_pct >= min_target_headroom_pct`, ranked by highest
-  headroom then `host_priority`.
-- `--auto` enforces `cooldown_seconds` against `last_handoff_at` (`--force`
-  bypasses cooldown and hysteresis). When no target meets hysteresis, `--auto`
-  returns a structured `no_eligible_target` result without releasing the active
-  baton.
+- **agroute's host limit decides** when the snapshot has agroute's `quota_limits`. The host
+  limit is the cutoff minus the host reserve, for example 95% - 5% = 90% used, or less when
+  agroute's dollar reserve is worth more. `effective_headroom_pct` is the smallest
+  "host limit minus used" over the reported windows: at 84% used it is 6.
+  - The active host is low-credit exactly when `eligible_as_host_native` is `false`.
+  - Another host is an eligible target exactly when agroute allows it: `enabled` is `true`,
+    `rate_limited` is `false`, `cooldown_until` is `null`, and `eligible_as_host_native` is
+    `true`. With a limit of 90%, 89.9% used is accepted and 90% is not. `--force` does not
+    change this.
+  - A host limit of 100% leaves no reserve; `handoff --check` prints a `note:` line about it.
+- **portula's percentages decide** when the snapshot has no such limits (an older agroute, or
+  another `quota_cmd`). `effective_headroom_pct` is then `min(100 - used_pct)`; the active host
+  is also low-credit at `effective_headroom_pct <= low_headroom_pct`, and a target also needs
+  `effective_headroom_pct >= min_target_headroom_pct`, which `--force` waives.
+- Under either rule targets are ranked by highest headroom, then `host_priority`, and a host
+  that is only a batch file (see [hosts on Windows](#hosts-on-windows)) is never one. The
+  first host of a new baton is chosen by the same rule.
+- The output names the rule: `rule` in JSON (`agroute_host_limit` or `portula_percentages`,
+  also for each host) and a `rule:` line in text. If the configuration sets
+  `low_headroom_pct` or `min_target_headroom_pct` while agroute's limits decide, `notices`
+  and a `note:` line say that they are not used and what to set in agroute instead. The text
+  compares headroom with `low_headroom_pct` only when `portula_percentages` decides; with
+  agroute's limits, headroom is explained against the host limit.
+- `--auto` enforces `cooldown_seconds` against `last_handoff_at`, which `--force` bypasses.
+  When there is no eligible target, `--auto` returns a structured `no_eligible_target` result
+  without releasing the active baton.
+
+[Leaving early](quota-exhaustion.md#leaving-early-agroutes-host-limit) derives the rule, with
+worked numbers and the cases where it must not trigger.
+
+#### Waiting for a host
+
+With agroute's limits, `no_eligible_target` means that portula waits. `waiting` in the JSON
+result, a `waiting:` line, and the status bar name the hosts whose quota comes back, the first
+one first, and when, if agroute reports the time (`next_reset_at`). A model-tier refusal is
+included, and its reset time is shown when agroute reports it:
+
+```text
+waiting: agroute allows neither codex nor another host now; portula keeps the baton on codex, waiting for claude (resets 2026-12-16T10:00:00Z)
+```
+
+`handoff --check` is read-only; it does not keep a request. When `waiting` is set and
+`handoff_requested` is `false`, run `handoff --auto --prompt-file PATH --reason TEXT` to
+register one. It keeps the prompt and reason in `handoff-request-<hash>.json` in the state
+folder (`handoff_requested` is then `true`, there and in `--check`). If agroute refuses the
+active host and `--auto` cannot hand off because the cooldown is active, it also keeps or
+replaces the request and reports `handoff_requested: true`.
+
+The request is bound to the active baton generation and the reset time of the limiting active
+window. It is dropped when that reset passes, when the active host becomes allowed again, or
+by any handoff, release or new baton. A current request with `"reset_at": null` stays loadable
+and cannot expire by time alone, while portula drops a legacy request missing the `reset_at`
+key on first read after upgrade because its age is unknown.
+
+A running pane loop checks again every `quota_check_seconds` and makes the handoff, with
+trigger `low-credit`, as soon as agroute allows a host, the cooldown has passed and no org
+node under the baton is `waiting`. A closed pane looks again after
+`portula attach`; an attachment started with `--no-loop` does not. `--pre-create` and
+`--resume-session-id` are not kept. If the active host becomes hard-exhausted while a pending
+request has no prompt, the pane uses the normal failover path and sends its recovery prompt.
+
+A later `--auto` replaces the request. It is dropped when the active host is under its limit
+again, and by any handoff, release or new baton. To cancel it, delete the file.
 
 #### Live refresh and hard exhaustion
 
@@ -1161,7 +1216,7 @@ rules, with worked cases and limits.
   `weekly_7d` window is at 100% used and has not reset, or when it is `rate_limited`. Unknown
   usage and low but nonzero headroom are not exhaustion. An eligible target passes the
   availability rules above (the batch-file rule only when the caller gives the refused hosts
-  as `unstartable`), has known headroom above 0% and at least
+  as `unstartable`), without agroute's limits also has known headroom above 0% and at least
   `min_target_headroom_pct`, and is ordered by `host_priority` (not by headroom). It does not
   apply `cooldown_seconds`.
 
