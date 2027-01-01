@@ -102,6 +102,13 @@ it, and its latest ledger events.
   first: read the owning tickets and check every listed node before you start,
   repeat, or stop anything.
 
+For an enrolled Linux project, run `portula recover arm`, `portula recover scan`
+and `portula recover status` before waiting or dispatching. Reconcile even stale
+active rows against current tracker ownership, retained jobs and checkpoints.
+Use the [detached handback procedure](../portfolio-coordinator/references/project-charter-and-relay.md#record-and-recover).
+Preserve any unresolved delivery claim across host changes. Arm
+`portula recover wait` as the portfolio's background task.
+
 ## Portable handoff surfaces
 
 The successor may be another vendor's program, so it must be able to read and use

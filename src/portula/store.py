@@ -2298,6 +2298,17 @@ class BatonStore:
                 timestamp=timestamp,
             )
 
+    def owns_project_launch(self, *, launch_id: str, node_id: str) -> bool:
+        """Read the original detached session claim without claiming a new conversation."""
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return False
+            rows = conn.execute(
+                "SELECT node_id FROM project_coordinator_launches WHERE launch_id = ?",
+                (launch_id,),
+            ).fetchall()
+            return len(rows) == 1 and rows[0]["node_id"] == node_id
+
     def claim_resumed_project_launch(self, launch: ProjectCoordinatorLaunch, *, node_id: str) -> bool:
         """Bind the launch values of a resumed coordinator without altering its org row.
 

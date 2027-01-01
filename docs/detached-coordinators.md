@@ -6,8 +6,8 @@ handoff message must contain for any host to use it. It is for engineers who use
 not had to think about how Linux groups processes. The commands are in the skill's
 [launch reference](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md).
 
-The launch is a short shell template that an agent runs because the skill tells it to. portula's
-Python code starts and supervises nothing here; it records the org chart.
+The launch template starts the process. The [recovery commands](cli.md#portula-recover)
+supervise enrolled routed assignments. The owning coordinator handles fresh routing.
 
 ## Objective and tradeoffs
 
@@ -34,7 +34,7 @@ processes, which have no tie to the TUI, it loses 0 of 2.
 
 | Cost | Size |
 | --- | --- |
-| No built-in completion notice, so a watcher polls the process | Wake-up up to 30 s late; 120 checks an hour per coordinator |
+| Legacy notification watcher polls the process | Wake-up up to 30 s late; 120 checks an hour per coordinator |
 | A launch that starts nothing is reported only after a wait | About 5 s (50 checks, 0.1 s apart) |
 | Nothing stops a coordinator automatically | 1 explicit command per coordinator |
 | The coordinator is **headless**: no person can answer its prompts | A permission prompt goes unanswered |
@@ -319,13 +319,77 @@ before this check and before state-file writes.
 | Coordinator, marked done and resumed with the legacy values, then a helper | 1 | 0 |
 | The resumed coordinator is marked done again, then a successor uses the legacy values | 2 | 1 |
 
-Nothing tells the portfolio that a detached process finished. `watch_detached` checks the PID every
-30 s and returns when it is gone; the host runs it as a background task, whose end wakes the chat.
-The watcher belongs to the TUI and dies with it. The coordinator does not, so after a handoff the
-successor reads the run folders from the portfolio registry and arms new watchers. A background
-task is a new shell, so it needs the whole template and `dir` again; with no PID to watch,
-`watch_detached` fails rather than returns, because returning would read as an exit. The 30 s is a
-round choice, not a derived one: a shorter interval notices an exit sooner and checks more often.
+## Recovering an interrupted assignment
+
+The objective is to minimize unattended time in seconds per unfinished task subject
+to at most one recovery dispatch per recorded interruption. A durable **claim**
+reserves that dispatch. If delivery is uncertain, preserving the claim may leave
+the task idle indefinitely. This trades automatic retries for duplicate prevention.
+
+The assumptions are:
+
+1. The portfolio and descendants share one private Linux store, PID namespace,
+   boot identity and trusted launch environment.
+2. A coordinator enrolls the actual routed launch while it runs, checkpoints
+   changes and records intentional exits before stopping. The ticket remains the
+   authority on ownership, approval and work done.
+3. The route reports its worker identity and supports exact delivery. The
+   host's quota and original authorization still allow that route.
+
+### From a recorded exit to one handback
+
+Start with one task, one route and one launch. An org row states intent. A PID
+names a process only until its number is reused. Save the boot identifier and
+process start ticks (the kernel clock count at creation) with that PID. Match the
+full worker record from the route and require the worker to belong to that launch.
+The registry in `recovery.json` carries the task, node, scope, conversation,
+checkout, checkpoint, launch claim and route across a change of pane.
+
+The detached watcher scans on entry, then sleeps 5 seconds between passes. With
+zero scan cost this gives 3,600 / 5 = 720 intervals an hour. An exit just after
+a poll waits up to one interval **plus** scan and scheduling time. A slow
+route inspection delays later jobs. Startup re-arms a missing watcher. If all
+watchers die while the portfolio is away, the next startup or scan is required.
+The legacy shell watcher only notifies the current pane.
+
+On exit, check the current task and ancestor statuses, route, worker identity and
+competing owners. Walk up to the nearest tracked living coordinator. Send it the
+checkpoint, including retained work and outstanding gates. With no such route,
+use the recorded conversation through its own eligible route. The receiving
+coordinator reconciles the tracker, jobs, worktree and review before acting.
+Fresh selection goes through the normal coordinator routing skills and their
+trust, quota and approval gates. No host chat is selected by recency.
+
+Two scans can see one exit. A **file lock** gives one scanner exclusive access at
+a time. The first atomically records `dispatching` before delivery. The second
+then sees zero unclaimed exits, even after a restart. The total is 1 + 0 = 1
+delivery attempt. A crash between saving and sending can instead produce zero
+deliveries. Inspect the route before reassigning an uncertain claim.
+
+| Starting evidence | Durable result | Delivery attempts |
+| --- | --- | --- |
+| Empty registry or quiet, identical process | No intervention | 0 |
+| Exited worker, living registered coordinator | Coordinator receives the existing check ID | 1 |
+| Portfolio away, coordinator gone, exact session eligible | Same conversation resumed | 1 |
+| Two simultaneous scans then two restarts | First receipt retained | 1 total |
+| Waiting, paused, stopped or completed | Parked or removed | 0 |
+| Exhausted quota or pending review | Blocked until eligibility is verified | 0 |
+| Send failed after possible receipt | Inspect delivery before rearming | 1 total |
+
+`portula recover wait` wakes the owning host task once for an event. Status retains
+the reason and next action. Repeated hooks retain the same assignment. The
+coordinator verifies a resumed owner and updates the checkpoint before rearming.
+This bounds a crash loop to one attempt per enrollment. A second process failure
+before rearming needs coordinator reconciliation. A fresh route requires its own
+verified enrollment. A tracker-only change, lost session, stale checkpoint,
+inaccessible route or different machine cannot be inferred safely. A process
+that hangs while still alive needs separate diagnosis. The registry and lock
+protect cooperating local callers. A concurrent external launch outside the
+protocol or a machine-wide failure has no exactly-once guarantee.
+
+Recompute the scenarios with `python -m pytest -q tests/test_detached_launch.py`.
+The fake routes exercise real local process exits, simultaneous CLI calls, delayed
+startup and delivery failure without provider traffic.
 
 `stop_detached` sends `SIGTERM` to the coordinator's process group. A kernel can give a finished
 process's number to a new one, so it first compares two ages: if the process that has the number
@@ -360,8 +424,8 @@ wrote, and it may be another vendor's program. Two rules apply to every handoff 
 
 | Scenario | Inputs | What happens |
 | --- | --- | --- |
-| Steady operation | Managed session, 2 projects | 2 detached coordinators, 2 org rows under the portfolio's baton, 2 watchers; the chat stays free |
-| Handoff to another host | The baton moves while 2 run | Both keep their PIDs; both watchers end with the old TUI; the successor arms 2 and launches 0 |
+| Steady operation | Managed session, 2 projects | 2 detached coordinators, 2 org rows under the portfolio's baton, 1 shared recovery watcher; the chat stays free |
+| Handoff to another host | The baton moves while 2 run | Both keep their PIDs; the detached watcher persists and the successor launches 0 coordinators |
 | TUI killed without warning | `SIGKILL` to its process group | The detached coordinator runs on; a plain background child dies |
 | Cold start | No run folder, empty registry | `detach` creates the folder, the child writes its PID, its hook creates the org row |
 | Owner answers after it finished | Row `waiting`, process gone | The reply resumes the conversation, and the new PID goes into the run folder |
@@ -429,7 +493,7 @@ Other limits:
 - **Stopping reaches one process group.** A helper that started its own session survives
   `stop_detached`.
 - **No live steering without agroute.** A running coordinator can be answered only after it exits.
-- **A watcher nobody arms again.** The coordinator finishes, and no one is told until someone reads
+- **An untracked legacy watcher nobody arms again.** An untracked coordinator finishes, and no one is told until someone reads
   the ticket or `portula org`.
 - **Other inherited markers.** The template removes the session variables that portula reads. Hosts
   set further markers in their tool shells, `CLAUDECODE` for one, and how each host treats an

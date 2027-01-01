@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Linux detached assignments can now register a recovery watcher that survives
+  portfolio exits, checks missed exits on startup and hands unfinished work back
+  or resumes its recorded route once. `portula recover status` shows the checkpoint,
+  disposition and next safe action for blocked assignments (#142).
+
 ### Changed
 
 - Recreating an active Codex coordinator whose session-start hook has not recorded a

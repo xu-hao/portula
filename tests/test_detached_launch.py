@@ -638,3 +638,181 @@ def test_report_what_a_shared_session_id_costs(tmp_path: Path, repo: Path, kept:
     assert done.returncode == 0, done.stderr
     workers = [node for node in store_for(repo).snapshot().org_nodes if node["role"] == "leaf-worker"]
     assert [row[1], row[2]] == ["2", str(len(workers))]
+
+
+def routed(tmp_path: Path, repo: Path) -> tuple[Portfolio, dict]:
+    portfolio = Portfolio(tmp_path, repo)
+    record = portfolio.launch(FAKE_HOOK="1")
+    portfolio.executable("agr", f"""#!{sys.executable}
+import json, os, subprocess, sys
+from pathlib import Path
+if sys.argv[1] == 'show':
+    route = sys.argv[2]
+    pid = {record["pid"]} if route == "route-one" else int(Path("worker").read_text())
+    alive = Path(f"/proc/{{pid}}/stat").exists() and not Path("exited").exists()
+    if alive:
+        alive = Path(f"/proc/{{pid}}/stat").read_bytes().rpartition(b")")[2].split()[0] != b"Z"
+    print(json.dumps(dict(route_id=route, target_agent="claude" if route == "route-one" else "codex",
+                          route_status="routed", run_state="running" if alive else "ended",
+                          worker_process=dict(pid=1 if Path("changed").exists() else pid), worker_alive=alive, needs_review=Path("review").exists())))
+elif sys.argv[1] == 'usage':
+    agent = dict(enabled=True, rate_limited=Path("exhausted").exists(), eligible_as_host_native=True,
+                 session_5h=dict(used_pct=20), weekly_7d=dict(used_pct=20))
+    print(json.dumps(dict(format='agroute-usage-snapshot-v1', agents=dict(claude=agent))))
+elif sys.argv[1] == 'send':
+    with open('messages', 'a') as log:
+        print(json.dumps(sys.argv[2:]), file=log)
+    if Path("uncertain").exists():
+        sys.exit(1)
+    if not Path(f"/proc/{record["pid"]}").exists() or Path("away").exists():
+        proc = subprocess.Popen(['claude', 'resume', 'child-1'], start_new_session=True,
+                                stdin=-3, stdout=-3, stderr=-3)
+        print(json.dumps(dict(route_id=sys.argv[2], mode='resumed', exec_pid=proc.pid, session_id='child-1')))
+    else:
+        print(json.dumps(dict(route_id=sys.argv[2], mode='live')))
+""")
+    tracked = portfolio.run('portula recover track claude:child-1 --route route-one '
+                            '--pid "$(cat "$dir/pid")" --task issue-1 --checkpoint "pending check-7"')
+    assert tracked.returncode == 0, tracked.stderr
+    return portfolio, record
+
+
+def crash(repo: Path, record: dict) -> None:
+    (repo / "away").touch()
+    os.kill(record["pid"], signal.SIGKILL)
+    wait_gone(record["pid"])
+
+
+def test_reconcile_after_portfolio_was_away(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    portfolio, record = routed(tmp_path, repo)
+    crash(repo, record)
+    assert store_for(repo).get_org_node("claude:child-1")["status"] == "active"
+    wakeups = [portfolio.start("portula recover scan") for _ in range(2)]
+    for wake in wakeups:
+        assert wake.wait(timeout=20) == 0
+    for _ in range(2):
+        assert portfolio.run("portula recover scan").returncode == 0
+    (message,) = (repo / "messages").read_text().splitlines()
+    assert "pending check-7" in message
+    assert json.loads(message)[0] == "route-one"
+    status = json.loads(portfolio.run("portula recover status").stdout)["claude:child-1"]
+    assert status["state"] == "resumed"
+    assert process.is_pid_alive(status["pid"])
+    first_row = store_for(repo).get_org_node("claude:child-1")
+    for _ in range(2):
+        hook("session-start", {"session_id": "child-1", "source": "resume"}, cwd=repo, host="claude",
+             **{k: v for k, v in record["env"].items() if k.startswith("PORTULA_")})
+    resumed = store_for(repo).get_org_node("claude:child-1")
+    assert (resumed["parent_node_id"], resumed["session_id"]) == (
+        first_row["parent_node_id"], first_row["session_id"]
+    )
+    assert portfolio.run("portula recover scan").stdout == ""
+    assert (repo / "messages").read_text().splitlines() == [message]
+
+
+def test_living_coordinator_gets_its_worker_back(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    portfolio, record = routed(tmp_path, repo)
+    worker = subprocess.Popen(["sleep", "120"])
+    try:
+        (repo / "worker").write_text(str(worker.pid))
+        added = portfolio.run("as_project portula org register --id codex:ticket --role leaf-worker "
+                              f"--parent claude:child-1 --host codex --session-id ticket --pid {worker.pid} --label issue-2")
+        assert added.returncode == 0, added.stderr
+        tracked = portfolio.run(f"portula recover track codex:ticket --route route-two --pid {worker.pid} "
+                                "--task issue-2 --checkpoint 'PR pending gate-4'")
+        assert tracked.returncode == 0, tracked.stderr
+        assert portfolio.run("portula recover scan").stdout == ""
+        worker.kill()
+        # Leave the child unreaped. PID existence alone says it is still running.
+        wait_for(lambda: Path(f"/proc/{worker.pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z",
+                 "zombie worker")
+        result = portfolio.run("portula recover scan")
+        assert json.loads(result.stdout)["state"] == "handed-back", result.stderr
+        assert portfolio.run("portula recover scan").stdout == ""
+        (message,) = (repo / "messages").read_text().splitlines()
+        assert json.loads(message)[0] == "route-one"
+        assert "gate-4" in message and "issue-2" in message
+        assert process.is_pid_alive(record["pid"])
+    finally:
+        worker.kill()
+        worker.wait(timeout=10)
+
+
+@pytest.mark.parametrize("reason", ["exhausted", "review", "uncertain"])
+def test_blocked_exit_is_reported_once(tmp_path: Path, repo: Path, reason: str) -> None:  # noqa: F811
+    portfolio, record = routed(tmp_path, repo)
+    (repo / reason).touch()
+    crash(repo, record)
+    first = portfolio.run("portula recover watch")
+    event = json.loads(first.stdout)
+    assert event["state"] == "blocked" and event["reason"] and event["next"]
+    assert portfolio.run("portula recover scan").stdout == ""
+    assert portfolio.run("portula recover watch").stdout == ""
+    log = repo / "messages"
+    if reason == "uncertain":
+        assert len(log.read_text().splitlines()) == 1
+    else:
+        assert not log.exists()
+
+
+@pytest.mark.parametrize("action", ["stop", "waiting", "completed", "paused", "stopped"])
+def test_deliberate_exit(tmp_path: Path, repo: Path, action: str) -> None:  # noqa: F811
+    portfolio, record = routed(tmp_path, repo)
+    command = {
+        "stop": "recover stop claude:child-1",
+        "waiting": "org update claude:child-1 --status waiting",
+    }.get(action, f"org done claude:child-1 --outcome {action}")
+    done = portfolio.run("portula " + command)
+    assert done.returncode == 0, done.stderr
+    crash(repo, record)
+    for _ in range(2):
+        assert portfolio.run("portula recover scan").returncode == 0
+    assert not (repo / "messages").exists()
+
+
+def test_detached_watch_needs_no_portfolio_turn(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    portfolio, record = routed(tmp_path, repo)
+    armed = portfolio.run("portula recover arm")
+    assert armed.returncode == 0, armed.stderr
+    assert portfolio.run("portula recover arm").returncode == 0
+    crash(repo, record)
+    wait_for(lambda: (repo / "messages").exists(), "automatic resume with portfolio away")
+    (line,) = (repo / "messages").read_text().splitlines()
+    assert json.loads(line)[0] == "route-one"
+    event = portfolio.run("portula recover wait")
+    assert json.loads(event.stdout)["state"] == "resumed"
+    assert portfolio.run("portula recover wait").stdout == ""
+    assert portfolio.run("portula recover scan").stdout == ""
+
+
+def test_refuse_wrong_launch_and_route_transfer(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    portfolio, record = routed(tmp_path, repo)
+    # A live PID with another identity is insufficient to change an existing assignment.
+    wrong = portfolio.run(f"portula recover track claude:child-1 --route route-one --pid {os.getpid()} "
+                          "--task issue-1 --checkpoint stale")
+    assert wrong.returncode != 0
+    crash(repo, record)
+    # Another worker generation on the recorded route invalidates the binding.
+    (repo / "changed").touch()
+    assert json.loads(portfolio.run("portula recover scan").stdout)["state"] == "blocked"
+    assert not (repo / "messages").exists()
+
+def test_managed_startup_reconciles_an_already_dead_child(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    portfolio, record = routed(tmp_path, repo)
+    crash(repo, record)
+    portfolio.executable("agy", "#!/bin/sh\nexit 0\n")
+    for _ in range(2):
+        result = portfolio.run("portula _coord-run --name ops --no-loop")
+        assert result.returncode == 0, result.stderr
+        wait_for(lambda: (repo / "messages").is_file(), "startup recovery")
+    assert len((repo / "messages").read_text().splitlines()) == 1
+    assert portfolio.run("portula recover scan").stdout == ""
+
+
+def test_recovery_interval_and_empty_start(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    from portula.recovery import POLL_SECONDS
+    assert divmod(3600, POLL_SECONDS) == (720, 0)
+    portfolio = Portfolio(tmp_path, repo)
+    assert portfolio.run("portula recover scan").stdout == ""
+    assert portfolio.run("portula recover wait").stdout == ""
+    assert json.loads(portfolio.run("portula recover status").stdout) == {}
