@@ -66,8 +66,9 @@
   `portula: ` stderr line). Unexpected failures were 0/384. The probe saves the
   before/after event exports for every attempt. `pytest-probability` remains
   test and development only. The reported paired before/after verification was
-  run on Linux; the Windows workflow also collects the default-source checker
-  matrix in its ordinary suite. No macOS verification is reported (#133).
+  run on Linux; its gate keeps all 672 trials and 21 rate gates. The Windows
+  workflow excludes the repeated checker matrix from its time-limited suite and
+  still runs the deterministic tests. No macOS verification is reported (#133).
 
 - Require portfolio work to pass through its project coordinator, and reject every
   other role under an active or waiting portfolio on registration, re-parenting or
