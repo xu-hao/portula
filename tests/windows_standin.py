@@ -56,7 +56,8 @@ def main() -> None:
                 detached = subprocess.Popen(
                     [sys.executable, "-c", source], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    creationflags=(subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                                   | subprocess.CREATE_BREAKAWAY_FROM_JOB),
                 )
                 startup.callback(stop_child, detached)
             origin = subprocess.check_output(

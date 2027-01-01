@@ -31,6 +31,18 @@ _QUERY_LIMITED = 0x1000
 _SYNCHRONIZE = 0x100000
 _TERMINATE = 0x0001
 _MAX_WIN_CMDLINE_BYTES = 65534
+WIN32_CREATE_SUSPENDED = 0x00000004
+WIN32_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
+_THREAD_SUSPEND_RESUME = 0x0002
+_TH32CS_SNAPTHREAD = 0x00000004
+_ERROR_NO_MORE_FILES = 18
+_ERROR_INVALID_PARAMETER = 87
+_STILL_SUSPENDED = 0xFFFFFFFF
 
 
 class _ProcessEntry32W(ctypes.Structure):
@@ -46,6 +58,157 @@ class _ProcessEntry32W(ctypes.Structure):
 
 class _FileTime(ctypes.Structure):
     _fields_ = [("low", _DWORD), ("high", _DWORD)]
+
+
+class _JobBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", _DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", _DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", _DWORD),
+        ("SchedulingClass", _DWORD),
+    ]
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+    )]
+
+
+class _JobExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimitInformation),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _ThreadEntry32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", _DWORD), ("cntUsage", _DWORD), ("th32ThreadID", _DWORD),
+        ("th32OwnerProcessID", _DWORD), ("tpBasePri", ctypes.c_int32),
+        ("tpDeltaPri", ctypes.c_int32), ("dwFlags", _DWORD),
+    ]
+
+
+class Win32JobObject:
+    """A host lifetime boundary with opt-in breakaway for its deliberate children.
+
+    The host is created suspended by the caller, assigned before it can start children, then
+    resumed. Ending this job ends every member regardless of live parent links. A child created
+    with ``WIN32_CREATE_BREAKAWAY_FROM_JOB`` remains outside it.
+    """
+
+    def __init__(
+        self, *, dll_loader: Callable[[str], Any] | None = None,
+        get_last_error: Callable[[], int] | None = None,
+    ) -> None:
+        if dll_loader is None:
+            dll_loader = lambda name: ctypes.WinDLL(name, use_last_error=True)
+        self._last_error = get_last_error or getattr(ctypes, "get_last_error", lambda: 0)
+        kernel = dll_loader("kernel32.dll")
+
+        def bind(name: str, result: Any, *args: Any) -> Any:
+            function = getattr(kernel, name)
+            function.restype, function.argtypes = result, list(args)
+            return function
+
+        self._create = bind("CreateJobObjectW", _HANDLE, ctypes.c_void_p, ctypes.c_wchar_p)
+        self._set = bind("SetInformationJobObject", _BOOL, _HANDLE, _DWORD,
+                         ctypes.c_void_p, _DWORD)
+        self._open_process = bind("OpenProcess", _HANDLE, _DWORD, _BOOL, _DWORD)
+        self._assign = bind("AssignProcessToJobObject", _BOOL, _HANDLE, _HANDLE)
+        self._terminate = bind("TerminateJobObject", _BOOL, _HANDLE, _DWORD)
+        self._snapshot = bind("CreateToolhelp32Snapshot", _HANDLE, _DWORD, _DWORD)
+        self._thread_first = bind("Thread32First", _BOOL, _HANDLE, ctypes.POINTER(_ThreadEntry32))
+        self._thread_next = bind("Thread32Next", _BOOL, _HANDLE, ctypes.POINTER(_ThreadEntry32))
+        self._open_thread = bind("OpenThread", _HANDLE, _DWORD, _BOOL, _DWORD)
+        self._resume = bind("ResumeThread", _DWORD, _HANDLE)
+        self._close_handle = bind("CloseHandle", _BOOL, _HANDLE)
+
+        self.handle = self._create(None, None)
+        if not self.handle:
+            raise self._failed("CreateJobObjectW")
+        limits = _JobExtendedLimitInformation()
+        limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        if not self._set(self.handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                         ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = self._failed("SetInformationJobObject")
+            self.close()
+            raise error
+
+    def _failed(self, operation: str) -> OSError:
+        return OSError(self._last_error(), f"{operation} failed")
+
+    def assign_process(self, pid: int) -> None:
+        """Assign *pid* to this job before its suspended primary thread is resumed."""
+        if not _valid_win_pid(pid):
+            raise ValueError("a Windows process ID must be a positive DWORD")
+        handle = self._open_process(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+        if not handle:
+            raise self._failed("OpenProcess for job assignment")
+        try:
+            if not self._assign(self.handle, handle):
+                raise self._failed("AssignProcessToJobObject")
+        finally:
+            self._close_handle(handle)
+
+    def resume_process(self, pid: int) -> None:
+        """Resume the one primary thread held by ``CREATE_SUSPENDED`` for *pid*."""
+        snapshot = self._snapshot(_TH32CS_SNAPTHREAD, 0)
+        if not snapshot or snapshot == _HANDLE(-1).value:
+            raise self._failed("CreateToolhelp32Snapshot for suspended thread")
+        thread_id: int | None = None
+        try:
+            entry = _ThreadEntry32()
+            entry.dwSize = ctypes.sizeof(entry)
+            found = self._thread_first(snapshot, ctypes.byref(entry))
+            while found:
+                if entry.th32OwnerProcessID == pid:
+                    if thread_id is not None:
+                        raise OSError(_ERROR_INVALID_PARAMETER,
+                                      "a suspended host has more than one primary thread")
+                    thread_id = entry.th32ThreadID
+                found = self._thread_next(snapshot, ctypes.byref(entry))
+            error = self._last_error()
+            if error != _ERROR_NO_MORE_FILES:
+                raise OSError(error, "Thread32First/Thread32Next failed")
+        finally:
+            self._close_handle(snapshot)
+        if thread_id is None:
+            raise OSError(_ERROR_INVALID_PARAMETER, "no suspended primary thread was found")
+
+        thread = self._open_thread(_THREAD_SUSPEND_RESUME, False, thread_id)
+        if not thread:
+            raise self._failed("OpenThread for suspended host")
+        try:
+            previous = self._resume(thread)
+            if previous == _STILL_SUSPENDED:
+                raise self._failed("ResumeThread")
+            if previous != 1:
+                raise OSError(_ERROR_INVALID_PARAMETER,
+                              f"unexpected suspended-host count from ResumeThread: {previous}")
+        finally:
+            self._close_handle(thread)
+
+    def terminate(self, exit_code: int = 1) -> None:
+        """End all job members, including descendants whose original launcher is still alive."""
+        if not self.handle or not self._terminate(self.handle, exit_code):
+            raise self._failed("TerminateJobObject")
+
+    def close(self) -> None:
+        if self.handle:
+            handle, self.handle = self.handle, None
+            self._close_handle(handle)
 
 
 def _win32_layouts(pointer_size: int) -> tuple[type, type, type]:

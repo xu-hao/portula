@@ -582,6 +582,27 @@ def test_on_windows_an_interrupt_from_the_console_never_ends_the_loop_after_the_
     monkeypatch.setattr(supervise, "_WINDOWS", True)
     monkeypatch.setattr(os, "kill", lambda pid, signum: killed.append((pid, signum)))
     interrupted: list[bool] = []
+    real_popen = subprocess.Popen
+
+    class Job:
+        def assign_process(self, pid: int) -> None:
+            pass
+
+        def resume_process(self, pid: int) -> None:
+            pass
+
+        def terminate(self, exit_code: int = 1) -> None:
+            raise AssertionError("the self-exiting host must not end its job")
+
+        def close(self) -> None:
+            pass
+
+    def launch(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        kwargs.pop("creationflags", None)  # This test runs on POSIX with the Windows loop branch.
+        return real_popen(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(supervise.process, "Win32JobObject", Job)
+    monkeypatch.setattr(supervise.subprocess, "Popen", launch)
 
     def interrupt_while_the_host_exits() -> bool:
         if not interrupted:
@@ -597,3 +618,195 @@ def test_on_windows_an_interrupt_from_the_console_never_ends_the_loop_after_the_
 
     assert interrupted and killed == []
     assert (run.ended, run.returncode) == ("self-exit", 0)
+
+
+def test_windows_supervisor_assigns_a_suspended_host_to_a_job_and_ends_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[object] = []
+
+    class Child:
+        pid = 456
+        returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired(["host"], timeout)
+            return self.returncode
+
+        def kill(self) -> None:
+            events.append("kill-host")
+            self.returncode = -9
+
+    child = Child()
+
+    class Job:
+        def assign_process(self, pid: int) -> None:
+            events.append(("assign", pid))
+
+        def resume_process(self, pid: int) -> None:
+            events.append(("resume", pid))
+
+        def terminate(self, exit_code: int = 1) -> None:
+            events.append(("terminate-job", exit_code))
+            child.returncode = -1
+
+        def close(self) -> None:
+            events.append("close-job")
+
+    job = Job()
+    legacy_tree_ends: list[int] = []
+    creation: dict[str, object] = {}
+
+    def launch(argv: list[str], **kwargs: object) -> Child:
+        creation.update(kwargs)
+        events.append("create-host")
+        return child
+
+    monkeypatch.setattr(supervise, "_WINDOWS", True)
+    monkeypatch.setattr(supervise.process, "Win32JobObject", lambda: job, raising=False)
+    monkeypatch.setattr(supervise.process, "terminate_win32_tree", legacy_tree_ends.append)
+    monkeypatch.setattr(supervise.subprocess, "Popen", launch)
+
+    result = supervise.run_host(
+        ["host"], cwd=tmp_path, env={}, should_stop=lambda: True,
+        grace_seconds=0, terminate_seconds=1, poll_seconds=0,
+    )
+
+    assert creation.get("creationflags") == supervise.process.WIN32_CREATE_SUSPENDED
+    assert events == [
+        "create-host", ("assign", child.pid), ("resume", child.pid), ("terminate-job", 1), "close-job",
+    ]
+    assert legacy_tree_ends == []
+    assert (result.ended, result.returncode) == ("supervisor-terminated", -1)
+
+
+def test_windows_supervisor_ends_job_when_should_stop_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[object] = []
+
+    class Child:
+        pid = 457
+        returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired(["host"], timeout)
+            return self.returncode
+
+        def kill(self) -> None:
+            events.append("kill-host")
+            self.returncode = -9
+
+    child = Child()
+
+    class Job:
+        def assign_process(self, pid: int) -> None:
+            events.append(("assign", pid))
+
+        def resume_process(self, pid: int) -> None:
+            events.append(("resume", pid))
+
+        def terminate(self, exit_code: int = 1) -> None:
+            events.append(("terminate-job", exit_code))
+            child.returncode = -1
+
+        def close(self) -> None:
+            events.append("close-job")
+
+    job = Job()
+
+    def launch(argv: list[str], **kwargs: object) -> Child:
+        return child
+
+    def should_stop() -> bool:
+        raise ValueError("injected supervisor failure")
+
+    monkeypatch.setattr(supervise, "_WINDOWS", True)
+    monkeypatch.setattr(supervise.process, "Win32JobObject", lambda: job, raising=False)
+    monkeypatch.setattr(supervise.subprocess, "Popen", launch)
+
+    with pytest.raises(ValueError, match="injected supervisor failure"):
+        supervise.run_host(
+            ["host"], cwd=tmp_path, env={}, should_stop=should_stop,
+            grace_seconds=0, terminate_seconds=1, poll_seconds=0,
+        )
+
+    assert events == [
+        ("assign", child.pid), ("resume", child.pid), ("terminate-job", 1), "close-job",
+    ]
+
+
+def test_windows_startup_reports_failed_cleanup_when_assignment_and_termination_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class Child:
+        pid = 458
+        returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            events.append("wait-host")
+            raise subprocess.TimeoutExpired(["host"], timeout)
+
+        def kill(self) -> None:
+            events.append("kill-host")
+            raise OSError("injected proc.kill failure")
+
+    child = Child()
+
+    class Job:
+        def assign_process(self, pid: int) -> None:
+            events.append("assign-host")
+            raise OSError("injected assignment failure")
+
+        def resume_process(self, pid: int) -> None:
+            raise AssertionError("failed assignment must not resume the host")
+
+        def terminate(self, exit_code: int = 1) -> None:
+            events.append("terminate-job")
+            raise OSError("injected TerminateJobObject failure")
+
+        def close(self) -> None:
+            events.append("close-job")
+
+    job = Job()
+
+    def launch(argv: list[str], **kwargs: object) -> Child:
+        events.append("create-suspended-host")
+        return child
+
+    def should_stop() -> bool:
+        raise AssertionError(
+            "startup cleanup defect: failed job assignment must not reach the running loop"
+        )
+
+    monkeypatch.setattr(supervise, "_WINDOWS", True)
+    monkeypatch.setattr(supervise.process, "Win32JobObject", lambda: job, raising=False)
+    monkeypatch.setattr(supervise.subprocess, "Popen", launch)
+
+    with pytest.raises(BaseExceptionGroup, match="startup cleanup") as raised:
+        supervise.run_host(
+            ["host"], cwd=tmp_path, env={}, should_stop=should_stop,
+            grace_seconds=0, terminate_seconds=1, poll_seconds=0,
+        )
+
+    errors = "\n".join(str(error) for error in raised.value.exceptions)
+    assert "injected assignment failure" in errors
+    assert "injected TerminateJobObject failure" in errors
+    assert "injected proc.kill failure" in errors
+    assert "could not be confirmed" in errors
+    assert events == [
+        "create-suspended-host", "assign-host", "terminate-job", "kill-host", "wait-host", "close-job",
+    ]

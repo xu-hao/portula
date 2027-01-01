@@ -9,13 +9,29 @@ never existed. No measured false-positive rate is claimed.
 The implementation lives in `src/portula/process.py`. Windows uses only Python's
 standard library and `ctypes`, Python's interface to native DLL functions. Linux
 and macOS keep the existing `/proc` implementation, including its behavior when
-`/proc` is unavailable. This report covers process
-inspection only; [native Windows](cli.md#native-windows) describes how `portula coord`
-runs there and its known limits.
+`/proc` is unavailable. Besides process inspection, this report covers the Windows
+job object that bounds a supervised host and its children. [Native Windows](cli.md#native-windows)
+describes how `portula coord` runs there and its other known limits.
 
-The worked outcomes below have deterministic tests but remain unverified until
-the check listed at the end passes on this revision. Native Windows DLL execution
-also requires separate integration coverage.
+The process-inspection examples below have deterministic injected tests. Native
+Windows job behavior also has integration coverage: GitHub Actions run
+`53099983797`, associated with PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24`,
+passed native jobs `164430588227` (Windows / Python 3.11) and `164430588193`
+(Windows / Python 3.15). Those jobs checked out PR merge commit
+`df95ac82dffef99e64e14d69bf17f3088015b103` and each ran
+`test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive`; each
+verified normal host-job assignment, termination, and survival of the detached
+stand-in. That run predates the cleanup-failure changes in this revision. It did
+not exercise nested-job assignment refusal, a failing `TerminateJobObject`,
+breakaway under an outer job's restrictions, or a Windows detached CLI launch.
+The follow-up Actions run `53105438558` is associated with fixed code head
+`8d63f4c59032874111e1917847cc43b78f6cde04` and checked out merge commit
+`d00484a5378d123111869d6a7d35b930666f3c74`. Its native jobs `164447471608`
+(Windows / Python 3.11) and `164447471303` (Windows / Python 3.15) passed the
+detached-worker regression. Its suite jobs `164447471615` and `164447471659`
+passed both injected cleanup tests on Windows and each reported 1,396 passed,
+357 skipped. Those tests inject API-shaped failures; they do not induce a real
+Windows nested-job refusal or native `TerminateJobObject` failure.
 
 Assumptions:
 
@@ -29,6 +45,9 @@ Assumptions:
    32-bit target returns `[]` rather than interpreting the wrong offsets.
 4. The observed chain contains the coordinator loop and recognizable host
    processes. Inherited `PORTULA_*` values alone provide no evidence.
+5. A supervised Windows host is assigned to its job before its suspended primary
+   thread resumes. Children inherit that job unless their creator asks for
+   `CREATE_BREAKAWAY_FROM_JOB` and the surrounding job policy permits it.
 
 ## From one handle to one parent edge
 
@@ -132,23 +151,50 @@ There is no history or smoothing: a failed observation immediately becomes
 `unknown` or a shortened ancestry list. Once access recovers, the next observation
 can succeed. Repeated or correlated access failures never accumulate evidence.
 
-## Ending a process tree
+## Ending a supervised host job
 
-`terminate_win32_tree(pid)` ends a process and the processes started below it, for the
-supervisor of the coordinator pane ([the baton protocol](baton-protocol.md) says when).
-It reads the creation time of `pid` and one Toolhelp snapshot, then follows parent
-edges downward. A child is accepted only if it is not older than its parent: with a
-parent created at tick 30, a child created at tick 31 is in the tree, and a process
-created at tick 5 under the same parent PID is not, because it was started by an earlier
-process that had that PID. Everything below a rejected process is left out too.
+The supervisor creates one Windows **job object** for a host. A job object is a kernel
+container that tracks assigned processes, including descendants after their parent exits.
+The objective is to end the outgoing host and every child that belongs to it without
+ending a deliberately detached worker. It trades a small amount of startup work and
+strict startup ordering for a stable membership boundary; Windows DLL failures stop the
+host launch instead of falling back to a parent-PID walk.
 
-Each member is then opened with `PROCESS_TERMINATE`, and `TerminateProcess` is called
-only if the handle's creation time still equals the one that was read and the process
-is still alive. A process that exited, was replaced, or cannot be opened is skipped, and
-the walk goes on. The result lists the PIDs that were ended, root first. Windows has no
-sessions to detach into, so a live process below the root is ended wherever it runs. The
-walk follows live parents only: a worker whose launcher has exited is no longer reachable
-from the root, and survives.
+The job sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, which lets a job member opt out by creating
+its child with `CREATE_BREAKAWAY_FROM_JOB`. The host itself starts with
+`CREATE_SUSPENDED`, so its primary thread has not executed yet. The supervisor assigns
+the process with `AssignProcessToJobObject`, then resumes that primary thread. Without
+the suspended start, the host could create a child during the gap before assignment.
+At handoff or release, the supervisor calls `TerminateJobObject`: ordinary job members
+are ended together, even when a launcher is still alive; a worker explicitly started
+with the breakaway flag is outside the job and survives.
+
+| Process | Creation | Job member | Result when the host's job ends |
+| --- | --- | --- | --- |
+| Host PID 456 | Suspended, assigned, then resumed | Yes | Ended |
+| Helper PID 457 | Ordinary child creation | Yes | Ended |
+| Worker PID 458 | `CREATE_BREAKAWAY_FROM_JOB` | No | Survives |
+
+This is a three-process example: 2 job members end and 1 breakaway worker remains. The
+injected boundary test in `tests/test_win32_process.py` checks this membership and the
+assign-before-resume order. A host that exits by itself does not trigger job termination;
+closing the supervisor's handle also does not kill job members because the job does not
+set `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+
+If assignment or resume fails after the suspended process was created, startup cleanup
+tries to terminate the job, then uses `Popen.kill()` if the host still appears live, waits,
+and checks the process status again. Cleanup exceptions are grouped with the startup
+exception. If the final status is still live or cannot be read, the group also says the
+host's exit could not be confirmed; `run_host` does not return a clean startup result. A
+later exception such as `should_stop` raising uses the active job to end the host before
+the original exception is re-raised. The injected boundary tests in
+`tests/test_coord_supervisor.py` cover both paths. The Windows suite jobs exercised those
+injected failures, but the native `TerminateJobObject` failure itself has not been induced.
+
+The old `terminate_win32_tree(pid)` helper still verifies process identities before
+ending a PID tree, but supervised-host cleanup no longer calls it. A live parent walk
+cannot find a worker that detached while its launcher remains alive, which is the case
+the job boundary fixes.
 
 ## Executable lookup and quoting for backends
 
@@ -205,6 +251,19 @@ walks through the checks.
   `unknown`. Snapshot storage is proportional to the machine's process count;
   there is no independent snapshot-size cap. Image buffers stop at 32,768 wide
   characters, and each remote read is bounded by 65,534 bytes.
+- Job assignment can fail when Windows or an enclosing job policy rejects nested
+  membership. Portula reports the assignment and any cleanup failures together; if
+  the final process check cannot confirm that the suspended host is gone, it reports
+  that uncertainty instead of returning a clean startup. A breakaway worker can remain
+  in an enclosing job after leaving portula's per-host job, so that outer job can still
+  constrain its lifetime or refuse breakaway. The job does not use kill-on-close, so a
+  supervisor crash can leave its host running. If `TerminateJobObject` itself fails,
+  job members may remain because there is no parent-PID fallback. Nested-job assignment
+  refusal, native termination failure, and outer-job breakaway restrictions remain
+  untested on Windows.
+- The detached CLI launch template is POSIX-only today. No Windows launch path in
+  this revision requests `CREATE_BREAKAWAY_FROM_JOB`; the injected test exercises
+  the Win32 contract a future deliberate detached launch must use.
 - This mechanism repairs accidental identity confusion. A malicious process owned
   by the same user can alter its command line or mimic a host; process inspection
   is not an authentication boundary. Different process runtimes do not affect the
@@ -215,13 +274,18 @@ walks through the checks.
   directory with its ACL on the runner. npm installer shims, real hosts,
   additional profile layouts, substituted drives, and junctions on a real volume
   remain unverified; macOS was not run for this change. Linux tests also inject
-  lookup, filesystem security, and process startup.
+  lookup, filesystem security, and process startup. The Windows native jobs listed
+  above exercised the normal job path and detached-worker regression. The follow-up
+  Windows suite jobs also ran this revision's injected startup-cleanup failures. Native
+  nested-job refusal and native `TerminateJobObject` failure remain untested, as do
+  outer-job breakaway restrictions and a Windows detached CLI launch.
 
 ## Reproduce the examples
 
 `python -m pytest -q tests/test_win32_process.py` verifies the tables, both pointer
 layouts, the 6-byte Unicode example, the largest accepted buffer, native DLL-call
-arguments, resource cleanup, and failure paths with deterministic injected data.
+arguments, job membership and breakaway, resource cleanup, and failure paths with
+deterministic injected data.
 The existing process/hook tests retain the Linux behavior checks. These tests do
 not replace native Windows integration coverage of the actual DLLs.
 
@@ -231,6 +295,12 @@ would launch. The Windows native test also ran the CLI with a repository-local
 
 The API contracts are documented by Microsoft:
 [Toolhelp process entries](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w),
+[job limit flags](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information),
+[process creation flags](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags),
+[job assignment](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-assignprocesstojobobject),
+[job termination](https://learn.microsoft.com/en-us/windows/desktop/api/jobapi2/nf-jobapi2-terminatejobobject),
+[thread snapshots](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-thread32first),
+[thread resumption](https://learn.microsoft.com/en-us/windows/desktop/api/processthreadsapi/nf-processthreadsapi-resumethread),
 [process creation times](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes),
 [dynamic NT query lookup](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess),
 [PEB layout](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-peb),

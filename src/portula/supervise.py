@@ -1,9 +1,10 @@
 """Run one host in the foreground of this terminal, and end it when its supervisor says so.
 
-The host is a child in a process group of its own. That group owns the keyboard of the terminal
-while the host runs, so the host reads what is typed and gets Ctrl+C, and the group can be ended
-as a whole without ending the supervisor. A process that the host moved into a session of its own
-has left the group, and is never touched.
+On POSIX, the host is a child in a process group of its own. That group owns the keyboard of the
+terminal while the host runs, so the host reads what is typed and gets Ctrl+C, and the group can
+be ended as a whole without ending the supervisor. A process that the host moved into a session
+of its own has left the group, and is never touched. On Windows, a job object tracks the host
+and its children; a child created with the breakaway flag is outside that job.
 """
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -92,13 +93,19 @@ def _group_exists(group: int) -> bool:
     return True
 
 
-def _end(proc: subprocess.Popen[bytes], signum: int, terminate_seconds: float) -> None:
-    """Ask the host and its group to leave, and kill what is left of them after the bound."""
+def _end(
+    proc: subprocess.Popen[bytes], signum: int, terminate_seconds: float,
+    *, job: process.Win32JobObject | None = None,
+) -> None:
+    """End the host's POSIX process group or Windows job after the grace period."""
     deadline = time.monotonic() + terminate_seconds
     if _WINDOWS:
         # Windows has no signal that asks one console program to leave and spares the others on
-        # the same console. The host and the live processes below it are ended at once.
-        process.terminate_win32_tree(proc.pid)
+        # the same console. End the host's job so a detached breakaway worker is left alone even
+        # when its launcher is still a live job member.
+        if job is None:
+            raise PortulaError("attach: Windows host has no process job to end")
+        job.terminate()
         if proc.poll() is None:
             proc.kill()
     else:
@@ -188,11 +195,11 @@ def run_host(
     """Run *argv* in the foreground until it exits or *should_stop* says that it must go.
 
     *should_stop* is asked every *poll_seconds*. Once it answers yes, the host has *grace_seconds*
-    to finish what it is printing and leave by itself; then it is asked to leave (SIGTERM to its
-    process group) and, *terminate_seconds* later, killed. A host that leaves by itself at any
-    moment before that keeps its own exit status and counts as a ``self-exit``. With *grace*, the
-    window is what that returns at the moment *should_stop* answers yes: a host that has nothing
-    to finish gets none.
+    to finish what it is printing and leave by itself; POSIX then sends SIGTERM to its process
+    group and SIGKILL after *terminate_seconds*, while Windows ends the host's job. A host that
+    leaves by itself at any moment before that keeps its own exit status and counts as a
+    ``self-exit``. With *grace*, the window is what that returns at the moment *should_stop*
+    answers yes: a host that has nothing to finish gets none.
 
     SIGINT sent to this process is passed on to the host. SIGTERM and SIGHUP are passed on too,
     the host is ended within *terminate_seconds*, and the signal then takes its usual effect here.
@@ -224,10 +231,58 @@ def run_host(
     stopped_by: int | None = None
     ended = ENDED_SELF
     ending = False
+    job: process.Win32JobObject | None = None
     try:
         if _WINDOWS:
-            # On the supervisor's console as before, so that the host keeps reading the keyboard.
-            proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env))
+            # Start suspended so the host cannot create an untracked child before assignment.
+            # The job allows a child to opt out with CREATE_BREAKAWAY_FROM_JOB.
+            job = process.Win32JobObject()
+            proc = subprocess.Popen(
+                list(argv), cwd=cwd, env=dict(env),
+                creationflags=process.WIN32_CREATE_SUSPENDED,
+            )
+            try:
+                job.assign_process(proc.pid)
+                job.resume_process(proc.pid)
+            except BaseException as startup_error:
+                cleanup_errors: list[BaseException] = []
+                try:
+                    job.terminate()
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+
+                host_gone = False
+                try:
+                    host_gone = proc.poll() is not None
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+                if not host_gone:
+                    try:
+                        proc.kill()
+                    except BaseException as exc:
+                        cleanup_errors.append(exc)
+                    try:
+                        proc.wait(timeout=_KILL_WAIT_SECONDS)
+                    except BaseException as exc:
+                        cleanup_errors.append(exc)
+
+                try:
+                    host_gone = proc.poll() is not None
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+                if not host_gone:
+                    cleanup_errors.append(
+                        PortulaError(
+                            f"attach: Windows host process {proc.pid} is still running "
+                            "or its exit could not be confirmed after startup failed"
+                        )
+                    )
+                if cleanup_errors:
+                    raise BaseExceptionGroup(
+                        "attach: Windows host startup cleanup failed",
+                        [startup_error, *cleanup_errors],
+                    )
+                raise
         else:
             try:
                 proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), preexec_fn=own_group_and_keyboard)
@@ -248,7 +303,7 @@ def run_host(
                         _signal_group(proc.pid, signum)
                 if stopped_by is not None:
                     ending = True
-                    _end(proc, stopped_by, terminate_seconds)
+                    _end(proc, stopped_by, terminate_seconds, job=job)
                     ended = ENDED_SUPERVISOR
                     break
                 now = time.monotonic()
@@ -258,7 +313,7 @@ def run_host(
                         leave_at = now + (grace_seconds if grace is None else grace())
                 if leave_at is not None and time.monotonic() >= leave_at:
                     ending = True
-                    _end(proc, signal.SIGTERM, terminate_seconds)
+                    _end(proc, signal.SIGTERM, terminate_seconds, job=job)
                     ended = ENDED_SUPERVISOR
                     break
         except BaseException:
@@ -266,12 +321,14 @@ def run_host(
             # ended a moment ago is not tried again: the failure is reported within the bound.
             if not ending and proc.poll() is None:
                 with contextlib.suppress(Exception):
-                    _end(proc, signal.SIGTERM, terminate_seconds)
+                    _end(proc, signal.SIGTERM, terminate_seconds, job=job)
             raise
         finally:
             if terminal is not None:
                 _take_back_terminal(terminal, attributes if ended == ENDED_SUPERVISOR else None)
     finally:
+        if job is not None:
+            job.close()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     if stopped_by is not None:
