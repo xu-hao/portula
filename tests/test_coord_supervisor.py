@@ -787,13 +787,18 @@ def test_windows_startup_reports_failed_cleanup_when_assignment_and_termination_
         events.append("create-suspended-host")
         return child
 
+    def should_stop() -> bool:
+        raise AssertionError(
+            "startup cleanup defect: failed job assignment must not reach the running loop"
+        )
+
     monkeypatch.setattr(supervise, "_WINDOWS", True)
     monkeypatch.setattr(supervise.process, "Win32JobObject", lambda: job, raising=False)
     monkeypatch.setattr(supervise.subprocess, "Popen", launch)
 
     with pytest.raises(BaseExceptionGroup, match="startup cleanup") as raised:
         supervise.run_host(
-            ["host"], cwd=tmp_path, env={}, should_stop=None,
+            ["host"], cwd=tmp_path, env={}, should_stop=should_stop,
             grace_seconds=0, terminate_seconds=1, poll_seconds=0,
         )
 
