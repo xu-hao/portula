@@ -5,7 +5,9 @@
 ### Changed
 
 - Require portfolio work to pass through its project coordinator, and reject direct
-  registration or re-parenting of a leaf-worker or reviewer under an active portfolio.
+  registration or re-parenting of a leaf-worker or reviewer under any active or
+  waiting portfolio, including custom IDs. The native launch workflow registers
+  the Claude or Antigravity project by host identity and verifies its row before dispatch.
   Replace the old proportional epic rule with immediate-child ownership that preserves
   tracker ancestry and in-flight worker identities; add the work-tree report and CLI
   checks for the nested counts and counterexamples. `portula org check-ownership`

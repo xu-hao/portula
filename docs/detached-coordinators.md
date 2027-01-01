@@ -225,6 +225,9 @@ A session that changes the values on purpose is not held to the claim:
   not suppress either child. This is covered by
   `tests/test_hooks.py::test_two_delegated_project_coordinator_siblings_can_both_resume`.
 - With a launch ID, a different role, parent, project or label is the caller's own change.
+  A CLI child assigned a leaf or reviewer role must also name its owning node when
+  the inherited parent still points at the portfolio. The live portfolio refuses the
+  direct child. Retrying with the project coordinator as parent records the assignment.
 - On Linux, a worker that changes only the label below a tracked coordinator is still recognized
   as a leaked environment: it becomes a `leaf-worker` under that coordinator, without a label.
 

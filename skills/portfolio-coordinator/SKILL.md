@@ -99,9 +99,9 @@ or fix with one goal and one set of completion criteria. It is not a repository:
 Name each project with a short, unique slug for its intent (`usage-billing`,
 `retry-headers`), not for its repository. Record that slug directly in the
 first-class `project` column of the project's `org_nodes` row, alongside its
-display label. Explicitly registered project nodes use `project:<project>` as
-their ID; registering an existing ID again updates that row instead of adding
-a second one.
+display label. Native Claude Code and Antigravity project rows use the host
+identity returned by the launch. Native Codex projects use `project:<project>`.
+Registering the same ID reconciles the existing row.
 
 Two pieces of work **overlap** when they share a ticket or would change the same
 behavior or contract. Overlapping work belongs to one project; disjoint work can
@@ -191,15 +191,20 @@ never dispatches a leaf worker or reviewer:
      map, so this launch sets no `PORTULA_*` variables on the native session. Put
      `Role: project-coordinator`, `Project: <project>`,
      `Project scope: <scope and tickets>`, `Repositories: <repo-dir>, …` and
-     `Parent baton node: baton:<baton-name>` in the brief, and record the project
-     node yourself.
+     the actual parent portfolio node ID from `portula org --json` in the brief,
+     and record the project node yourself.
      - Codex hooks share the parent's `session_id`; register explicitly with
-       `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
-     - On Claude Code and Antigravity, `portula hook session-start` registers the
-       tracked subagent under the parent baton in `org_nodes`. Refine it with
-       `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`
-       (or if no subagent hook fired, run the `portula org register` command above
-       with `--host <host>`).
+       `portula org register --role project-coordinator --id project:<project> --parent "<portfolio_node_id>" --host codex --project "<project>" --label "<project>: <goal>"`.
+     - On Claude Code and Antigravity, run `portula org register` as
+       `project-coordinator` with the actual portfolio parent, project and label.
+       Use `--host claude --session-id <root_session_id> --agent-id <project_agent_id>`
+       or `--host agy --session-id <child_conversation_id>`. This also works when
+       the ordinary hook returned `{}` and wrote no row. Follow the
+       [native bootstrap commands](references/project-charter-and-relay.md#native-subagent-fallback).
+     - Before the project dispatches work, verify its active row in
+       `portula org --project "<project>" --json` against the launch identity,
+       portfolio parent, role and charter slug. Give the project coordinator
+       the verified node ID. If the identity is missing or differs, stop dispatch.
    - On Codex's shared server, also export `PORTULA_PARENT_SESSION_ID` and include
      the `codex queue` wakeup in the brief before planning (see the
      [wakeup recipe](references/project-charter-and-relay.md)).
@@ -252,7 +257,7 @@ history, make every launch brief self-contained:
   owning epic coordinator for a ticket beneath an epic with its own coordinator.
   Register a needed epic coordinator under the nearest coordinator above its
   epic. Register each reviewer under the worker it reviews. Never register a
-  worker or reviewer directly under `baton:portfolio`. Rows attached under the
+  worker or reviewer directly under any active portfolio node. Rows attached under the
   resolved owner inherit its project; omit redundant `PORTULA_PROJECT` /
   `--project`.
   - **CLI workers:** export `PORTULA_ROLE="<sub-worker-role>"`,

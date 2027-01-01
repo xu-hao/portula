@@ -173,6 +173,22 @@ Worked example 6 (closing): S completes, so ES is closed and the count goes from
 
 The portfolio coordinator hands project work to the project coordinator only. It never dispatches a worker or reviewer. Every diagram starts from PF and then PC, and the project coordinator is always present when a portfolio exists.
 
+The write guard reads the actual parent row in the same transaction as the write.
+For example, if `pf:other` has role `portfolio-coordinator` and status `active`
+or `waiting`, registering a leaf or reviewer beneath it, or moving one there,
+adds zero events. A project coordinator can register its own workers immediately.
+
+A native launch separates observing a host identity from assigning its charter.
+For Claude session `root` and agent `proj-a`, an ordinary `general-purpose` hook
+under the portfolio adds zero rows. The portfolio registers one project coordinator
+with that identity and verifies `claude:root:proj-a` under the portfolio in the
+org view before the project dispatches its first ticket. Antigravity uses the
+child conversation ID, giving `agy:proj-a` for the same example. A Claude worker
+whose hook reports only the shared root needs explicit registration under its
+project. The tracker parent never changes in these steps. The public CLI regression
+`tests/test_org_hierarchy.py::test_native_project_bootstrap_and_worker_dispatch`
+runs the skill's bootstrap commands for both hosts.
+
 ## Verification and limits
 
 Export the complete ledger with `portula org events --json > events.json`.
@@ -228,4 +244,4 @@ exports in the test suite.
 
 Windows native and suite jobs passed on Python 3.11 and 3.15 with Zellij 0.46.2
 at the reviewed revision. macOS was not run. Coverage excludes visual browser
-rendering of the Mermaid diagrams and real host or live quota sessions.
+rendering of the Mermaid diagrams and real host or live quota sessions on all platforms, including Windows.

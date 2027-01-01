@@ -638,7 +638,10 @@ def test_report_what_a_shared_session_id_costs(tmp_path: Path, repo: Path, kept:
     portfolio = Portfolio(tmp_path, repo)
     label = "inherits the pane's host and session ID" if kept else "has them removed"
     (row,) = [row for row in table("Registering worker") if row[0] == label]
-    register = [f"portula org register --role leaf-worker --parent baton:ops --label {name}"
+    store_for(repo).upsert_org_node(
+        node_id="project:billing", role="project-coordinator", parent_node_id="baton:ops",
+    )
+    register = [f"portula org register --role leaf-worker --parent project:billing --label {name}"
                 for name in ("one", "two")]
     body = "\n".join(register if kept else [f"as_project {line}" for line in register])
     done = portfolio.run(body)

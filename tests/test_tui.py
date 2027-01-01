@@ -1218,7 +1218,7 @@ async def test_p_picker_empty_state_combined_baton_host_filters_and_chat_shell_q
 ) -> None:
     store = store_for(repo)
     store.start_baton(
-        name="ops", host="claude", start_dir=repo, session_id="ops-1", status="active",
+        name="ops", role="project-coordinator", host="claude", start_dir=repo, session_id="ops-1", status="active",
         now="2026-12-20T12:00:00Z",
     )
     store.start_baton(
@@ -1226,7 +1226,7 @@ async def test_p_picker_empty_state_combined_baton_host_filters_and_chat_shell_q
         now="2026-12-20T12:00:30Z",
     )
     store.start_baton(
-        name="web", host="codex", start_dir=repo, session_id="web-1", status="active",
+        name="web", role="project-coordinator", host="codex", start_dir=repo, session_id="web-1", status="active",
         now="2026-12-20T12:00:45Z",
     )
     store.upsert_org_node(
@@ -1944,11 +1944,13 @@ async def test_a_node_that_left_the_store_starts_over_when_it_returns(projects: 
 async def test_a_node_first_seen_under_a_baton_filter_keeps_that_state_without_it(
     projects: BatonStore, repo: Path
 ) -> None:
-    projects.start_baton(name="api", host="codex", start_dir=repo, now="2026-12-20T12:30:00Z")
+    projects.start_baton(name="api", role="epic-coordinator", host="codex", start_dir=repo, now="2026-12-20T12:30:00Z")
     projects.update_org_node("baton:api", parent_node_id="pj:alpha")
-    for node_id, parent in (("epic:api", "baton:api"), ("leaf:api", "epic:api")):
+    for node_id, role, parent in (
+        ("epic:api", "epic-coordinator", "baton:api"), ("leaf:api", "leaf-worker", "epic:api"),
+    ):
         projects.upsert_org_node(
-            node_id=node_id, role="leaf-worker", parent_node_id=parent, now="2026-12-20T12:31:00Z",
+            node_id=node_id, role=role, parent_node_id=parent, now="2026-12-20T12:31:00Z",
         )
     app = build(projects, baton="api")
     async with app.run_test(size=(100, 32)) as pilot:

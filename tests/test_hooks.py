@@ -422,7 +422,7 @@ def test_delegated_role_from_environment_is_recorded_and_never_promoted_on_resum
     resumed = hook("session-start", {"thread_id": "w-1", "source": "resume", "cwd": str(repo)}, cwd=repo)
     assert resumed["hookSpecificOutput"]["additionalContext"] == "portula: role=leaf-worker"
     # A delegated session cannot hand off the baton.
-    env = start_baton(repo, host="codex")
+    env = start_baton(repo, host="codex", role="project-coordinator")
     code, _, err = run(["handoff", "--to", "agy", "--name", "ops"], cwd=repo, CODEX_THREAD_ID="w-1")
     assert code == 1
     assert "leaf-worker" in err
@@ -695,6 +695,11 @@ def test_explicit_assignment_can_register_below_a_detached_launch(
     hook("session-start", {"session_id": "coordinator", "source": "startup"}, cwd=repo, host="claude", **launch)
     child = {**launch, variable: value}
     monkeypatch.setattr(os, "getppid", lambda: 300)
+    if variable == "PORTULA_ROLE":
+        # The role changed, but the parent's portfolio ID is still in the launch environment.
+        assert hook("session-start", {"thread_id": "worker"}, cwd=repo, host="codex", **child) == {}
+        assert all(row[0] != "codex:worker" for row in alpha_rows(repo, launch))
+        child["PORTULA_PARENT_NODE"] = "claude:coordinator"
     hook("session-start", {"thread_id": "worker", "source": "startup"}, cwd=repo, host="codex", **child)
     code, out, err = run(["org", "--json"], cwd=repo, PORTULA_STATE_DIR=launch["PORTULA_STATE_DIR"])
     assert code == 0, err

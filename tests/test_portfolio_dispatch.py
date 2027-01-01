@@ -91,17 +91,22 @@ def done(cwd: Path, state_dir: Path, node_id: str, *options: str) -> dict[str, o
     return node
 
 
-@pytest.mark.parametrize("portfolio", ["baton:portfolio", "pf:other"])
+@pytest.mark.parametrize(
+    ("portfolio", "status"), [("baton:portfolio", "active"), ("pf:other", "active"), ("pf:other", "waiting")],
+)
 @pytest.mark.parametrize("role", ["leaf-worker", "reviewer"])
 @pytest.mark.parametrize("operation", ["register", "reparent"])
 def test_active_portfolio_does_not_register_leaf_or_reviewer_as_child(
-    tmp_path: Path, portfolio: str, role: str, operation: str
+    tmp_path: Path, portfolio: str, status: str, role: str, operation: str
 ) -> None:
     state_dir = tmp_path / "state"
     if portfolio == "baton:portfolio":
         seed_portfolio(tmp_path, state_dir)
     else:
-        register(tmp_path, state_dir, portfolio, "portfolio-coordinator", project=None)
+        run_json(
+            ["org", "register", "--id", portfolio, "--role", "portfolio-coordinator", "--status", status],
+            cwd=tmp_path, state_dir=state_dir,
+        )
     node_id = f"{role}:direct"
     if operation == "register":
         argv = ["org", "register", "--id", node_id, "--role", role,
@@ -117,6 +122,7 @@ def test_active_portfolio_does_not_register_leaf_or_reviewer_as_child(
     assert code == 1
     assert out == ""
     assert "portfolio coordinator may dispatch only to project-coordinator" in err
+    assert portfolio in err and role in err
     after = run_json(["org", "events"], cwd=tmp_path, state_dir=state_dir)
     assert after["head_seq"] == before["head_seq"]
     events = after["events"]

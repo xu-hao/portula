@@ -55,7 +55,7 @@ Role: project-coordinator
 Project: <project>
 Project scope: <behavior and tickets this project owns> (confine all edits, worktrees, issues, and PRs to this scope; other projects may be live in the same repository)
 Repositories: <repo-dir>[, <repo-dir> …]
-Parent baton node: baton:<baton-name>
+Parent portfolio node: <portfolio_node_id> (baton:<baton-name> for a managed portfolio)
 Project node ID: <project_node_id> (if unknown, resolve with `portula org --json` before dispatch)
 
 ### Coordinators Coordinate (No Long Work Inline)
@@ -142,13 +142,13 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
   `--parent "<owner_node_id>"` or register a missing row.
 - For a native Claude Code project (`claude:<portfolio_sid>:<proj_agent_id>`),
   worker hooks report the root `session_id` and the worker's `agent_id` without
-  a `parent_agent_id`. Workers initially appear under `baton:<name>`. If Claude
-  allows only one subagent level, return the worker brief to its owning coordinator for
+  a `parent_agent_id`. When the hook can identify only the portfolio, it leaves a new worker
+  unregistered. If Claude allows only one subagent level, return the worker brief to its owning coordinator for
   routed dispatch when that coordinator can launch it. Do not add a transport relay unless
   the coordinator explicitly asks for one and the host forbids nested delegation. Whoever
   launches the worker must set its owner to `<owner_node_id>`: run
   `portula org update <worker_node_id> --parent "<owner_node_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
-  for an existing row, or `portula org register --parent "<owner_node_id>" --id <worker_node_id> --host claude --role <sub-worker-role> --label "<sub-worker-task>"`
+  for an existing row, or `portula org register --parent "<owner_node_id>" --host claude --session-id "<portfolio_sid>" --agent-id "<worker_agent_id>" --role <sub-worker-role> --label "<sub-worker-task>"`
   if the row is missing.
   Verify the worker's parent in `portula org --json` before relying on
   `portula org done <project_node_id> --recursive`. Repeat hooks with only the
@@ -211,7 +211,7 @@ project row’s `org_nodes` ID as `<project_node_id>`; run `agr send` and
 `agr close` for that route from that repository. Include the ID in the brief if
 known.
 Otherwise the child can find it with `portula org --json`. Use the recorded ID
-(for example `project:<project>`, `agy:<conv_id>` or `claude:agent:<agent_id>`).
+(for example `project:<project>`, `agy:<conv_id>` or `claude:<portfolio_sid>:<project_agent_id>`).
 
 ### Choose the launch
 
@@ -385,16 +385,40 @@ codex queue --thread "$PORTULA_PARENT_SESSION_ID" --message "<project>: <questio
 Call Codex `spawn_agent`, Claude Code `Agent` or Antigravity `swarm` /
 `invoke_subagent` with the exact `invocation.parameters`. Native tools accept no
 shell `env` map, so the launch sets no `PORTULA_*` variables on the native session.
-The brief carries the role, project scope, repositories and parent baton. The
+The brief carries the role, project scope, repositories and actual parent portfolio node ID. The
 portfolio coordinator records the project row with `project=<project>` in its
 first-class `project` column and uses native messages for replies.
 
 - On Codex, hooks share the parent's `session_id`. The portfolio coordinator runs
-  `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host codex --project "<project>" --label "<project>: <goal>"`.
-- On Claude Code and Antigravity, `portula hook session-start` registers the
-  tracked subagent under the parent baton in `org_nodes`. The portfolio coordinator
-  runs `portula org update <node_id> --role project-coordinator --project "<project>" --label "<project>: <goal>"`.
-  If no separate hook fired, use `portula org register --role project-coordinator --id project:<project> --parent "baton:${PORTULA_BATON_NAME:-portfolio}" --host <host> --project "<project>" --label "<project>: <goal>"`.
+  `portula org register --role project-coordinator --id project:<project> --parent "<portfolio_node_id>" --host codex --project "<project>" --label "<project>: <goal>"`.
+
+On Claude Code and Antigravity an ordinary native hook can identify the host session
+but cannot infer the project charter from the payload. If it would create a leaf
+directly under the live portfolio, it returns `{}` and writes no row. For the
+project you just launched, run `org register` with its actual host identity.
+This creates the missing project row or reconciles the same ID if the hook recorded it.
+
+For example, a Claude portfolio with session ID `root` launches project agent
+`proj-a` for billing. Substitute the actual portfolio node ID, root session ID,
+returned agent ID, project and label in these commands.
+
+```sh native-claude-project
+portula org register --parent baton:portfolio --host claude --session-id root --agent-id proj-a --role project-coordinator --project billing --label "billing: ship billing" --json
+portula org --project billing --json
+```
+
+For Antigravity, use the child's own conversation ID (`proj-a` in this example).
+
+```sh native-agy-project
+portula org register --parent baton:portfolio --host agy --session-id proj-a --role project-coordinator --project billing --label "billing: ship billing" --json
+portula org --project billing --json
+```
+
+Before any ticket dispatch, the portfolio and its project coordinator must confirm
+the active project row in the org view. Check the node ID (`claude:root:proj-a` or
+`agy:proj-a` here), host identity fields, parent portfolio ID, role and project slug.
+Supply that verified node ID in the child brief or a follow-up native message.
+If the launch handle or the row cannot be matched, pause dispatch and resolve the identity.
 
 ### Dedicated child baton (opt-in only)
 

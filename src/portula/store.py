@@ -869,7 +869,7 @@ def _reject_portfolio_leaf_parent_in_tx(
     conn: sqlite3.Connection, *, role: str, parent_node_id: str | None
 ) -> None:
     """Keep active portfolio rows from owning workers or reviewers directly."""
-    if parent_node_id != "baton:portfolio" or role not in ("leaf-worker", "reviewer"):
+    if parent_node_id is None or role not in ("leaf-worker", "reviewer"):
         return
     parent = conn.execute(
         "SELECT role, status FROM org_nodes WHERE node_id = ?", (parent_node_id,)
@@ -881,7 +881,7 @@ def _reject_portfolio_leaf_parent_in_tx(
     ):
         raise PortulaError(
             "org: portfolio coordinator may dispatch only to project-coordinator; "
-            "leaf workers and reviewers must be children of a project coordinator"
+            f"cannot assign {role} directly to {parent_node_id!r} ({parent['status']})"
         )
 
 

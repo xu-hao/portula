@@ -416,20 +416,19 @@ def test_all_nine_anomaly_codes_including_live_hook_env_leak(
         now="2026-12-29T11:00:05Z",
     )
 
-    # 1. layer_skip_fork (0 -> 3 directly under portfolio baton; 0 -> 2 directly under portfolio)
-    store.upsert_org_node(
-        node_id="skip:leaf",
-        role="leaf-worker",
-        parent_node_id="baton:pf",
-        now="2026-12-29T11:00:10Z",
-    )
+    # A direct leaf is refused before a fork. The 0 -> 2 fork exercises the ledger grade.
+    with pytest.raises(PortulaError, match="portfolio coordinator may dispatch only"):
+        store.upsert_org_node(
+            node_id="skip:leaf", role="leaf-worker", parent_node_id="baton:pf",
+            now="2026-12-29T11:00:10Z",
+        )
+    assert store.list_ledger_events(node_id="skip:leaf") == []
     store.upsert_org_node(
         node_id="skip:epic",
         role="epic-coordinator",
         parent_node_id="baton:pf",
         now="2026-12-29T11:00:11Z",
     )
-    assert store.list_ledger_events(node_id="skip:leaf")[-1]["anomaly_code"] == "layer_skip_fork"
     assert store.list_ledger_events(node_id="skip:epic")[-1]["anomaly_code"] == "layer_skip_fork"
 
     # 2. recursive_leaf_delegation

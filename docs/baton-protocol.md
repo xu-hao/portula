@@ -171,12 +171,14 @@ the store keeps the existing parent, role, label and project in the same write
 transaction that refreshes the row. This also protects an edit made after parent lookup.
 The worker takes its recorded parent's current baton when available.
 
-A native Claude project and its worker share a root session ID. Without a
-parent agent ID, both initially appear under the baton. Move the worker under
-the project with `portula org update --parent` and verify with `portula org --json`.
-A repeated hook that sees only the baton and no explicit assignment keeps
-this more specific link. A worker still directly under the baton follows the
-original baton rules. Codex needs explicit worker registration.
+A native Claude project and its worker share a root session ID. When the hook
+identifies only a live portfolio parent, an ordinary helper adds zero rows.
+The portfolio explicitly registers the project coordinator with the root
+session ID and the project's agent ID. After verifying this row, the project
+coordinator can register a worker using the worker's own agent ID and the
+project row as its parent. A later hook with only the shared root preserves
+the assigned worker parent. An Antigravity worker can identify its project
+from the parent conversation ID. See the [worked bootstrap](coordinator-work-tree.md#project-boundary).
 
 ## Ending the host whose baton has left
 
@@ -512,7 +514,7 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | The holder crashes | The baton stays with it. `portula attach` resumes it, or `--force-new` replaces it. |
 | A released baton is started again | The generation keeps growing, so an old writer still conflicts. |
 | **Must not act:** a delegated session is resumed in the pane | It keeps its own role, and the baton and its row do not change. |
-| **Must not act:** a helper starts below a coordinator | It gets a node in the org chart and never the baton. |
+| **Must not act:** a helper starts below a coordinator | It leaves the baton alone. A helper that can identify only a portfolio parent needs its coordinator to register the intended assignment. |
 | The holder runs out of quota | At the next check the supervisor moves the baton to the first eligible target with the trigger `quota-exhausted`, ends the old host without a grace window, and launches the successor with the recovery prompt. Generation 1 becomes 2. |
 | The holder's window resets before anything moved | The next check finds it not exhausted. The note leaves the status bar and nothing else changes. |
 | The first check of a pane | Its refresh starts at the first poll, half a second after the host starts, with no earlier snapshot. A host that is already exhausted is failed over as soon as the result is in. |

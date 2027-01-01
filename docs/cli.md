@@ -129,7 +129,11 @@ session.
 
 The detached launch needs Linux with util-linux `setsid` and `flock`. Without them (as on
 macOS or Windows), outside a managed session, or with no CLI route, the skill falls back to a
-native subagent, which stops with the TUI.
+native subagent, which stops with the TUI. For a native Claude project, the
+portfolio registers the project using the root session ID and returned agent ID.
+For Antigravity it uses the child's conversation ID. Verify the role, live parent,
+project slug and host identity in `portula org --project PROJECT --json` before
+dispatch. See the [native registration examples](https://github.com/xu-hao/portula/blob/main/skills/portfolio-coordinator/references/project-charter-and-relay.md#native-subagent-fallback).
 
 This launch is an instruction in the skill, not a portula command: portula records the
 process in the org chart, and neither supervises nor stops it. See
@@ -308,6 +312,9 @@ All commands accept `--config PATH`, `--state-dir PATH`, `--now ISO_UTC`, and `-
   managed), and `--baton` from the environment. `--kind` sets `fiber_kind` (`delegated`
   by default, or `probe` for stateless read-only probes). `--project` defaults to `PORTULA_PROJECT`;
   with neither, an existing project is preserved, otherwise the parent's project is inherited.
+  The store checks the effective parent's role and status on registration and on changes
+  to role or parent. An active or waiting portfolio row with any ID rejects direct
+  leaf workers and reviewers before a row or event is written.
   Reconciling an existing node without `--pid` preserves any hook-discovered `pid`.
   Invalid project flags or environment values fail the command without changing the node.
   When a native helper subagent hook arrives with `agent_type` / `typeName` / `subagent_type`
@@ -1253,9 +1260,12 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     preserves the worker's explicit role, label and project. Only a descendant can
     replace that parent through `PORTULA_PARENT_NODE`. After a project moves, the
     worker inherits its recorded parent's current baton on refresh.
-    For native Claude projects, worker hooks identify only the root session
-    and worker agent. Use `portula org update <worker_node_id> --parent <project_node_id>`
-    and verify the link with `portula org --json` before recursive cleanup.
+    A helper whose initial role would be a leaf or reviewer directly under a live
+    portfolio gets `{}` and no row. Native Claude workers share the portfolio session
+    ID, so the project coordinator registers its worker with
+    `org register --host claude --session-id ID --agent-id ID --role leaf-worker --parent PROJECT_NODE`.
+    For an existing worker, use `org update WORKER_NODE --parent PROJECT_NODE`.
+    Verify the link with `portula org --json` before recursive cleanup.
     Repeat hooks without explicit overrides (including when the worker passively inherits
     the parent's own `PORTULA_PARENT_NODE`) preserve that link without reparenting the
     worker back up to the baton.
