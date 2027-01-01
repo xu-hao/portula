@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Add matching standalone Linux and Windows install guides, linked from the quickstart,
+  with plugin installation commands for Codex, Claude Code, and Antigravity (#99).
+
 - Recreating an active Codex coordinator whose session-start hook has not recorded a
   conversation ID now opens Codex's resume picker. Choose the coordinator conversation;
   once its trusted hook records the ID, later attaches resume it directly. Fresh starts,
