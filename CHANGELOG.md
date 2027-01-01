@@ -4,6 +4,12 @@
 
 ### Changed
 
+- Recreating an active Codex coordinator whose session-start hook has not recorded a
+  conversation ID now opens Codex's resume picker. Choose the coordinator conversation;
+  once its trusted hook records the ID, later attaches resume it directly. Fresh starts,
+  explicit replacements, and pending prompts without an ID keep starting fresh. Picker
+  exit never starts a replacement, and portula never selects a chat by recency (#140).
+
 - On Windows, each supervised host now starts suspended and is assigned to a per-host job
   object before it can create children. Handoff and release end the job, so a detached
   worker can survive while its launcher remains active when it was created with

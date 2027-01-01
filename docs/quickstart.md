@@ -62,8 +62,11 @@ codex plugin add portula@portula
 ```
 
 Codex runs the plugin's hook only after you trust it: start `codex`, open `/hooks`, and
-approve it. Until then a Codex coordinator is not told its role at session start, and
-`portula attach` starts a new Codex conversation instead of resuming its own.
+approve it. Until then a Codex coordinator is not told its role at session start and
+portula cannot record its conversation ID. If it exits, `portula attach` opens Codex's
+resume picker so you can choose the coordinator conversation. Once the trusted hook
+records its ID, later attaches resume it directly. See the
+[conversation recovery rule](baton-protocol.md#recovering-the-coordinators-conversation).
 
 ```sh
 # Claude Code

@@ -1048,8 +1048,14 @@ one-line `portula coord: managed coordinator baton=...` banner as a visible top-
   the `/resume` picker show the managed coordinator. `--pre-create` is a no-op
   for Claude (`pre_created = false`) because the pane launches it directly.
 - **Codex (`codex`):** launches via `codex --no-daemon [prompt]` or resumes an existing
-  session via `codex resume --no-daemon <session_id> [prompt]`. By default Codex
-  terminals share one background server, which runs the hooks and tools of all of them
+  session via `codex resume --no-daemon <session_id> [prompt]`. When an active baton has
+  no recorded ID and no pending prompt, recreating its pane opens `codex resume --no-daemon`
+  so you can choose the coordinator conversation. This covers an exit before the trusted
+  session-start hook records the ID. After its hook records your choice, later attaches
+  resume that exact conversation. New generations (`--force-new` included) and pending
+  prompts without an ID start fresh. See the
+  [conversation recovery rule](baton-protocol.md#recovering-the-coordinators-conversation).
+  By default Codex terminals share one background server, which runs the hooks and tools of all of them
   with the environment of the terminal that started it. A coordinator there could get
   another baton's environment, and portula could not tell it from other sessions.
   portula looks for the option in `codex --help` at each launch and leaves it out for an
@@ -1127,7 +1133,10 @@ fails is not replaced, and a replacement is never retried. Antigravity starts a 
 silently when the saved one cannot be reopened, so attach cannot see that case.
 
 Until the Codex plugin hook is trusted (see [session hooks](#session-hooks)), no Codex
-conversation is recorded, so `portula attach` starts a new Codex conversation, as it did before.
+conversation ID is recorded. Recreating an active baton with no ID and no pending prompt
+opens Codex's resume picker; choose the coordinator conversation. New launches and pending
+prompts without an ID stay fresh. A trusted hook records your choice for later attaches;
+see the [recovery decision](baton-protocol.md#recovering-the-coordinators-conversation).
 Antigravity sends `rootConversationId` only from CLI 1.5.22 on. An older one gets the role,
 but its conversation is not recorded on the baton, so `portula attach` starts a new
 conversation.
@@ -1362,8 +1371,9 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
 Codex runs a plugin's hooks only after you trust them: open `/hooks` in Codex and
 approve portula's, again after an update changes them. Until then a Codex coordinator
 runs and can hand off, but it is not told its role, baton, or generation, its
-session is not recorded in `portula status`, and `portula attach` starts a new Codex
-conversation instead of resuming its own.
+session is not recorded in `portula status`. If it exits with no recorded ID or pending
+prompt, `portula attach` opens Codex's resume picker so you can choose its conversation.
+The trusted hook records the selected ID for later attaches.
 
 Each of a hook's two waits, for portula's store lock and for SQLite's busy timeout, is at most
 2 seconds. When one runs out, the hook changes nothing and prints `{}`.

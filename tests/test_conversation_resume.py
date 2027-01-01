@@ -297,6 +297,55 @@ def test_attach_resumes_the_latest_conversation_of_the_launched_coordinator(
     assert launches(stub_hosts)[-1] == resume_argv(host, "conv-2")
 
 
+def test_attach_without_a_codex_hook_id_offers_the_picker_then_resumes_the_chosen_conversation(
+    repo: Path, stub_hosts: SimpleNamespace
+) -> None:
+    # A real first launch is pending, and may exit before Codex trusts the session-start hook.
+    store_for(repo).start_baton(name="ops", host="codex", start_dir=repo, status="pending_launch")
+    run_loop(repo, stub_hosts)
+    assert (baton_of(repo)["status"], baton_of(repo)["session_id"]) == ("active", None)
+    # Another conversation in the same directory must not be selected by recency.
+    start_baton(repo, name="other", host="codex", session_id="unrelated-newer")
+    run_loop(repo, stub_hosts, steps=[hook_step("codex", "chosen-coordinator")])
+    run_loop(repo, stub_hosts)
+    assert launches(stub_hosts) == [
+        ["--no-daemon"],
+        ["resume", "--no-daemon"],
+        ["resume", "--no-daemon", "chosen-coordinator"],
+    ]
+    assert baton_of(repo)["session_id"] == "chosen-coordinator"
+    assert store_for(repo).get_baton("other")["session_id"] == "unrelated-newer"
+
+
+@pytest.mark.parametrize("status,prompt", [
+    ("pending_launch", None),
+    ("pending_launch", "Continue #9."),
+    ("pending_launch", "- Continue #9."),
+    ("active", "- Continue #9."),
+])
+def test_an_unknown_codex_id_keeps_new_launches_and_pending_prompts_out_of_the_picker(
+    repo: Path, stub_hosts: SimpleNamespace, status: str, prompt: str | None
+) -> None:
+    store_for(repo).start_baton(
+        name="ops", host="codex", start_dir=repo, status=status, pending_prompt=prompt
+    )
+    run_loop(repo, stub_hosts)
+    prompt_args = (["--", prompt] if prompt.startswith("-") else [prompt]) if prompt else []
+    assert launches(stub_hosts) == [["--no-daemon", *prompt_args]]
+    assert baton_of(repo)["pending_prompt"] is None
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["clean-exit", "failed-exit"])
+def test_a_codex_picker_that_exits_does_not_start_a_replacement(
+    repo: Path, stub_hosts: SimpleNamespace, fail: bool
+) -> None:
+    start_baton(repo, host="codex")
+    run_loop(repo, stub_hosts, fail=fail)
+    run_loop(repo, stub_hosts, fail=fail)
+    assert launches(stub_hosts) == [["resume", "--no-daemon"], ["resume", "--no-daemon"]]
+    assert baton_of(repo)["session_id"] is None
+
+
 @pytest.mark.parametrize("host", ["claude", "codex"])
 def test_a_conversation_that_is_gone_is_replaced_once_and_the_pane_says_so(
     repo: Path, stub_hosts: SimpleNamespace, host: str
