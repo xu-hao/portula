@@ -90,7 +90,7 @@ Open or close the live org chart in a right-hand split pane with `Ctrl+] o`
 session and `portula org done <node_id> --recursive --outcome completed` for whole project subtrees).
 `portula tui` shows the same hierarchy, the batons, and the completed projects live in a terminal. With a quota
 command available, `portula handoff --check` and `portula handoff --auto` decide from host
-headroom, hysteresis, and cooldown.
+headroom to agroute's host limit and a cooldown, and wait when no host is under its limit.
 
 portula keeps its own state in `${XDG_STATE_HOME:-~/.local/state}/portula/`
 (`%LOCALAPPDATA%\portula` on Windows). It does not

@@ -40,7 +40,7 @@ from .mux import (
     zellij_status_text,
 )
 from .process import Origin, find_executable, is_batch_file, launch_origin
-from .quota import evaluate_handoff, fetch_usage_snapshot, select_initial_host
+from .quota import RULE_HOST_LIMIT, evaluate_handoff, fetch_usage_snapshot, select_initial_host
 from .state import DATABASE_NAME, PROJECT_STORE_FORMAT, read_store_format
 from .store import BatonStore, DamagedBatonError
 from .validation import (
@@ -1443,7 +1443,7 @@ def coord_start(
                 config.coord, config_dir=config_dir, cwd=cwd, env=env
             )
             selected_host, quota_selection = select_initial_host(
-                snapshot, coord=config.coord, unstartable=_unstartable_hosts(env)
+                snapshot, coord=config.coord, now=now, unstartable=_unstartable_hosts(env)
             )
 
         # Fail closed before mutating the baton when the host TUI cannot launch.
@@ -1472,6 +1472,7 @@ def coord_start(
                     force_new=force_new,
                     now=now,
                 )
+                failover.drop_request(state_root, norm_name)
                 action = "override" if audit["trigger"] == "attach-override" else "created"
             started = _start_session_locked(
                 target, baton=baton, config=config, env=env, action="coord"
@@ -1598,6 +1599,9 @@ def handoff_check(
         "name": norm_name,
         "generation": baton["generation"],
         "baton_status": baton["status"],
+        "handoff_requested": failover.load_request(
+            config.roots.state_root, baton, now=now
+        ) is not None,
         **evaluation,
     }
 
@@ -1721,10 +1725,23 @@ def handoff_execute(
             unstartable=_unstartable_hosts(env),
         )
         if not check_result["should_handoff"]:
+            # Keep a request whenever agroute refuses the active host, including during cooldown.
+            keep_request = (
+                check_result["rule"] == RULE_HOST_LIMIT and check_result["active_low_credit"]
+            )
+            if keep_request:
+                failover.save_request(
+                    config.roots.state_root, baton, prompt=norm_prompt, reason=norm_reason,
+                    reset_at=failover.request_reset_at(snapshot, str(baton["host"])),
+                )
+            elif check_result["decision"] == "healthy":
+                failover.drop_request(config.roots.state_root, norm_name)
             return {
                 "format": "portula-handoff-v1",
                 "handed_off": False,
                 "status": check_result["decision"],
+                "handoff_requested": keep_request,
+                "check_again_seconds": config.coord.quota_check_seconds if keep_request else None,
                 "name": norm_name,
                 "baton": baton,
                 "check": check_result,
@@ -1850,6 +1867,7 @@ def handoff_execute(
         caller_launched=origin == "launched",
         now=now,
     )
+    failover.drop_request(config.roots.state_root, norm_name)
 
     plan = build_attach_plan(new_baton, state_root=config.roots.state_root, env=env)
     managed = (
@@ -1913,6 +1931,7 @@ def handoff_release(
         reason=reason,
         now=now,
     )
+    failover.drop_request(store.roots.state_root, norm_name)
     return {
         "format": "portula-handoff-release-v1",
         "released": True,
