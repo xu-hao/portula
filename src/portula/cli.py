@@ -184,6 +184,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Summarize coordinator sessions, batons, and the handoff log.",
     )
 
+    recovery = subparsers.add_parser("recover", parents=[common], help="Reconcile detached assignments.")
+    operations = recovery.add_subparsers(dest="operation", required=True)
+    track = operations.add_parser("track", parents=[common], help="Bind a live assignment to its authorized route.")
+    track.add_argument("node", nargs="?", help="Delegate ID, or resolve the launch hook by ancestry.")
+    track.add_argument("--route", required=True)
+    track.add_argument("--pid", required=True, type=int)
+    track.add_argument("--task", required=True)
+    track.add_argument("--checkpoint", required=True)
+    track.add_argument("--registry", help="Private portfolio JSON containing this project's charter.")
+    ruling = track.add_mutually_exclusive_group()
+    ruling.add_argument("--pending-question", help="Persist the unanswered owner question.")
+    ruling.add_argument("--answered", action="store_true", help="Record an explicit ruling on this pending question.")
+    track.add_argument("--watch", action="store_true", help="Start a detached exit watcher.")
+    for operation in ("scan", "watch", "status", "arm", "wait"):
+        operations.add_parser(operation, parents=[common])
+    stop = operations.add_parser("stop", parents=[common])
+    stop.add_argument("node")
+
     # portula coord
     coord_parser = subparsers.add_parser(
         "coord",
@@ -896,6 +914,11 @@ def main(
                 _write_json(out_stream, config.to_dict())
             else:
                 out_stream.write(_format_config_text(config))
+            return 0
+
+        if args.command == "recover":
+            from .recovery import recover
+            recover(store, args, start_dir, env_map, out_stream)
             return 0
 
         if args.command == "status":

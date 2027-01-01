@@ -157,8 +157,10 @@ recovery prompt written from the portula store. It holds off while a node under 
 baton is `waiting` for you, and the status bar then says so. See
 [Failover by the supervisor](cli.md#failover-by-the-supervisor).
 
-Detached project coordinators keep running through a handoff; the successor checks their
-recorded PIDs and watches them again. The successor may be another vendor's program, so
+On Linux, enroll each live detached route with [portula recover track](cli.md#portula-recover)
+and `--watch`. Its exit watcher survives handoff. On return, run `portula recover arm`,
+`portula recover scan` and `portula recover status` before dispatching. Verify the
+existing checkpoint and retained checks even when the org row is still active. The successor may be another vendor's program, so
 keep state on tracker tickets and in the portula store, never on a provider-internal
 board, and write literal URLs, `owner/repo#N` references and plain paths, not
 `[label](target)` or `file://` links.

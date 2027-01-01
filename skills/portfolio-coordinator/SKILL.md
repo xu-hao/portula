@@ -153,8 +153,7 @@ never dispatches a leaf worker or reviewer:
    - **Overlaps a running project** (its `project-coordinator` or dedicated child
      baton is `active` or `waiting`): forward the new instruction or scope update
      to that coordinator. Never start a second one on overlapping scope or
-     tickets. A detached one runs while `kill -0` of its recorded PID succeeds;
-     its org row and `agr list` do not show that.
+     tickets. Use the recovery registry and launch identity to verify liveness.
    - **Overlaps a paused project:** resume that project.
    - **Overlaps two or more projects:** launch and forward nothing yet; ask the
      owner to merge the projects or define disjoint scopes and ticket ownership.
@@ -192,7 +191,7 @@ never dispatches a leaf worker or reviewer:
      `PORTULA_PARENT_NODE`, `PORTULA_PROJECT` and `PORTULA_LABEL`, and removes
      this pane's identity. The child's `session-start` hook adds
      `<project_node_id>` (`<host>:<session_id>`) under `baton:<name>`; confirm it
-     in `portula org --json` and arm the watcher.
+     in `portula org --json` and [confirm the automatic route enrollment](references/project-charter-and-relay.md#record-and-recover) immediately.
    - For a resolved native plan, call `spawn_agent`, `Agent`, `swarm` or
      `invoke_subagent` only with its exact `invocation.parameters`. A native
      subagent **stops when this TUI exits**, handoffs included: tell the owner.
@@ -243,7 +242,9 @@ each worker one repository, route and run its gate from that checkout, and close
 the route there with its measured outcome. Verify project and worker rows in
 `portula org --json` before dispatch or recursive cleanup.
 
-Use the resolved plan from section 2 exactly. CLI workers receive their
+Use the resolved plan from section 2 exactly. Every supported detached CLI
+launch, including work delegated by a project or epic, uses the shared `detach`
+function with task and checkpoint set. Check its receipt before ending the turn. CLI workers receive their
 `PORTULA_ROLE`, `PORTULA_PARENT_NODE` and `PORTULA_LABEL` in the wrapping command.
 Native tools receive only the plan's exact parameters; register or repair their
 org rows explicitly when hooks omit a parent. A detached coordinator marks its
@@ -331,8 +332,11 @@ dependency edges, and pending owner questions) in a private file outside every
 repository and outside host scratch—reconciled against `portula org --json`,
 `portula status --json`, and live trackers—and carry it across cross-host baton
 transfers following [coordinator-handoff](../coordinator-handoff/SKILL.md).
-Detached coordinators keep running through a handoff: the successor checks each
-recorded PID, arms new watchers, and relaunches only native ones, whose old rows it closes
+On startup, handoff, replay or exit, **before waiting**, run `portula recover arm`,
+`portula recover scan` and `portula recover status`. Reconcile even active rows whose
+process exited while away. Arm `portula recover wait` as a host background task.
+Apply [the recovery rules](references/project-charter-and-relay.md#record-and-recover)
+to every delegated layer. After checking native ownership, close superseded native rows
 with `portula org done <old_node_id> --outcome handed-over`. After a handoff
 the managed pane switches hosts by itself; exit by hand only outside a supervised
 session. If this host runs out of quota entirely, the pane hands the baton off

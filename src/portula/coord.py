@@ -1075,6 +1075,12 @@ def run_coord_loop(
 ) -> dict[str, object]:
     """Run the baton holder's TUI in this terminal (the session's pane), switching on handoffs."""
     norm_name = normalize_baton_name(name)
+    from .recovery import rearm_on_start
+    try:
+        rearm_on_start(store, env)
+    except (OSError, ValueError, PortulaError) as exc:
+        if status_stream is not None:
+            status_stream.write(f"portula: check detached recovery with portula recover status ({exc})\n")
     attachments: list[dict[str, object]] = []
     exited_reason = "exited"
     repo = repo_label(config)

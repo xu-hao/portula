@@ -142,7 +142,9 @@ codex.exe plugin add portula@portula
 
 ```powershell
 claude.exe plugin marketplace add xu-hao/agroute
+claude.exe plugin install agroute@agroute
 claude.exe plugin marketplace add xu-hao/howhard
+claude.exe plugin install howhard@howhard
 claude.exe plugin marketplace add xu-hao/portula
 claude.exe plugin install portula@portula
 ```

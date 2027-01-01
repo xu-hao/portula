@@ -122,7 +122,9 @@ Project node ID: <project_node_id> (if unknown, resolve with `portula org --json
   existing descendants.
 - For each CLI worker, export `PORTULA_ROLE="<sub-worker-role>"`,
   `PORTULA_PARENT_NODE="<owner_node_id>"` and `PORTULA_LABEL="<sub-worker-task>"` in the
-  command wrapping `agr exec`.
+  resolved `agr exec` launch using the shared `detach` function below.
+  Set `child_role`, `owner_node`, `child_label`, `task`, `checkpoint` and a distinct
+  private run directory per delegated worker before calling it.
 - For a nested CLI subprocess passively inheriting `PORTULA_ROLE`, `PORTULA_PARENT_NODE`
   and `PORTULA_LABEL`, the session-start hook uses `/proc` ancestry to find the nearest
   live tracked non-baton ancestor. When the claimed parent and role match that ancestor's
@@ -234,6 +236,15 @@ process has its own session and process group, so it keeps running.
 
 ### Detached launch template
 
+Use this helper for every routed detached CLI assignment. Pass the stable charter
+or ticket as `task` and the latest handoff, retained job IDs and owner gates as
+`checkpoint`. For delegated workers set `child_role`, `owner_node` and
+`child_label` to the planned role, actual coordinator ID and ticket label.
+Use a new private run folder per assignment. The launcher enrolls immediately
+after session registration. Treat an enrollment failure as an existing launch
+requiring reconciliation, never authorization to launch another.
+
+
 `$dir` is the project's **run folder**: private, outside every repository and
 outside any host's session scratch, for example
 `${XDG_STATE_HOME:-$HOME/.local/state}/portula-coordinator/<project>`. Shell
@@ -252,10 +263,18 @@ as_project() {
       -u PORTULA_PROJECT_LAUNCH_ID \
       -u CLAUDE_SESSION_ID -u CODEX_THREAD_ID \
       -u AGY_CONVERSATION_ID -u ANTIGRAVITY_CONVERSATION_ID \
-      PORTULA_ROLE=project-coordinator \
-      PORTULA_PARENT_NODE="baton:${PORTULA_BATON_NAME:-portfolio}" \
-      PORTULA_PROJECT="$project" PORTULA_LABEL="$project: $goal" \
+      PORTULA_ROLE="${child_role:-project-coordinator}" \
+      PORTULA_PARENT_NODE="${owner_node:-baton:${PORTULA_BATON_NAME:-portfolio}}" \
+      PORTULA_PROJECT="$project" PORTULA_LABEL="${child_label:-$project: $goal}" \
       "$@"
+}
+
+# An unreaped exit still accepts signal zero. Verify the process state before waiting.
+detached_alive() {
+  pid=$(cat "$dir/pid" 2>/dev/null) || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  state=$(ps -o stat= -p "$pid" 2>/dev/null) || return 0
+  case "$state" in Z*|X*) return 1;; *) return 0;; esac
 }
 
 # Start "$@" detached: a session and process group of its own, not a child of this
@@ -264,12 +283,24 @@ detach() (
   for tool in "$1" setsid flock; do
     command -v "$tool" >/dev/null || { echo "detach: no $tool on PATH" >&2; exit 1; }
   done
+  route=
+  if [ "${1##*/}" = agr ]; then
+    [ -n "${registry:-}" ] && [ -r "$registry" ] || {
+      echo "detach: supply the private portfolio registry and current owner status" >&2
+      exit 2
+    }
+    for arg in "$@"; do case "$arg" in route-*) route=$arg;; esac; done
+    [ -n "$route" ] && [ -n "${task:-}" ] && [ -n "${checkpoint:-}" ] || {
+      echo "detach: give the resolved route, task and checkpoint before launch" >&2
+      exit 2
+    }
+  fi
   # Only the owner may enter the run folder; the coordinator keeps your umask.
   mkdir -p "$dir" && chmod 700 "$dir" || exit 1
   # One launch at a time from this folder, so that check and start cannot interleave.
   exec 9>"$dir/lock"
   flock -n 9 || { echo "detach: another launch is using $dir" >&2; exit 1; }
-  if kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null; then
+  if detached_alive; then
     echo "detach: a coordinator already runs from $dir; reply to it or stop it" >&2
     exit 1
   fi
@@ -281,7 +312,19 @@ detach() (
     echo "$$" >"$1" && shift && exec "$@"
   ' sh "$dir/pid" "$@" \
     </dev/null >>"$dir/launch.log" 2>&1 9>&-
-  for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done
+  for _ in $(seq 50); do
+    if [ -s "$dir/pid" ]; then
+      [ -n "$route" ] || exit 0
+      portula recover track --pid "$(cat "$dir/pid")" --task "$task" --route "$route" \
+        --checkpoint "$checkpoint" --pending-question "${pending_question:-}" \
+        --registry "$registry" --watch 9>&- || {
+        echo "detach: inspect the existing launch and route; do not launch a duplicate" >&2
+        exit 1
+      }
+      exit 0
+    fi
+    sleep 0.1
+  done
   echo "detach: nothing started; see $dir/launch.log" >&2
   exit 1
 )
@@ -296,7 +339,7 @@ register_detached() {
 # With no PID to watch it fails, so that a missing setting is not read as an exit.
 watch_detached() {
   [ -s "${dir:?set dir to the run folder}/pid" ] || { echo "watch_detached: no PID in $dir/pid" >&2; return 2; }
-  while kill -0 "$(cat "$dir/pid")" 2>/dev/null; do sleep 30; done
+  while detached_alive; do sleep 30; done
 }
 
 # Stop the coordinator and everything still in its process group. A process that
@@ -340,19 +383,85 @@ and never add permission-bypass flags yourself.
    coordinator, and only later ones are kept out. If the row names a helper session instead,
    close it and register the coordinator's own session (ID from `$dir/launch.log`):
    `portula org done <host>:<helper> && portula org register --role project-coordinator --id <host>:<session> --host <host> --session-id <session> --parent "baton:<name>" --project "<project>" --label "<project>: <goal>"`.
-3. **Record and watch:** put `$dir`, the route ID and the row ID in the portfolio
-   registry. Then start the watcher as the host's background task and end your turn.
-   That task is a new shell: give it the whole block again, with `dir` set, and then
-   `watch_detached`. It fails rather than returns when `dir` or the PID is missing.
+3. **Record and watch:** follow the procedure below before ending the turn.
+
+### Record and recover
+
+For routed recovery the private JSON portfolio registry below is mandatory.
+Before launch, reserve the project with `status: active`, `org_node_id: null` and
+an `agr-route` handle containing the full planned route ID. Record the real
+`org_node_id` after the launch receipt. For a delegated ticket keep that project
+ID. **Every task**, including the project's own charter task, must have a row
+in `tasks` keyed by its stable task ID. Supply `pending_question: null` explicitly
+on that row only after checking its owner thread. A missing row or field is a hold.
+Ensure the charter explicitly records `pending_question: null` only after
+checking the owner thread and ticket. Missing, blank, uncertain or obsolete
+authority never clears a wait. Preserve any open question before ending a turn. Set `registry` to its absolute
+path and `pending_question` from the current charter or task before every launch.
+Write changes atomically. Record owner questions with `--pending-question` on the
+same live binding **before** a wait. A checkpoint refresh cannot clear a hold.
+After a real ruling update the registry and checkpoint, clear the org wait and
+pass `--answered` on that same live binding.
+
+Before launch use `task=<stable-ticket-or-charter>` and
+`checkpoint="<worktree, head, retained checks and decisions>"`. For delegated CLI
+workers also set `owner_node`, `child_role`, `child_label` and a private `dir`
+per assignment. Invoke `detach` with the exact resolved argv. It records and arms
+automatically, including delegated CLI children. Check the receipt and never
+repeat a launch when registration is uncertain.
+
+Apply this at **every** coordinator level to detached `agr exec` projects,
+epics, workers and reviews. In the recorded launch checkout, while the process
+runs, verify the tracker claim, current project, exact org session, route and PID.
+Use the stable tracker task ID (project charter ID for a coordinator). Save the
+run folder, checkout, contact and handle in the registry. From the launch shell:
+
+```sh
+portula recover track "$node_id" --task "$task" --route "$route_id" \
+  --pid "$(cat "$dir/pid")" --checkpoint "$checkpoint" --registry "$registry" --watch
+```
+
+Enroll only routes approved for automatic continuation. For a new cost,
+unsettled permission or owner question keep the assignment waiting.
+The template runs this step itself with the real launch PID. Update the
+checkpoint when ownership, worktree, branch/head, PR, reviewer, check or landing
+IDs change. Include all inherited waits and approval boundaries. Run
+`portula recover stop "$node_id"` **before** deliberate termination, transfer or
+retirement. Mark waiting, parked or terminal rows before exit. A pending gate
+keeps its job ID; a coordinator may need to continue monitoring it.
+
+Run `portula recover arm`, `portula recover scan` and `portula recover status` on
+entry and every handoff, even when the org says active. Schedule
+`portula recover wait` in the host's background immediately and after each report.
+Treat a blocked event as a one-time handback to the nearest living coordinator.
+Automatically **act** on unavailable exact sessions through the normal successor
+procedure below without waiting for the owner. Uncertain receipts require proof
+before any transfer. The detached watcher handles exit without the chat. If startup finds a missing
+watcher it scans immediately. Use one foreground wake-up per portfolio. Report a
+block once with its reason and safe next trigger.
+
+On a handback, first compare the task, parent chain, route, exact session and
+process with the latest checkpoint, ticket comments, worktree, retained reviews,
+check and landing requests. Preserve the current assignee and work already in
+flight. Verify any resumed PID and session before refreshing the run folder's PID
+and updating the run folder. A verified resume is already armed. Never replay the launch or submit a second gate.
+
+If the exact route cannot continue, hand the same scope to the nearest living
+coordinator automatically. The project coordinator owns leaves. The portfolio
+only replaces a project coordinator. Confirm the old owner is gone and delivery
+is settled, then use the normal fresh eligible plan from the same checkout and
+project with the saved brief and checkpoint. Retire the previous binding before
+tracking its successor. Transfer existing descendants without restarting them.
+If exhausted, denied, awaiting payment or trust, or evidence conflicts, hold for
+the named change. Never invent launch arguments, waive approval or retry on a
+timer. Native handles and registrations without a verified route need their
+owner's host-specific liveness and routing checks.
 
 ### Wake-ups, replies and liveness
 
-- `watch_detached` returns when the process exits. It belongs to this TUI and dies with
-  it; the coordinator does not. After a handoff, the successor starts it again (the
-  block, that entry's `dir`, `watch_detached`) for every registry entry whose PID is alive.
-- A detached coordinator is alive while `kill -0 "$(cat "$dir/pid")"` succeeds. Its org
-  row stays `active` after a crash, and agroute may list its route as stale once the
-  launching conversation has ended, so neither shows liveness.
+- Use the legacy `watch_detached` for an untracked launch only. For a tracked
+  one, confirm identity through `portula recover status` and `agr show`; an active
+  org row, old PID or silent log alone cannot authorize a second owner.
 - On a wake-up, read its org row (`waiting` means a question), the owning ticket's
   latest comment and the end of its output.
 - Reply through the recorded route with `as_project agr send <route_id> "<ruling>"`.
@@ -618,7 +727,8 @@ successor on another provider can read it. Reconcile it against `portula org --j
         "approval_gates": ["production migration", "release tag"]
       },
       "depends_on": ["retry-headers"],
-      "pending_question": "Prorate mid-cycle plan upgrades immediately or on next invoice?"
+      "pending_question": "Prorate mid-cycle plan upgrades immediately or on next invoice?",
+      "tasks": {"usage-billing": {"pending_question": "When should upgrades take effect?"}}
     },
     "retry-headers": {
       "scope": "429 retry handling: Retry-After and idempotency headers",
@@ -668,5 +778,5 @@ a short successor prompt with literal URLs, `owner/repo#N` refs and raw paths, n
 Take over the portfolio. Registry: <home>/.local/state/portula-coordinator/portfolio.json
 Open owner question: example-org/billing-api#13,
 https://tracker.example.com/example-org/billing-api/issues/13
-Detached coordinators keep running: check each registry PID and watch the live ones again.
+Reconcile all detached rows with the record and recover procedure, including exited PIDs.
 ```

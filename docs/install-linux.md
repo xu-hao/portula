@@ -134,7 +134,9 @@ codex plugin add portula@portula
 
 ```sh
 claude plugin marketplace add xu-hao/agroute
+claude plugin install agroute@agroute
 claude plugin marketplace add xu-hao/howhard
+claude plugin install howhard@howhard
 claude plugin marketplace add xu-hao/portula
 claude plugin install portula@portula
 ```
