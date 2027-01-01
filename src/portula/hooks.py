@@ -902,8 +902,6 @@ def _record_helper_org_node(
     if raw_label:
         with contextlib.suppress(PortulaError):
             label = normalize_label(raw_label, field="PORTULA_LABEL")
-    if label is None and raw_agent_type is not None:
-        label = raw_agent_type
 
     raw_ppid = os.getppid()
     ppid = raw_ppid if raw_ppid > 1 else None
@@ -935,7 +933,8 @@ def _record_helper_org_node(
             agent_id=agent_id,
             pid=ppid,
             ppid=ppid,
-            label=label,
+            label=label or raw_agent_type,
+            keep_existing_project_label=label is None,
             status="active",
             fiber_kind=fiber_kind,
             raw_agent_type=raw_agent_type,

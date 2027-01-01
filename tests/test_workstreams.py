@@ -432,18 +432,26 @@ def test_concurrent_coord_calls_from_two_repositories_start_one_coordinator(
     write_executable(fake_tmux_bin / "tmux", LIVE_TMUX)
     argv = [sys.executable, "-m", "portula", "coord", "--name", "billing", "--host", "codex",
             "--no-attach", "--json"]
+    folders = (world.app, world.lib, world.twin, world.outside)
     procs = [
         subprocess.Popen(
             argv, cwd=folder, env={**os.environ, "PYTHONPATH": str(SRC), "PWD": str(folder)},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        for folder in (world.app, world.lib, world.twin, world.outside)
+        for folder in folders
     ]
     results = [(*p.communicate(timeout=60), p.returncode) for p in procs]
     assert [code for _, _, code in results] == [0] * 4, results
-    assert sorted(json.loads(out)["action"] for out, _, _ in results) == ["created"] + ["reattach"] * 3
-    assert len(pane_folders(fake_tmux_bin)) == 1
-    assert world.batons()["billing"]["generation"] == 1
+    replies = [json.loads(out) for out, _, _ in results]
+    actions = [reply["action"] for reply in replies]
+    assert sorted(actions) == ["created"] + ["reattach"] * 3
+    start_dir = str(folders[actions.index("created")])
+    assert pane_folders(fake_tmux_bin) == [start_dir]
+    baton = world.batons()["billing"]
+    assert (baton["generation"], baton["start_dir"]) == (1, start_dir)
+    for reply in replies:
+        assert reply["baton"] == baton
+        assert reply["tmux"]["started"] is (reply["action"] == "created")
 
 
 @pytest.mark.parametrize(
