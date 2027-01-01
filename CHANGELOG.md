@@ -377,6 +377,10 @@
 
 ### Fixed
 
+- Preserve a native project coordinator's assigned label when a repeated
+  session-start hook supplies only the host agent type. An explicit
+  `PORTULA_LABEL` can still change it (#135).
+
 - The POSIX plugin check skips empty `PATH` entries and excludes checkout
   directories and executable targets by filesystem identity. Explicit relative
   entries resolve from the checkout root, so external validators remain eligible.

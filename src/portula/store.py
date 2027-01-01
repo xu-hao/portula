@@ -3520,6 +3520,7 @@ class BatonStore:
         norm_status: str,
         keep_existing_role: bool,
         keep_existing_assignment: bool,
+        keep_existing_project_label: bool = False,
         timestamp: str,
         norm_fiber_kind: str | None = None,
         raw_agent_type: str | None = None,
@@ -3602,6 +3603,15 @@ class BatonStore:
 
         if keep_existing_role and existing is not None:
             norm_role = str(existing["role"])
+
+        # A host agent type can seed a project label but cannot replace an assignment.
+        if (
+            keep_existing_project_label
+            and existing is not None
+            and existing["role"] == norm_role == "project-coordinator"
+            and existing["label"] is not None
+        ):
+            norm_label = None
 
         _reject_portfolio_non_project_parent_in_tx(
             conn, role=norm_role, parent_node_id=eff_parent
@@ -3838,6 +3848,7 @@ class BatonStore:
         status: str = "active",
         keep_existing_role: bool = False,
         keep_existing_assignment: bool = False,
+        keep_existing_project_label: bool = False,
         fiber_kind: str | None = None,
         raw_agent_type: str | None = None,
         proc_ancestor_node_id: str | None = None,
@@ -3855,6 +3866,8 @@ class BatonStore:
         With *keep_existing_role*, *role* applies only to a new row: a row already
         recorded keeps the role it has. With *keep_existing_assignment*, a
         helper keeps its parent, role and label and follows the parent's baton.
+        With *keep_existing_project_label*, a fallback label only fills a missing
+        label on a returning project coordinator.
         With *clear_label*, an existing row's label is cleared to ``NULL``.
         An omitted project keeps a recorded project, otherwise inheriting from
         the effective parent in this transaction unless inheritance is disabled;
@@ -3923,6 +3936,7 @@ class BatonStore:
                 norm_status=norm_status,
                 keep_existing_role=keep_existing_role,
                 keep_existing_assignment=keep_existing_assignment,
+                keep_existing_project_label=keep_existing_project_label,
                 timestamp=timestamp,
                 norm_fiber_kind=norm_fiber_kind,
                 raw_agent_type=raw_agent_type,
