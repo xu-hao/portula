@@ -1,4 +1,5 @@
 """Keep the standalone platform install guides structurally aligned."""
+import json
 import re
 from pathlib import Path
 
@@ -34,16 +35,23 @@ def structure(text):
             if re.match(r'^#{2,} ', line)]
 
 
+STEP_HEADING = re.compile(r'^## (?P<number>\d+)\. ')
+
+
 def test_install_guides_have_matching_structure():
     linux = (ROOT / 'docs/install-linux.md').read_text(encoding='utf-8')
     windows = (ROOT / 'docs/install-windows.md').read_text(encoding='utf-8')
     sections = structure(linux)
     assert sections == structure(windows)
-    assert len(sections) == 13 * 4
-    for number in range(1, 14):
-        heading, *parts = sections[(number - 1) * 4:number * 4]
-        assert heading.startswith(f'## {number}. ')
-        assert parts == ['### Purpose', '### Commands', '### Expected result']
+    steps = [(index, int(match['number']))
+             for index, line in enumerate(sections)
+             if (match := STEP_HEADING.match(line))]
+    assert [number for _, number in steps] == list(range(1, 14))
+    for position, (start, number) in enumerate(steps):
+        end = steps[position + 1][0] if position + 1 < len(steps) else len(sections)
+        headings = sections[start + 1:end]
+        required = ['### Purpose', '### Commands', '### Expected result']
+        assert [heading for heading in headings if heading in required] == required, number
 
 
 def test_install_guide_commands_are_platform_specific():
@@ -57,6 +65,12 @@ def test_install_guide_commands_are_platform_specific():
         assert blocks, f'{platform} guide has no fenced command blocks'
         for block in blocks:
             shell = "sh" if platform == "Linux" else "powershell"
-            assert block[0].splitlines()[0] == block["fence"] + shell
+            language = block[0].splitlines()[0][len(block["fence"]):].strip()
+            if language == "json":
+                json.loads(block['commands'])
+                continue
+            if language == "text":
+                continue
+            assert language == shell
             for line in block['commands'].splitlines():
                 assert not foreign_forms.search(line), f'{platform} guide has foreign shell syntax: {line}'

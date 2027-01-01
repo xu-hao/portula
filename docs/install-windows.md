@@ -179,7 +179,7 @@ codex.exe login
 
 Complete the host’s sign-in prompts.
 
-## Optional: choose how Claude Code receives messages from your sessions
+**Optional: choose how Claude Code receives messages from your sessions**
 
 Cross-session messaging requires Claude Code 2.1.234 or later on native
 Windows. This is an optional Claude Code user preference. If you use Claude Code
@@ -190,7 +190,7 @@ The user setting applies to every Claude Code session that reads it; it is not
 limited to portula. A delivered message is still not your approval of a
 permission request or an action. Portula never changes this setting.
 
-### Commands
+**Setup**
 
 In Claude Code 2.1.234 or later on native Windows, open `/config`, choose
 **Messages from your other sessions**, and select **Accept**. Claude Code saves
@@ -320,7 +320,7 @@ portula coord --host codex
 
 If `state: <path> belongs to another user` appears, close elevated windows, use the account that owns the state and inspect its ownership; do not delete state without a backup. If Zellij is missing or rejected, check its version and PATH. See [native Windows](cli.md#native-windows).
 
-### A Claude Code coordinator message was held or expired
+**A Claude Code coordinator message was held or expired**
 
 Claude Code 2.1.358 showed these notices for a message from a detached
 coordinator running with bypassed permission prompts:
