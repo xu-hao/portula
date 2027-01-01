@@ -240,6 +240,33 @@ project row as its parent. A later hook with only the shared root preserves
 the assigned worker parent. An Antigravity worker can identify its project
 from the parent conversation ID. See the [worked bootstrap](coordinator-work-tree.md#project-boundary).
 
+### Project labels on replay
+
+The goal is zero accidental label changes per repeated hook. A project label
+describes the task, while the host agent type describes how it runs. Replaying
+`general-purpose` used to erase `billing: ship billing` in one hook even though
+the project slug stayed `billing`.
+
+The rule assumes the host identifies the same node and it remains a
+`project-coordinator`. The hook first checks for a valid explicit
+`PORTULA_LABEL`. Without one, the store reads the current label in the same
+transaction that refreshes the row. This keeps a concurrent `org update` edit
+made after parent lookup. Only an empty label needs the host default.
+
+| Stored project label | Explicit label | Host type | Result |
+| --- | --- | --- | --- |
+| None | None | `general-purpose` | `general-purpose` |
+| `general-purpose` | `Billing launch` | `general-purpose` | `Billing launch` |
+| `Billing launch` | None | `general-purpose` | `Billing launch` |
+
+The store cannot tell whether an earlier label came from a person or the
+host. Even a stale default therefore stays until explicitly replaced. To
+repair an already lost task label, use `portula org update NODE --label TEXT`.
+Worker role and label rules stay separate.
+
+Reproduce the table and the native bootstrap with
+`python3 -m pytest tests/test_org_hierarchy.py -k 'project_hook or native_project_bootstrap'`.
+
 ## Ending the host whose baton has left
 
 The protocol above decides who is *recorded* as holder. The old holder's TUI is still open in

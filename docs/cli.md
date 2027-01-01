@@ -1245,6 +1245,10 @@ rules, with worked cases and limits.
   or failed probe is reported with its reason and does not raise. With no snapshot source at
   all (`agr` absent, or `quota_cmd = []`) no snapshot is returned. A quota command that
   fails is still an error.
+- An unavailable default `agr` reports `agr_not_found` when the executable lookup finds
+  nothing, or `agr_refused` when it finds a Windows batch-file path that `cmd.exe` would
+  alter. The reason and detail preserve that lookup's result if `PATH` changes afterward;
+  a later refresh searches again.
 - `evaluate_hard_exhaustion` reports the active host as exhausted when its `session_5h` or
   `weekly_7d` window is at 100% used and has not reset, or when it is `rate_limited`. Unknown
   usage and low but nonzero headroom are not exhaustion. An eligible target passes the
@@ -1348,6 +1352,10 @@ The plugin registers `portula hook session-start` for Claude Code and Codex
     preserves the worker's explicit role, label and project. Only a descendant can
     replace that parent through `PORTULA_PARENT_NODE`. After a project moves, the
     worker inherits its recorded parent's current baton on refresh.
+    For a returning native project coordinator, an explicit `PORTULA_LABEL`
+    takes precedence. Otherwise the host agent type fills only a missing label.
+    Use `portula org update NODE --label TEXT` to change a recorded label.
+    See [project labels on replay](baton-protocol.md#project-labels-on-replay).
     A helper whose initial role would be a leaf or reviewer directly under a live
     portfolio gets `{}` and no row. Native Claude workers share the portfolio session
     ID, so the project coordinator registers its worker with

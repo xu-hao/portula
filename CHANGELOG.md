@@ -7,6 +7,10 @@
 - Add matching standalone Linux and Windows install guides, linked from the quickstart,
   with plugin installation commands for Codex, Claude Code, and Antigravity (#99).
 
+- Quota refresh keeps an unavailable default `agr` lookup's failure kind, so `agr_not_found`
+  and `agr_refused` stay consistent with their details even when `PATH` changes immediately
+  after the lookup. Failed resolution no longer searches a second time (#137).
+
 - Recreating an active Codex coordinator whose session-start hook has not recorded a
   conversation ID now opens Codex's resume picker. Choose the coordinator conversation;
   once its trusted hook records the ID, later attaches resume it directly. Fresh starts,
@@ -375,6 +379,10 @@
   unchanged.
 
 ### Fixed
+
+- Preserve a native project coordinator's assigned label when a repeated
+  session-start hook supplies only the host agent type. An explicit
+  `PORTULA_LABEL` can still change it (#135).
 
 - The POSIX plugin check skips empty `PATH` entries and excludes checkout
   directories and executable targets by filesystem identity. Explicit relative

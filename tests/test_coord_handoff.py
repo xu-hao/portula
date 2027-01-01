@@ -209,6 +209,7 @@ sys.exit(1 if "has-session" in args or "display-message" in args else 0)
 LIVE_TMUX = """
 import json, sys
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 args = sys.argv[1:]
 here = Path(__file__).parent
 with open(here / "tmux_calls.jsonl", "a", encoding="utf-8") as fh:
@@ -222,9 +223,15 @@ elif target not in live:
     sys.exit(1)
 elif "kill-session" in args:
     del live[target]
-elif "display-message" in args:
-    print(0, "$" + target, 1, live[target])
-path.write_text(json.dumps(live))
+else:
+    if "display-message" in args:
+        print(0, "$" + target, 1, live[target])
+    sys.exit(0)
+# Reattaching callers can probe without the start lock. Keep probes read-only
+# and publish each changed session table in one step so they never see partial JSON.
+with NamedTemporaryFile("w", dir=here, delete=False) as tmp:
+    json.dump(live, tmp)
+Path(tmp.name).replace(path)
 """
 
 
