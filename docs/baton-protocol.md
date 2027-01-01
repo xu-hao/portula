@@ -101,6 +101,66 @@ Omitting `baton_holder` would accept the sixth row. Omitting the managed check w
 the fifth. When a baton leaves a session, only rows with `baton_holder = 1` are marked
 released, so a delegated session keeps working even if a baton names its ID.
 
+## Recovering the coordinator's conversation
+
+**Objective:** recreate an exited Codex coordinator with zero automatic selections of an
+unknown conversation. A **session-start hook** is the host's notification that a conversation
+has started: one notification carrying `conv-1` lets portula save that exact ID. Codex can
+exit before the plugin is trusted or the hook runs, leaving an active baton with no ID.
+The recovery rule trades automatic reopening for one choice in Codex's resume picker, the
+interactive list of saved conversations.
+
+The rule assumes that the hook reports the coordinator's own ID, that the saved conversation
+still exists, and that Codex supports its normal `resume` picker. It uses only the baton;
+it does not read Codex's conversation files. The process identity and conversation ownership
+checks described above still apply when a chosen conversation reports its hook.
+
+Start with generation 1 and no conversation ID. Its status is `pending_launch`, meaning
+that the pane has not activated this generation. The pane records `active` and launches
+fresh Codex. If it exits without a hook, the ID is still absent, but the status is now
+`active`. A later attach therefore runs `codex resume` without an ID and lets the operator
+choose the coordinator conversation. If its trusted hook reports `conv-1`, the baton keeps
+generation 1 and records `conv-1`; the next attach names that exact ID. No generation is
+added because this is the same holder, rather than a handoff.
+
+| Codex baton before activation | Saved ID | Pending prompt | Host command |
+| --- | --- | --- | --- |
+| First launch or explicit replacement, `pending_launch` | absent | absent | `codex --no-daemon` |
+| New launch or handoff, `pending_launch` | absent | `Continue.` | `codex --no-daemon Continue.` |
+| Reattach, `active` | absent | absent | `codex resume --no-daemon` |
+| Reattach, `active` | absent | `- Continue.` | `codex --no-daemon -- '- Continue.'` |
+| Reattach, `active` | `conv-1` | absent | `codex resume --no-daemon conv-1` |
+| Handoff or reattach | `conv-1` | `Continue.` | `codex resume --no-daemon conv-1 Continue.` |
+
+The table shows a Codex with `--no-daemon`; the option is omitted when `codex --help` does
+not advertise it. The decision uses the status **before activation**, because a first
+launch also becomes `active` before its host starts. `--force-new` creates a new
+`pending_launch` generation and must stay fresh. A pending prompt without an ID must also
+stay fresh: `codex resume` has an optional positional session ID, so appending `Continue.`
+would treat the prompt as the ID. A leading `-` gets the `--` option terminator as usual.
+A known ID takes precedence and receives the prompt after that ID.
+
+An automatic choice based on the most recent conversation could open a newer, unrelated
+chat from the same directory. The picker requires an explicit choice instead. If it exits
+or fails while the ID is still unknown, portula makes no replacement launch; another attach
+offers the picker again. The existing one-replacement rule applies only to a failed resume
+of a known ID. Once a hook records a choice, later attaches use it directly. A conversation
+already owned by another open baton is refused by the hook and never replaces this baton's ID.
+
+Missing hook data remains a limit: the picker cannot prove which unowned conversation the
+operator should choose, and a hook that remains disabled cannot save that choice. `active`
+records activation, not successful host startup, so a host that failed before creating any
+conversation can also lead to the picker. The operator can start fresh explicitly with
+`portula coord --force-new`. There is no cross-machine conversation lookup or automatic
+repair of deleted host history. These limits are independent of refresh timing, runtime,
+and quota: none of those values participates in this recovery decision.
+
+The CLI regression in `tests/test_conversation_resume.py` recomputes the cold start,
+missing-hook recovery, chosen-ID resume, pending-prompt and picker-exit scenarios using
+stand-in hosts. `tests/test_codex_shared_server.py` checks the printed attach plan and the
+launch sequence with and without `--no-daemon`. Run both with
+`python -m pytest -q tests/test_conversation_resume.py tests/test_codex_shared_server.py`.
+
 ## Which role does a session get?
 
 A new baton is one layer below its parent, unless `--role` says otherwise. The lowest

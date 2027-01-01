@@ -331,11 +331,22 @@ def claude_session_title(name: str, generation: object) -> str:
     return f"portula coord ({name} · gen {generation})"
 
 
+def _use_codex_resume_picker(baton: Mapping[str, object]) -> bool:
+    """Recover an active Codex without guessing which conversation its missing hook would record."""
+    return (
+        baton["host"] == "codex"
+        and baton["status"] == "active"
+        and baton["session_id"] is None
+        and baton["pending_prompt"] is None
+    )
+
+
 def build_host_argv(
     baton: Mapping[str, object],
     *,
     claude_session_id: str | None = None,
     codex_alone: bool = False,
+    codex_resume_picker: bool = False,
 ) -> list[str]:
     """Build the interactive host argv the coordinator tmux pane runs for *baton*."""
     host = str(baton["host"])
@@ -349,7 +360,7 @@ def build_host_argv(
             argv = ["claude", "--session-id", claude_session_id or "<session_uuid>", "-n", title]
         return _append_positional_prompt(argv, prompt)
     if host == "codex":
-        base = ["codex", "resume"] if session_id else ["codex"]
+        base = ["codex", "resume"] if session_id or codex_resume_picker else ["codex"]
         if codex_alone:
             base.append("--no-daemon")
         if session_id:
@@ -372,7 +383,9 @@ def build_attach_plan(
         # A plan is only shown. If Codex cannot answer, starting the pane reports it.
         with contextlib.suppress(PortulaError):
             codex_alone = codex_runs_alone(env)
-    argv = build_host_argv(baton, codex_alone=codex_alone)
+    argv = build_host_argv(
+        baton, codex_alone=codex_alone, codex_resume_picker=_use_codex_resume_picker(baton)
+    )
     return {
         "argv": argv,
         "command": shlex.join(argv),
@@ -1112,6 +1125,8 @@ def run_coord_loop(
         # Asked at every launch, since Codex may have been updated while the pane was open.
         codex_alone = host == "codex" and codex_runs_alone(child_env)
 
+        # Decide before activation: a first launch must stay fresh after pending_launch becomes active.
+        codex_resume_picker = _use_codex_resume_picker(baton)
         try:
             new_sid: str | None = None
             if host == "claude" and baton["session_id"] is None:
@@ -1148,7 +1163,8 @@ def run_coord_loop(
         if new_sid is not None:
             launch_baton["session_id"] = None
         attach_argv = build_host_argv(
-            launch_baton, claude_session_id=new_sid, codex_alone=codex_alone
+            launch_baton, claude_session_id=new_sid, codex_alone=codex_alone,
+            codex_resume_picker=codex_resume_picker,
         )
 
         if tmux_target is not None:
