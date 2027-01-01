@@ -220,14 +220,14 @@ def test_every_codex_launch_uses_the_option_if_that_codex_has_it(codex: Codex, h
     plan = codex.claim("cdx", "--prompt", "- Go")["attach_plan"]
     assert plan["argv"] == ["codex", *option, "--", "- Go"]
     codex.coordinator("cdx")
-    assert codex.ok("attach", "--name", "cdx")["host_argv"] == ["codex", *option]
+    assert codex.ok("attach", "--name", "cdx")["host_argv"] == ["codex", "resume", *option]
     codex.coordinator("cdx")  # the pane is started again
     moved = codex.ok("handoff", "--to", "codex", "--name", "cdx", "--resume-session-id", "t-1", "--prompt", "Next")
     assert moved["attach_plan"]["argv"] == ["codex", "resume", *option, "t-1", "Next"]
     codex.coordinator("cdx")
     codex.coordinator("cdx")
     assert codex.launches() == [
-        [*option, "--", "- Go"], option, ["resume", *option, "t-1", "Next"], ["resume", *option, "t-1"]
+        [*option, "--", "- Go"], ["resume", *option], ["resume", *option, "t-1", "Next"], ["resume", *option, "t-1"]
     ]
 
 
