@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import stat
@@ -425,41 +426,30 @@ def test_detach_names_the_util_linux_tool_that_is_missing(
     assert not (portfolio.run_dir / "pid").exists()
 
 
-def launch_calls() -> dict[str, str]:
-    """The reference's table of what to call ``detach`` with, by program."""
-    calls = {}
-    for line in REFERENCE.read_text(encoding="utf-8").splitlines():
-        if line.startswith("| ") and "| `detach " in line:
-            program, call = (cell.strip() for cell in line.strip("|").split("|"))
-            calls[program] = call.strip("`")
-    return calls
-
-
-LAUNCH_ARGV = {
-    "agroute": ["exec", "--output-file", "{dir}/worker.jsonl", "--stderr-file", "{dir}/worker.err",
-                "route-0123456789ab"],
-    "Claude Code": ["-p", "--verbose", "--output-format", "stream-json", "--", "{brief}"],
-    "Codex": ["exec", "--json", "--", "{brief}"],
-    "Antigravity": ["--output-format", "stream-json", "-p", "{brief}"],
+PLAN_ARGV = {
+    "agr": ["exec", "--output-file", "{dir}/worker.jsonl", "--stderr-file", "{dir}/worker.err",
+            "route-0123456789ab"],
+    "claude": ["-p", "--verbose", "--output-format", "stream-json", "--", "{brief}"],
+    "codex": ["exec", "--json", "--", "{brief}"],
+    "agy": ["--output-format", "stream-json", "-p", "{brief}"],
 }
 
 
-@pytest.mark.parametrize("program", LAUNCH_ARGV)
-def test_each_listed_launch_call_reaches_its_program(
+@pytest.mark.parametrize("program", PLAN_ARGV)
+def test_detach_passes_resolved_plan_argv_to_its_program(
     tmp_path: Path, repo: Path, program: str  # noqa: F811
 ) -> None:
     portfolio = Portfolio(tmp_path, repo)
     brief = 'Role: project-coordinator\nGoal: keep "Retry-After"; leave $HOME alone'
     portfolio.run_dir.mkdir(parents=True)
     (portfolio.run_dir / "brief.md").write_text(brief + "\n", encoding="utf-8")
-    calls = launch_calls()
-    assert list(calls) == list(LAUNCH_ARGV)
+    plan_argv = [program, *(part.format(dir=portfolio.run_dir, brief=brief) for part in PLAN_ARGV[program])]
 
-    done = portfolio.run(calls[program].replace("<route_id>", "route-0123456789ab"))
+    done = portfolio.run(f"detach {shlex.join(plan_argv)}")
     assert done.returncode == 0, done.stderr
     wait_for(portfolio.record_path.is_file, "the stand-in host")
     argv = json.loads(portfolio.record_path.read_text(encoding="utf-8"))["argv"]
-    assert argv == [part.format(dir=portfolio.run_dir, brief=brief) for part in LAUNCH_ARGV[program]]
+    assert argv == plan_argv[1:]
 
 
 @pytest.mark.parametrize("shell", SHELLS)
