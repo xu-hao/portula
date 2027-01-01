@@ -1513,36 +1513,54 @@ def test_native_worker_follows_reparented_cli_project(repo: Path, host: str) -> 
     assert node is not None and node["status"] == "done"
 
 
-def test_native_claude_worker_keeps_explicit_project_parent_on_refire(repo: Path) -> None:
+@pytest.mark.parametrize("host", ["claude", "agy"])
+def test_native_project_bootstrap_and_worker_dispatch(repo: Path, host: str) -> None:
     store = store_for(repo)
-    store.start_baton(name="portfolio", host="claude", start_dir=repo, session_id="root", status="active")
+    store.start_baton(name="portfolio", host=host, start_dir=repo, session_id="root", status="active")
 
-    def fire(agent: str, *, role: str | None = None, parent: str | None = None) -> None:
-        env = {}
-        if role is not None:
-            env["PORTULA_ROLE"] = role
-        if parent is not None:
-            env["PORTULA_PARENT_NODE"] = parent
-        code, _, err = run_cli(
-            ["hook", "session-start", "--host", "claude"], cwd=repo,
-            stdin_text=json.dumps({"session_id": "root", "agent_id": agent, "agent_type": "reviewer"}),
-            env=env,
+    def fire(payload: dict[str, str]) -> None:
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", host], cwd=repo, stdin_text=json.dumps(payload),
         )
-        assert (code, err) == (0, "")
+        assert (code, json.loads(out), err) == (0, {}, "")
 
-    project = "claude:root:proj-a"
-    worker = "claude:root:worker-b"
-    fire("proj-a", role="project-coordinator")
-    fire("worker-b", role="leaf-worker", parent=project)
-    project_node = store.get_org_node(project)
-    assert project_node is not None and project_node["parent_node_id"] == "baton:portfolio"
-    node = store.get_org_node(worker)
-    assert node is not None and (node["parent_node_id"], node["role"]) == (project, "leaf-worker")
-    run_json(["org", "update", worker, "--label", "Issue #9"], cwd=repo)
-    fire("worker-b")
+    if host == "claude":
+        project_payload = {"session_id": "root", "agent_id": "proj-a", "agent_type": "general-purpose"}
+        worker_payload = {**project_payload, "agent_id": "worker-b"}
+        project, worker = "claude:root:proj-a", "claude:root:worker-b"
+        project_sid, agent = "root", "proj-a"
+    else:
+        project_payload = {"conversationId": "proj-a", "parentConversationId": "root"}
+        worker_payload = {"conversationId": "worker-b", "parentConversationId": "proj-a"}
+        project, worker = "agy:proj-a", "agy:worker-b"
+        project_sid, agent = "proj-a", None
+
+    fire(project_payload)
+    run_json(
+        ["org", "update", project, "--role", "project-coordinator",
+         "--project", "billing", "--label", "billing: ship billing"], cwd=repo,
+    )
+    nodes = run_json(["org", "--project", "billing"], cwd=repo)["nodes"]
+    row, = [n for n in nodes if n["node_id"] == project]
+    assert (row["parent_node_id"], row["role"], row["status"], row["project"]) == (
+        "baton:portfolio", "project-coordinator", "active", "billing",
+    )
+    assert (row["host"], row["session_id"], row["agent_id"]) == (host, project_sid, agent)
+
+    fire(worker_payload)
+    if host == "claude":
+        run_json(
+            ["org", "register", "--role", "leaf-worker", "--host", host, "--session-id", "root",
+             "--agent-id", "worker-b", "--parent", project, "--label", "Issue #9"], cwd=repo,
+        )
+    else:
+        run_json(["org", "update", worker, "--label", "Issue #9"], cwd=repo)
+    fire(worker_payload)
     node = store.get_org_node(worker)
     assert node is not None
-    assert (node["parent_node_id"], node["role"], node["label"]) == (project, "leaf-worker", "Issue #9")
+    assert (node["parent_node_id"], node["role"], node["project"], node["label"]) == (
+        project, "leaf-worker", "billing", "Issue #9",
+    )
     run_json(["org", "done", project, "--recursive"], cwd=repo)
     node = store.get_org_node(worker)
     assert node is not None and node["status"] == "done"

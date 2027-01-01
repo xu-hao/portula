@@ -91,21 +91,25 @@ def done(cwd: Path, state_dir: Path, node_id: str, *options: str) -> dict[str, o
     return node
 
 
+@pytest.mark.parametrize("portfolio", ["baton:portfolio", "pf:other"])
 @pytest.mark.parametrize("role", ["leaf-worker", "reviewer"])
 @pytest.mark.parametrize("operation", ["register", "reparent"])
 def test_active_portfolio_does_not_register_leaf_or_reviewer_as_child(
-    tmp_path: Path, role: str, operation: str
+    tmp_path: Path, portfolio: str, role: str, operation: str
 ) -> None:
     state_dir = tmp_path / "state"
-    seed_portfolio(tmp_path, state_dir)
+    if portfolio == "baton:portfolio":
+        seed_portfolio(tmp_path, state_dir)
+    else:
+        register(tmp_path, state_dir, portfolio, "portfolio-coordinator", project=None)
     node_id = f"{role}:direct"
     if operation == "register":
         argv = ["org", "register", "--id", node_id, "--role", role,
-                "--parent", "baton:portfolio", "--project", "release-24", "--json"]
+                "--parent", portfolio, "--project", "release-24", "--json"]
     else:
-        register(tmp_path, state_dir, "project:release-24", "project-coordinator", parent="baton:portfolio")
+        register(tmp_path, state_dir, "project:release-24", "project-coordinator", parent=portfolio)
         register(tmp_path, state_dir, node_id, role, parent="project:release-24")
-        argv = ["org", "update", node_id, "--parent", "baton:portfolio", "--json"]
+        argv = ["org", "update", node_id, "--parent", portfolio, "--json"]
     before = run_json(["org", "events"], cwd=tmp_path, state_dir=state_dir)
 
     code, out, err = run_cli(argv, cwd=tmp_path, state_dir=state_dir)
