@@ -141,8 +141,9 @@
   `--json` result says why its host was ended (`stopped_for`), and `supervisor.log`
   holds what the loop said. Existing stores gain the trigger, with every row kept, the
   first time a command of this version writes to them. The quota command no longer
-  inherits the terminal of its caller, and a live refresh that finds `agr` only as a
-  batch file that it must refuse reports `agr_refused`, no longer `agr_not_found`. The
+  inherits the terminal of its caller. A live refresh reports `agr_refused` when it
+  finds `agr` on `PATH` as a batch file whose path `cmd.exe` would alter; `agr_not_found`
+  remains for an `agr` absent from `PATH` (#77, #93). The
   `coordinator-handoff` and `portfolio-coordinator` skills now say that the managed
   pane switches hosts by itself after a handoff or release, with a manual exit only as
   the fallback outside a supervised session. `docs/baton-protocol.md` derives the
