@@ -55,7 +55,7 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.check == 'suite' }}
         run: |
           $root = $env:PORTULA_WINDOWS_TEST_ROOT
-          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -v -ra --tb=short -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py tests
+          & "$root\venv\Scripts\python.exe" scripts/run-windows-tests.py -v -ra --tb=short -o pythonpath= --basetemp "$root\p" --ignore=tests/test_windows_native.py --ignore=tests/bench_portfolio_dispatch.py tests
       - name: Remove the disposable test directory
         if: ${{ always() }}
         run: |
