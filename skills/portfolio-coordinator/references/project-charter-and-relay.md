@@ -269,6 +269,14 @@ as_project() {
       "$@"
 }
 
+# An unreaped exit still accepts signal zero. Verify the process state before waiting.
+detached_alive() {
+  pid=$(cat "$dir/pid" 2>/dev/null) || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  state=$(ps -o stat= -p "$pid" 2>/dev/null) || return 0
+  case "$state" in Z*|X*) return 1;; *) return 0;; esac
+}
+
 # Start "$@" detached: a session and process group of its own, not a child of this
 # shell, no terminal, output in $dir/launch.log, its PID (also its group ID) in $dir/pid.
 detach() (
@@ -277,6 +285,10 @@ detach() (
   done
   route=
   if [ "${1##*/}" = agr ]; then
+    [ -n "${registry:-}" ] && [ -r "$registry" ] || {
+      echo "detach: supply the private portfolio registry and current owner status" >&2
+      exit 2
+    }
     for arg in "$@"; do case "$arg" in route-*) route=$arg;; esac; done
     [ -n "$route" ] && [ -n "${task:-}" ] && [ -n "${checkpoint:-}" ] || {
       echo "detach: give the resolved route, task and checkpoint before launch" >&2
@@ -288,7 +300,7 @@ detach() (
   # One launch at a time from this folder, so that check and start cannot interleave.
   exec 9>"$dir/lock"
   flock -n 9 || { echo "detach: another launch is using $dir" >&2; exit 1; }
-  if kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null; then
+  if detached_alive; then
     echo "detach: a coordinator already runs from $dir; reply to it or stop it" >&2
     exit 1
   fi
@@ -305,7 +317,7 @@ detach() (
       [ -n "$route" ] || exit 0
       portula recover track --pid "$(cat "$dir/pid")" --task "$task" --route "$route" \
         --checkpoint "$checkpoint" --pending-question "${pending_question:-}" \
-        --registry "${registry:-}" --watch 9>&- || {
+        --registry "$registry" --watch 9>&- || {
         echo "detach: inspect the existing launch and route; do not launch a duplicate" >&2
         exit 1
       }
@@ -327,7 +339,7 @@ register_detached() {
 # With no PID to watch it fails, so that a missing setting is not read as an exit.
 watch_detached() {
   [ -s "${dir:?set dir to the run folder}/pid" ] || { echo "watch_detached: no PID in $dir/pid" >&2; return 2; }
-  while kill -0 "$(cat "$dir/pid")" 2>/dev/null; do sleep 30; done
+  while detached_alive; do sleep 30; done
 }
 
 # Stop the coordinator and everything still in its process group. A process that
@@ -375,7 +387,14 @@ and never add permission-bypass flags yourself.
 
 ### Record and recover
 
-Use the private JSON portfolio registry below. Set `registry` to its absolute
+For routed recovery the private JSON portfolio registry below is mandatory.
+Before launch, reserve the project with `status: active`, `org_node_id: null` and
+an `agr-route` handle containing the full planned route ID. Record the real
+`org_node_id` after the launch receipt. For a delegated ticket keep that project
+ID and record current ticket-specific holds in `tasks[task].pending_question`.
+Ensure the charter explicitly records `pending_question: null` only after
+checking the owner thread and ticket. Missing, blank, uncertain or obsolete
+authority never clears a wait. Preserve any open question before ending a turn. Set `registry` to its absolute
 path and `pending_question` from the current charter or task before every launch.
 Write changes atomically. Record owner questions with `--pending-question` on the
 same live binding **before** a wait. A checkpoint refresh cannot clear a hold.
@@ -397,7 +416,7 @@ run folder, checkout, contact and handle in the registry. From the launch shell:
 
 ```sh
 portula recover track "$node_id" --task "$task" --route "$route_id" \
-  --pid "$(cat "$dir/pid")" --checkpoint "$checkpoint" --watch
+  --pid "$(cat "$dir/pid")" --checkpoint "$checkpoint" --registry "$registry" --watch
 ```
 
 Enroll only routes approved for automatic continuation. For a new cost,

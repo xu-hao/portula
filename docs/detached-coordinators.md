@@ -321,16 +321,19 @@ before this check and before state-file writes.
 
 ## Recovering an interrupted assignment
 
-A structured hold survives subsequent checkpoint updates. When the portfolio
-enrolls a JSON registry, the watcher reads the current assignment and its
+A structured hold survives later checkpoint updates. The standard routed launcher
+requires the private JSON registry before it starts a child. The watcher reads the
+current assignment and its
 ancestors' project and charter `pending_question` values both at exit and after
-route checks. Each must be clear. A missing registry or disputed owner prevents
+route checks. Each must be clear. A missing registry, absent question field or disputed owner prevents
 delivery. A recorded hold wins over an old `active` org row. Plain checkpoint
 wording such as `pending question` also suppresses delivery. The fallback cannot
 understand every language. Preserve the structured registry when answering.
 
 
-The same routed `detach` template registers projects and workers before returning.
+The routed `detach` template requires the private JSON registry before starting,
+then registers projects and workers before returning. Unknown owner evidence
+never grants automatic continuation.
 It waits for the exact session hook beneath the live launcher, then verifies the
 route before installing the detached watch. A missing hook or uncertain launch
 requires inspection of the existing route. A checkpoint that records an owner
@@ -482,9 +485,9 @@ How each assumption can fail:
 5. **Headless permissions:** work that needs a permission nobody configured stalls or fails. The
    skill never adds permission-bypass flags; the question goes to the owner.
 6. **Orphans nobody collects:** in a container whose PID 1 never waits for them, a finished
-   coordinator stays a **zombie**, a process that has exited but is still listed. `kill -0` counts it
-   as running, so `detach` refuses and `watch_detached` never returns. `ps` shows its state as `Z`;
-   remove `$dir/pid` after that look.
+   coordinator stays a **zombie**, a process that has exited but is still listed. `kill -0` sees it.
+   Both the launcher and legacy watcher check process state and the routed watcher checks
+   state with the bound worker. A zombie alone cannot prove recovery is authorized.
 7. **A helper hooks first:** it is recorded as the coordinator and the real one is not. Nothing
    detects this; read `portula org` after a launch and [correct it](#correcting-a-helper-that-arrived-first).
    The first-session rule protects only against sessions that arrive after the coordinator.

@@ -209,7 +209,7 @@ class Portfolio:
         )
 
     def script(self, body: str) -> str:
-        variables = f"project={PROJECT}\ngoal='{GOAL}'\ndir='{self.run_dir}'\n"
+        variables = f"registry='{self.folder}/portfolio.json'\nproject={PROJECT}\ngoal='{GOAL}'\ndir='{self.run_dir}'\n"
         return f"{template()}\n{variables}{body}\n"
 
     def run(self, body: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -647,6 +647,11 @@ def test_report_what_a_shared_session_id_costs(tmp_path: Path, repo: Path, kept:
 
 def routed(tmp_path: Path, repo: Path, *, auto: bool = False, arguments: str = "agr exec route-one", instance: Portfolio | None = None) -> tuple[Portfolio, dict]:
     portfolio = instance or Portfolio(tmp_path, repo)
+    portfolio.registry = tmp_path / "portfolio.json"
+    portfolio.registry.write_text(json.dumps({
+        "baton": portfolio.pane["PORTULA_BATON_NAME"],
+        "projects": {PROJECT: {"status": "active", "org_node_id": "claude:child-1", "pending_question": None}},
+    }))
     if not auto:
         record = portfolio.launch(FAKE_HOOK="1")
         (repo / "launch").write_text(str(record["pid"]))
@@ -695,7 +700,7 @@ elif sys.argv[1] == 'send':
         assert result.returncode == 0, result.stderr
         wait_for(portfolio.record_path.exists, "routed project")
         return portfolio, json.loads(portfolio.record_path.read_text())
-    tracked = portfolio.run('portula recover track claude:child-1 --route route-one '
+    tracked = portfolio.run('portula recover track claude:child-1 --route route-one --registry "$registry" '
                             '--pid "$(cat "$dir/pid")" --task issue-1 --checkpoint "pending check-7"')
     assert tracked.returncode == 0, tracked.stderr
     return portfolio, record
@@ -768,7 +773,7 @@ def test_worker_exit_with_a_living_supervisor_and_an_unreaped_pid(
         added = portfolio.run("as_project portula org register --id codex:ticket --role leaf-worker "
                               f"--parent claude:child-1 --host codex --session-id ticket --pid {worker.pid} --label issue-2")
         assert added.returncode == 0, added.stderr
-        tracked = portfolio.run(f"portula recover track codex:ticket --route route-two --pid {worker.pid} "
+        tracked = portfolio.run(f'portula recover track codex:ticket --route route-two --registry "$registry" --pid {worker.pid} '
                                 "--task issue-2 --checkpoint 'PR pending gate-4'")
         assert tracked.returncode == 0, tracked.stderr
         assert portfolio.run("portula recover scan").stdout == ""
@@ -906,23 +911,53 @@ def test_active_row_with_an_unanswered_question_stays_parked(tmp_path: Path, rep
     assert portfolio.run("portula recover scan").stdout == ""
     assert not (repo / "messages").exists()
 
-@pytest.mark.parametrize("scope", ["project", "charter"])
+@pytest.mark.parametrize("scope", ["project", "charter", "ticket"])
 def test_registry_hold_arriving_after_launch_prevents_dispatch(
     tmp_path: Path, repo: Path, scope: str  # noqa: F811
 ) -> None:
     portfolio, record = routed(tmp_path, repo)
-    question = tmp_path / "registry.json"
+    question = portfolio.registry
     project = {"status": "active", "org_node_id": "claude:child-1", "pending_question": None, "charter": {}}
-    snapshot = {"baton": "ops", "projects": {PROJECT: project}}
+    snapshot = {"baton": portfolio.pane["PORTULA_BATON_NAME"], "projects": {PROJECT: project}}
     question.write_text(json.dumps(snapshot))
     update = portfolio.run('portula recover track claude:child-1 --route route-one '
                            '--pid "$(cat "$dir/pid")" --task issue-1 --checkpoint "retained gate-7" '
                            f'--registry "{question}"')
     assert update.returncode == 0, update.stderr
-    (project if scope == "project" else project["charter"])["pending_question"] = "Which billing option?"
+    project["tasks"] = {"issue-1": {}}
+    source = {"project": project, "charter": project["charter"], "ticket": project["tasks"]["issue-1"]}[scope]
+    source["pending_question"] = "Which billing option?"
     question.write_text(json.dumps(snapshot))
     crash(repo, record)
     for _ in range(2):
         assert portfolio.run("portula recover scan").returncode == 0
     assert not (repo / "messages").exists()
     assert json.loads(portfolio.run("portula recover status").stdout)["claude:child-1"]["state"] == "parked"
+
+def test_routed_detach_without_charter_evidence_never_starts(tmp_path: Path, repo: Path) -> None:  # noqa: F811
+    portfolio = Portfolio(tmp_path, repo)
+    attempt = portfolio.run("unset registry pending_question; task=release; checkpoint='gate retained'; "
+                            "detach agr exec route-unverified")
+    assert attempt.returncode != 0
+    assert not (portfolio.run_dir / "pid").exists()
+    assert not portfolio.record_path.exists()
+
+
+@pytest.mark.parametrize("evidence", ["unknown", "question", "removed"])
+def test_default_detach_requires_explicit_approval_state_on_exit(
+    tmp_path: Path, repo: Path, evidence: str  # noqa: F811
+) -> None:
+    portfolio, record = routed(tmp_path, repo, auto=True)
+    roster = json.loads(portfolio.registry.read_text())
+    entry = roster["projects"][PROJECT]
+    if evidence == "unknown":
+        del entry["pending_question"]
+    else:
+        entry["pending_question"] = "Which release date?"
+    portfolio.registry.write_text(json.dumps(roster))
+    if evidence == "removed":
+        portfolio.registry.unlink()
+    crash(repo, record)
+    wait_for(lambda: json.loads(portfolio.run("portula recover status").stdout)["claude:child-1"]["state"]
+             in ("parked", "blocked"), "automatic owner hold")
+    assert not (repo / "messages").exists()

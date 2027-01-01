@@ -169,10 +169,14 @@ routing environment. After registration and route attachment:
 
 ```sh
 portula recover track "$node" --task "$ticket" --pid "$launch_pid" --route "$route" \
-  --checkpoint "$checkpoint" --watch
+  --checkpoint "$checkpoint" --registry "$registry" --watch
 ```
 
-Use `--registry "$registry"` to bind the live private JSON portfolio registry.
+The routed launcher requires the live charter before starting. Immediately before launch,
+record `org_node_id: null` with the approved route as the `agr-route` handle.
+Confirm the exact org ID on receipt. Mirror retained ticket owner holds in
+`tasks[task].pending_question`. Missing or disputed evidence stops recovery.
+New bindings require `--registry "$registry"` to bind the live private JSON portfolio registry.
 Each project entry under `projects` records `org_node_id`, `status` and
 `pending_question` (null when settled). Portula reads the entry and nested
 charter before delivery. `--pending-question TEXT` persists a local hold across

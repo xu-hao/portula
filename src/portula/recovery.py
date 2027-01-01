@@ -82,17 +82,36 @@ def _gated(chain: list[dict], jobs: dict) -> bool:
         if (binding.get("pending_question") or _held(row["label"] or "")
                 or _held(binding.get("checkpoint", "")) or _held(binding.get("key", ["", "", ""])[2])):
             return True
-        if not binding.get("registry"):
+        if not binding:
             continue
+        if not binding.get("registry"):
+            return True
         charter_file = Path(binding["registry"])
         refuse_symlink(charter_file)
         registry = json.loads(charter_file.read_text(encoding="utf-8"))
         charter = registry["projects"][row["project"]]
+        # The first hook assigns the actual org ID during launch. A reserved charter
+        # can already bind the approved project route before that session exists.
+        assigned = charter.get("org_node_id")
+        handle = charter.get("handle")
+        root = next((n for n in chain if n["role"] == "project-coordinator"), None)
+        if not root:
+            return True
+        if assigned is None:
+            bound = jobs.get(root["node_id"], {})
+            if (not bound or not isinstance(handle, dict) or handle.get("kind") != "agr-route"
+                    or handle.get("id") != bound.get("route")):
+                return True
+        elif assigned != root["node_id"]:
+            return True
         if (registry.get("baton") != row["baton"] or charter.get("status") != "active"
-                or charter.get("org_node_id") not in {n["node_id"] for n in chain}
                 or "pending_question" not in charter or charter["pending_question"] is not None):
             return True
-        for area in (charter, charter.get("charter", {})):
+        tasks = charter.get("tasks", {})
+        if not isinstance(tasks, dict):
+            return True
+        task = tasks.get(binding["key"][2], {})
+        for area in (charter, charter.get("charter", {}), task):
             if not isinstance(area, dict) or area.get("pending_question") is not None:
                 return True
             if area.get("status", "active") != "active":
@@ -142,6 +161,8 @@ def _track(
             raise PortulaError("recover: assignment already owned by " + other["node_id"])
     if args.answered:
         raise PortulaError("recover: cannot clear an unregistered owner question")
+    if not registry:
+        raise PortulaError("recover: require the current private portfolio registry before enrollment")
     # Preserve the launch claim across a route resume, without saving the host's environment.
     entries = Path(f"/proc/{args.pid}/environ").read_bytes().split(b"\0")
     launch = next((item.split(b"=", 1)[1].decode() for item in entries
@@ -161,6 +182,8 @@ def _track(
             "checkpoint": args.checkpoint, "state": "watching"}
 
     job.update(registry=registry, pending_question=args.pending_question or None)
+    if (not job["pending_question"] and _gated(_ancestry(node, nodes), {**jobs, args.node: job})):
+        raise PortulaError("recover: require a confirmed active project and explicitly cleared owner question")
     route = _checked_route(job, env)
     worker = route.get("worker_process")
     if not isinstance(worker, dict) or type(worker.get("pid")) is not int:
@@ -374,7 +397,7 @@ def rearm_on_start(store: BatonStore, env: Mapping[str, str]) -> None:
 def recover(store: BatonStore, args: argparse.Namespace, cwd: Path, env: Mapping[str, str], out: TextIO) -> None:
     try:
         _operate(store, args, cwd, env, out)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         raise PortulaError(f"recover: verify local state and the recorded route ({exc})") from exc
 
 
@@ -414,7 +437,7 @@ def _operate(store: BatonStore, args: argparse.Namespace, cwd: Path, env: Mappin
                     previous = (job["state"], job["birth"])
                     try:
                         _reconcile(job, jobs, store, env, save)
-                    except (OSError, ValueError, subprocess.SubprocessError, PortulaError, KeyError, TypeError) as exc:
+                    except (OSError, ValueError, subprocess.SubprocessError, PortulaError, KeyError, TypeError, AttributeError) as exc:
                         job.update(state="blocked", reason=str(exc),
                                    next="Verify delivery, quota, permissions and owner before rearming or routing a successor")
                     if (job["state"], job["birth"]) != previous:
