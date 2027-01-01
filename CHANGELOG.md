@@ -31,7 +31,7 @@
   [99.4%, 100%] (the X1–X8 counterexamples are detected 256/256 [98.5%, 100%],
   and the C/N controls are accepted 416/416 [99.1%, 100%]). These exported-state
   trials do not measure whether a revision admits or refuses a CLI transition.
-  Checker rejection scores use the exit status and an unchanged event export;
+  Checker rejection scores use the exit-status class and an unchanged event export;
   diagnostic wording appears only in failure traces.
   A separate paired public-CLI probe runs 32 seeds per operation across active
   and waiting portfolios with default and custom IDs. For leaf-worker

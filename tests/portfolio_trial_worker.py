@@ -231,8 +231,11 @@ def audited(trial: Trial, expected_code: int, expected_epics: dict[str, str] | N
             events: dict[str, Any] | None = None) -> tuple[int, str, str]:
     verify_tree(trial)
     code, out, err = trial.check(events)
-    if code != expected_code or not trial.last_export_unchanged:
+    expected_class = "accepted" if expected_code == 0 else "rejected"
+    actual_class = "accepted" if code == 0 else "rejected"
+    if actual_class != expected_class or not trial.last_export_unchanged:
         trace = trial.trace(code, out, err)
+        trace += f"\nexpected exit class={expected_class}; observed exit class={actual_class}"
         trace += f"\nevent export unchanged={trial.last_export_unchanged}"
         if error is not None:
             trace += f"\nexpected diagnostic example (not part of verdict)={error!r}"

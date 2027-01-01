@@ -21,6 +21,11 @@ class RewordedRejection:
         return f"ownership check exit={code}; stderr={err}"
 
 
+class AlternateNonzeroRejection(RewordedRejection):
+    def check(self, events: object = None) -> tuple[int, str, str]:
+        return 2, "", "portula: checker rejected the fixture with another nonzero status"
+
+
 def test_correct_checker_rejection_with_reworded_diagnostic_counts_as_pass() -> None:
     trial = RewordedRejection()
 
@@ -41,3 +46,13 @@ def test_checker_rejection_with_changed_export_fails_semantic_score() -> None:
 
     with pytest.raises(AssertionError, match="event export unchanged=False"):
         audited(trial, 1, error="portfolio may dispatch only a project coordinator")
+
+
+def test_checker_rejection_uses_status_class_not_exact_nonzero_code() -> None:
+    code, out, err = audited(AlternateNonzeroRejection(), 1)
+
+    assert (code, out, err) == (
+        2,
+        "",
+        "portula: checker rejected the fixture with another nonzero status",
+    )
