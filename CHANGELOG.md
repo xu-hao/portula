@@ -23,6 +23,9 @@
   says when a configured percentage is not used, and points out a host limit of 100%. Not run
   on Windows (#111).
 
+- The contributor gate uses `python` when available and falls back to
+  `python3` on hosts that only provide that command. The Bash gate runs on Linux
+  and was tested there only; it has not been run on macOS or Windows (#115).
 
 - Windows batch quota commands accept a protected scratch path whose ancestor is
   owned by the Windows TrustedInstaller service. Other users' ACL grants remain

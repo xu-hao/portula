@@ -63,13 +63,30 @@ RELEASE = 'portula("handoff", "--release", "--reason", "done")\n'
 STAY = 'note(HOST + ".staying")\ntime.sleep(FOREVER)\n'
 
 
-def alive(pid: int) -> bool:
-    """Whether *pid* still runs (a process that waits to be reaped has stopped running)."""
+def process_state(pid: int) -> str:
+    """Return the POSIX process state letter, or an empty string for a missing PID."""
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except OSError:
-        return False
-    return stat.rpartition(")")[2].split()[0] != "Z"
+        # BSD and Linux ps both report zombies without reaping the child.
+        result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        state = result.stdout.strip()
+        if result.returncode == 0 and state:
+            return state[:1]
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return ""
+        except PermissionError:
+            pass
+        diagnostic = result.stderr.strip() or state or f"ps exited with status {result.returncode} without reporting a state"
+        raise RuntimeError(f"ps could not determine the state of PID {pid}: {diagnostic}")
+    return stat.rpartition(")")[2].lstrip()[:1]
+
+
+def alive(pid: int) -> bool:
+    """Whether *pid* is present and has not exited."""
+    return process_state(pid) not in ("", "Z")
 
 
 def wait_until(condition: object, *, timeout: float = 30.0) -> None:
@@ -77,6 +94,104 @@ def wait_until(condition: object, *, timeout: float = 30.0) -> None:
     while not condition():  # type: ignore[operator]
         assert time.monotonic() < deadline, "timed out"
         time.sleep(0.02)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX zombie processes and ps")
+def test_liveness_distinguishes_running_and_zombie_children_without_procfs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_text = Path.read_text
+
+    def without_procfs(path: Path, *args: object, **kwargs: object) -> str:
+        if path.is_relative_to("/proc"):
+            raise FileNotFoundError(path)
+        return read_text(path, *args, **kwargs)
+
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as child:
+        try:
+            monkeypatch.setattr(Path, "read_text", without_procfs)
+            assert alive(child.pid), "a running child must be visible without procfs"
+            child.terminate()
+            wait_until(lambda: process_state(child.pid) == "Z", timeout=5)
+            assert not alive(child.pid)
+            os.kill(child.pid, 0)  # The child still has a PID because it has not been reaped.
+        finally:
+            child.kill()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX process states and ps")
+@pytest.mark.parametrize(
+    ("child_state", "returncode", "stdout", "stderr"),
+    [
+        ("running", 2, "", "ps: failed diagnostic"),
+        ("running", 0, "", ""),
+        ("zombie", 2, "", "ps: failed diagnostic"),
+        ("zombie", 0, "", ""),
+    ],
+    ids=["running-ps-error", "running-ps-empty", "zombie-ps-error", "zombie-ps-empty"],
+)
+def test_process_state_does_not_report_an_existing_pid_missing_after_bad_ps_lookup(
+    monkeypatch: pytest.MonkeyPatch, child_state: str, returncode: int, stdout: str, stderr: str
+) -> None:
+    real_run = subprocess.run
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        if child_state == "zombie":
+            child.terminate()
+            wait_until(
+                lambda: real_run(["ps", "-o", "stat=", "-p", str(child.pid)], capture_output=True, text=True)
+                .stdout.strip().startswith("Z"),
+                timeout=5,
+            )
+
+        read_text = Path.read_text
+
+        def without_procfs(path: Path, *args: object, **kwargs: object) -> str:
+            if path.is_relative_to("/proc"):
+                raise FileNotFoundError(path)
+            return read_text(path, *args, **kwargs)
+
+        def failed_ps(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+        monkeypatch.setattr(Path, "read_text", without_procfs)
+        monkeypatch.setattr(subprocess, "run", failed_ps)
+        if child_state == "running":
+            assert child.poll() is None
+        else:
+            os.kill(child.pid, 0)  # The zombie still has a PID because its parent has not reaped it.
+        with pytest.raises(RuntimeError) as error:
+            process_state(child.pid)
+        if stderr:
+            assert stderr in str(error.value)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX process states and ps")
+@pytest.mark.parametrize("returncode", [0, 2], ids=["empty-ps", "failed-ps"])
+def test_process_state_reports_missing_only_after_a_failed_ps_lookup_confirms_the_pid_is_gone(
+    monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> None:
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+        child.wait()
+        pid = child.pid
+
+    read_text = Path.read_text
+
+    def without_procfs(path: Path, *args: object, **kwargs: object) -> str:
+        if path.is_relative_to("/proc"):
+            raise FileNotFoundError(path)
+        return read_text(path, *args, **kwargs)
+
+    def missing_ps(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, returncode, "", "ps: no such process")
+
+    monkeypatch.setattr(Path, "read_text", without_procfs)
+    monkeypatch.setattr(subprocess, "run", missing_ps)
+    assert process_state(pid) == ""
 
 
 class Hosts:
@@ -90,8 +205,12 @@ class Hosts:
         self.env = {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}
         self.spawned: list[str] = []
 
-    def write(self, host: str, body: str = "") -> None:
+    def write(self, host: str, body: str = "", *, startup_delay: float = 0) -> None:
         prelude = _PRELUDE.format(out=str(self.out), forever=FOREVER, src=str(SRC))
+        if startup_delay:
+            marker = 'note(HOST + ".pid", os.getpid())'
+            assert marker in prelude
+            prelude = prelude.replace(marker, f"time.sleep({startup_delay!r})\n{marker}", 1)
         write_executable(self.bin / host, f"HOST = {host!r}\n{prelude}{body}")
 
     def note(self, name: str) -> object:
@@ -266,9 +385,18 @@ def test_a_failed_read_of_the_baton_is_retried_and_never_ends_the_host(hosts: Ho
     assert result["exited_reason"] == "exited"
 
 
-def _start_loop(hosts: Hosts, **kwargs: object) -> subprocess.Popen[str]:
+def _start_loop(hosts: Hosts, *argv: str, reset_signal: int | None = None, **kwargs: object) -> subprocess.Popen[str]:
+    command = ["-P", "-m", "portula", "_coord-run", "--name", "portfolio", "--json", *argv]
+    if reset_signal is not None:
+        # Ignored signals survive exec. Set the disposition in the launcher, after it has
+        # left pytest and before it replaces itself with the coordinator.
+        launcher = (
+            "import os, signal, sys; signal.signal(int(sys.argv[1]), signal.SIG_DFL); "
+            "os.execv(sys.executable, [sys.executable, *sys.argv[2:]])"
+        )
+        command = ["-P", "-c", launcher, str(reset_signal), *command]
     return subprocess.Popen(
-        [sys.executable, "-P", "-m", "portula", "_coord-run", "--name", "portfolio", "--json"],
+        [sys.executable, *command],
         cwd=hosts.repo, env={**os.environ, **hosts.env, "PYTHONPATH": str(SRC), "PWD": str(hosts.repo)},
         text=True, **kwargs,  # type: ignore[call-overload]
     )
@@ -279,7 +407,9 @@ def test_a_signal_that_stops_the_loop_stops_the_host_and_its_children_too(hosts:
     hosts.write("agy", "spawn('child.pid', SLEEPER)\n" + STAY)
     hosts.start()
     # No pipes: a host that outlives the loop would keep them open, and hide that it did.
-    loop = _start_loop(hosts, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    loop = _start_loop(
+        hosts, reset_signal=signum, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
     try:
         wait_until(lambda: hosts.has("agy.staying"))
         loop.send_signal(signum)
