@@ -210,6 +210,10 @@ never dispatches a leaf worker or reviewer:
      `PORTULA_PARENT_NODE`, and `PORTULA_LABEL`, so the baton starts unassigned;
      to tag it before dispatch, run
      `portula org update baton:<project> --project "<project>"`.
+   - **The first session counts** for a detached coordinator: a helper that arrives
+     before it is recorded in its place. Correct that with `portula org done` on the
+     wrong row and `portula org register` for the right session (see the
+     [launch steps](references/project-charter-and-relay.md#after-the-launch)).
 4. **End your turn immediately** after confirming the launch in 1–3 lines so the
    owner's chat prompt stays free for other projects and questions. Do not block
    the turn polling a running project.

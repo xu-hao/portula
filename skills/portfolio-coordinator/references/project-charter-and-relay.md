@@ -251,6 +251,7 @@ from two calls at once.
 as_project() {
   env -u PORTULA_COORD_MANAGED -u PORTULA_BATON_NAME -u PORTULA_BATON_ROLE \
       -u PORTULA_BATON_GENERATION -u PORTULA_HOST -u PORTULA_SESSION_ID \
+      -u PORTULA_PROJECT_LAUNCH_ID \
       -u CLAUDE_SESSION_ID -u CODEX_THREAD_ID \
       -u AGY_CONVERSATION_ID -u ANTIGRAVITY_CONVERSATION_ID \
       PORTULA_ROLE=project-coordinator \
@@ -276,7 +277,11 @@ detach() (
   fi
   rm -f "$dir/pid" || exit 1
   # 9>&- keeps the lock with this launch: the coordinator does not inherit it.
-  as_project setsid -f sh -c 'echo "$$" >"$1" && shift && exec "$@"' sh "$dir/pid" "$@" \
+  as_project setsid -f sh -c '
+    read -r PORTULA_PROJECT_LAUNCH_ID </proc/sys/kernel/random/uuid &&
+    export PORTULA_PROJECT_LAUNCH_ID &&
+    echo "$$" >"$1" && shift && exec "$@"
+  ' sh "$dir/pid" "$@" \
     </dev/null >>"$dir/launch.log" 2>&1 9>&-
   for _ in $(seq 50); do [ -s "$dir/pid" ] && exit 0; sleep 0.1; done
   echo "detach: nothing started; see $dir/launch.log" >&2
@@ -334,6 +339,10 @@ configured and never add permission-bypass flags yourself.
    `<project>` under `baton:<name>`, which its `session-start` hook adds from the four
    registration variables. With no hook (plugin not installed or not trusted), call
    `register_detached <host>`.
+   **The first session counts:** the first conversation that arrives with these values is the
+   coordinator, and only later ones are kept out. If the row names a helper session instead,
+   close it and register the coordinator's own session (ID from `$dir/launch.log`):
+   `portula org done <host>:<helper> && portula org register --role project-coordinator --id <host>:<session> --host <host> --session-id <session> --parent "baton:<name>" --project "<project>" --label "<project>: <goal>"`.
 3. **Record and watch:** put `$dir`, the route ID and the row ID in the portfolio
    registry. Then start the watcher as the host's background task and end your turn.
    That task is a new shell: give it the whole block again, with `dir` set, and then
