@@ -174,8 +174,9 @@ portula recover track "$node" --task "$ticket" --pid "$launch_pid" --route "$rou
 
 The routed launcher requires the live charter before starting. Immediately before launch,
 record `org_node_id: null` with the approved route as the `agr-route` handle.
-Confirm the exact org ID on receipt. Mirror retained ticket owner holds in
-`tasks[task].pending_question`. Missing or disputed evidence stops recovery.
+Confirm the exact org ID on receipt. Include a row for every enrolled task, including the charter itself,
+under `tasks` keyed by the exact `--task` value. Each must explicitly set
+`pending_question` to null after the owner has answered or when no question is pending. Missing or disputed evidence stops recovery.
 New bindings require `--registry "$registry"` to bind the live private JSON portfolio registry.
 Each project entry under `projects` records `org_node_id`, `status` and
 `pending_question` (null when settled). Portula reads the entry and nested

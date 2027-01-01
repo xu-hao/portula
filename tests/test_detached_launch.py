@@ -650,7 +650,10 @@ def routed(tmp_path: Path, repo: Path, *, auto: bool = False, arguments: str = "
     portfolio.registry = tmp_path / "portfolio.json"
     portfolio.registry.write_text(json.dumps({
         "baton": portfolio.pane["PORTULA_BATON_NAME"],
-        "projects": {PROJECT: {"status": "active", "org_node_id": "claude:child-1", "pending_question": None}},
+        "projects": {PROJECT: {
+            "status": "active", "org_node_id": "claude:child-1", "pending_question": None,
+            "tasks": {"issue-1": {"pending_question": None}, "issue-2": {"pending_question": None}},
+        }},
     }))
     if not auto:
         record = portfolio.launch(FAKE_HOOK="1")
@@ -925,12 +928,12 @@ def test_registry_hold_arriving_after_launch_prevents_dispatch(
     question = portfolio.registry
     project = {"status": "active", "org_node_id": "claude:child-1", "pending_question": None, "charter": {}}
     snapshot = {"baton": portfolio.pane["PORTULA_BATON_NAME"], "projects": {PROJECT: project}}
+    project["tasks"] = {"issue-1": {"pending_question": None}}
     question.write_text(json.dumps(snapshot))
     update = portfolio.run('portula recover track claude:child-1 --route route-one '
                            '--pid "$(cat "$dir/pid")" --task issue-1 --checkpoint "retained gate-7" '
                            f'--registry "{question}"')
     assert update.returncode == 0, update.stderr
-    project["tasks"] = {"issue-1": {}}
     source = {"project": project, "charter": project["charter"], "ticket": project["tasks"]["issue-1"]}[scope]
     source["pending_question"] = "Which billing option?"
     question.write_text(json.dumps(snapshot))
@@ -949,14 +952,22 @@ def test_routed_detach_without_charter_evidence_never_starts(tmp_path: Path, rep
     assert not portfolio.record_path.exists()
 
 
-@pytest.mark.parametrize("evidence", ["unknown", "question", "removed"])
+@pytest.mark.parametrize("evidence", [
+    "unknown", "question", "removed", "missing-ticket", "missing-ticket-question", "ticket-question",
+])
 def test_default_detach_requires_explicit_approval_state_on_exit(
     tmp_path: Path, repo: Path, evidence: str  # noqa: F811
 ) -> None:
     portfolio, record = routed(tmp_path, repo, auto=True)
     roster = json.loads(portfolio.registry.read_text())
     entry = roster["projects"][PROJECT]
-    if evidence == "unknown":
+    if evidence == "missing-ticket":
+        del entry["tasks"]["issue-1"]
+    elif evidence == "missing-ticket-question":
+        del entry["tasks"]["issue-1"]["pending_question"]
+    elif evidence == "ticket-question":
+        entry["tasks"]["issue-1"]["pending_question"] = "Which delivery gate?"
+    elif evidence == "unknown":
         del entry["pending_question"]
     else:
         entry["pending_question"] = "Which release date?"

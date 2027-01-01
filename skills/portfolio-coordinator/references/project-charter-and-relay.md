@@ -391,7 +391,9 @@ For routed recovery the private JSON portfolio registry below is mandatory.
 Before launch, reserve the project with `status: active`, `org_node_id: null` and
 an `agr-route` handle containing the full planned route ID. Record the real
 `org_node_id` after the launch receipt. For a delegated ticket keep that project
-ID and record current ticket-specific holds in `tasks[task].pending_question`.
+ID. **Every task**, including the project's own charter task, must have a row
+in `tasks` keyed by its stable task ID. Supply `pending_question: null` explicitly
+on that row only after checking its owner thread. A missing row or field is a hold.
 Ensure the charter explicitly records `pending_question: null` only after
 checking the owner thread and ticket. Missing, blank, uncertain or obsolete
 authority never clears a wait. Preserve any open question before ending a turn. Set `registry` to its absolute
@@ -716,7 +718,8 @@ successor on another provider can read it. Reconcile it against `portula org --j
         "approval_gates": ["production migration", "release tag"]
       },
       "depends_on": ["retry-headers"],
-      "pending_question": "Prorate mid-cycle plan upgrades immediately or on next invoice?"
+      "pending_question": "Prorate mid-cycle plan upgrades immediately or on next invoice?",
+      "tasks": {"usage-billing": {"pending_question": "When should upgrades take effect?"}}
     },
     "retry-headers": {
       "scope": "429 retry handling: Retry-After and idempotency headers",

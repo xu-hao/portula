@@ -107,10 +107,12 @@ def _gated(chain: list[dict], jobs: dict) -> bool:
         if (registry.get("baton") != row["baton"] or charter.get("status") != "active"
                 or "pending_question" not in charter or charter["pending_question"] is not None):
             return True
-        tasks = charter.get("tasks", {})
+        tasks = charter.get("tasks")
         if not isinstance(tasks, dict):
             return True
-        task = tasks.get(binding["key"][2], {})
+        task = tasks.get(binding["key"][2])
+        if not isinstance(task, dict) or "pending_question" not in task:
+            return True
         for area in (charter, charter.get("charter", {}), task):
             if not isinstance(area, dict) or area.get("pending_question") is not None:
                 return True

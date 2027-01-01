@@ -321,6 +321,8 @@ before this check and before state-file writes.
 
 ## Recovering an interrupted assignment
 
+Every task requires an explicit row under the matching charter's `tasks` with a
+`pending_question` field. Omitted data carries no permission to resume.
 A structured hold survives later checkpoint updates. The standard routed launcher
 requires the private JSON registry before it starts a child. The watcher reads the
 current assignment and its
