@@ -1541,7 +1541,7 @@ def test_native_project_bootstrap_and_worker_dispatch(repo: Path, host: str) -> 
         project, worker = "claude:root:proj-a", "claude:root:worker-b"
         project_sid, agent = "root", "proj-a"
     else:
-        project_payload = {"conversationId": "proj-a", "parentConversationId": "root"}
+        project_payload = {"conversationId": "proj-a", "parentConversationId": "root", "typeName": "general-purpose"}
         worker_payload = {"conversationId": "worker-b", "parentConversationId": "proj-a"}
         project, worker = "agy:proj-a", "agy:worker-b"
         project_sid, agent = "proj-a", None
@@ -1572,6 +1572,15 @@ def test_native_project_bootstrap_and_worker_dispatch(repo: Path, host: str) -> 
     assert (row["host"], row["session_id"], row["agent_id"]) == (host, project_sid, agent)
     assert (row["fiber_id"], row["label"]) == (created["fiber_id"], "billing: ship billing")
 
+    # The host can repeat the original project hook after the portfolio has assigned its label.
+    fire(project_payload)
+    nodes = run_json(inspect[1:], cwd=repo)["nodes"]
+    replayed, = [n for n in nodes if n["node_id"] == project]
+    assert (replayed["fiber_id"], replayed["parent_node_id"], replayed["role"], replayed["project"]) == (
+        created["fiber_id"], "baton:portfolio", "project-coordinator", "billing",
+    )
+    assert replayed["label"] == "billing: ship billing"
+
     fire(worker_payload)
     if host == "claude":
         assert store.get_org_node(worker) is None
@@ -1590,6 +1599,28 @@ def test_native_project_bootstrap_and_worker_dispatch(repo: Path, host: str) -> 
     run_json(["org", "done", project, "--recursive"], cwd=repo)
     node = store.get_org_node(worker)
     assert node is not None and node["status"] == "done"
+
+
+def test_project_hook_seeds_a_missing_label_and_accepts_explicit_changes(repo: Path) -> None:
+    store_for(repo).start_baton(name="portfolio", host="claude", start_dir=repo, session_id="root", status="active")
+    run_json(
+        ["org", "register", "--host", "claude", "--session-id", "root", "--agent-id", "proj-a",
+         "--parent", "baton:portfolio", "--role", "project-coordinator", "--project", "billing"],
+        cwd=repo,
+    )
+    payload = {"session_id": "root", "agent_id": "proj-a", "agent_type": "general-purpose"}
+    for env, expected in [
+        ({}, "general-purpose"),
+        ({"PORTULA_LABEL": "Billing launch"}, "Billing launch"),
+        ({}, "Billing launch"),
+    ]:
+        code, out, err = run_cli(
+            ["hook", "session-start", "--host", "claude"], cwd=repo, env=env, stdin_text=json.dumps(payload),
+        )
+        assert (code, json.loads(out), err) == (0, {}, "")
+        nodes = run_json(["org"], cwd=repo)["nodes"]
+        row, = [n for n in nodes if n["node_id"] == "claude:root:proj-a"]
+        assert (row["label"], row["project"]) == (expected, "billing")
 
 
 @pytest.mark.parametrize("host", ["agy", "claude"])
