@@ -33,6 +33,13 @@ SHIMS, NATIVE = "C:\\Shims", "C:\\Native"
 TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 
 
+@pytest.fixture(autouse=True)
+def fixture_windows_path(request: pytest.FixtureRequest) -> None:
+    if "zellij" in request.fixturenames:
+        zellij = request.getfixturevalue("zellij")
+        zellij.env["PATH"] = f"{SHIMS};{NATIVE};{os.environ.get('PATH', '')}"
+
+
 @dataclass
 class Windows:
     """The files on a Windows ``PATH`` and every program portula started from it."""
@@ -41,12 +48,13 @@ class Windows:
     launched: list[list[str]] = field(default_factory=list)
     usage: dict[str, object] = field(default_factory=dict)
     host_code: str = ""  # what a started host does, as Python code in a real process
-    on_host: Callable[[], None] = lambda: None  # called just after a host has started
+    on_host: Callable[[], None] | None = None  # called once after the first host has started
+    on_host_fired: bool = False
     started: list[subprocess.Popen] = field(default_factory=list)
 
     def find(self, command: str, *, path: str | None) -> str | None:
         return process.find_executable(
-            command, path=f"{SHIMS};{NATIVE}", platform="win32", is_file=self.files.__contains__
+            command, path=path, platform="win32", is_file=self.files.__contains__
         )
 
     @property
@@ -70,10 +78,14 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
     def popen(argv, *args, **options):  # how the supervisor starts a host
         if PureWindowsPath(argv[0]).parent not in fixture_dirs:
             return real_popen(argv, *args, **options)
+        if fake.on_host is not None and fake.on_host_fired:
+            raise AssertionError("unexpected second host start after on_host hook")
         fake.launched.append(list(argv))
         proc = real_popen([sys.executable, "-c", fake.host_code], *args, **options)
         fake.started.append(proc)
-        fake.on_host()
+        if fake.on_host is not None:
+            fake.on_host_fired = True
+            fake.on_host()
         return proc
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -84,6 +96,27 @@ def windows(monkeypatch: pytest.MonkeyPatch) -> Windows:
         monkeypatch.setattr(module, "find_executable", fake.find)
         monkeypatch.setattr(module, "is_batch_file", batch)
     return fake
+
+
+def test_on_host_hook_fails_fast_if_a_successor_starts(
+    windows: Windows,
+) -> None:
+    windows.host_code = "import time; time.sleep(30)"
+    fired: list[None] = []
+    windows.on_host = lambda: fired.append(None)
+
+    first = subprocess.Popen([f"{NATIVE}\\codex.exe"])
+    try:
+        with pytest.raises(AssertionError, match="unexpected second host start"):
+            subprocess.Popen([f"{NATIVE}\\claude.exe"])
+    finally:
+        for proc in windows.started:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+
+    assert fired == [None]
+    assert first in windows.started
 
 
 def test_absolute_git_outside_fixture_reaches_subprocess(
@@ -200,15 +233,20 @@ class Terminal(io.StringIO):
         return True
 
 
-def run_pane(zellij: Zellij, tmp_path: Path, repo: Path) -> tuple[int, str, str, Terminal]:  # noqa: F811
+def run_pane(
+    zellij: Zellij, tmp_path: Path, repo: Path, *, path: str | None = None
+) -> tuple[int, str, str, Terminal]:  # noqa: F811
     """Run the pane's own command, with no grace window for an outgoing host."""
     settings = tmp_path / "quick.toml"
     settings.write_text("[coord]\nhandoff_grace_seconds = 0\n", encoding="utf-8")
     out, err, terminal = io.StringIO(), io.StringIO(), Terminal("\n")
+    env = dict(zellij.env)
+    if path is not None:
+        env["PATH"] = path
     code = main(
         ["_coord-run", "--name", "ops", "--config", str(settings), "--state-dir", str(zellij.state_root),
          "--mux-backend", "zellij", "--mux-session", zellij.target().session, "--json"],
-        stdin=terminal, stdout=out, stderr=err, env=zellij.env, cwd=repo,
+        stdin=terminal, stdout=out, stderr=err, env=env, cwd=repo,
     )
     return code, out.getvalue(), err.getvalue(), terminal
 
@@ -216,18 +254,20 @@ def run_pane(zellij: Zellij, tmp_path: Path, repo: Path) -> tuple[int, str, str,
 def test_the_supervised_loop_refuses_a_successor_that_is_a_batch_file(
     zellij: Zellij, windows: Windows, tmp_path: Path  # noqa: F811
 ) -> None:
-    """The baton moves while the host runs, as from a terminal whose PATH does have the .exe."""
+    """The pane's PATH selects the batch shim when its native exe is elsewhere."""
+    windows.files.add(f"{SHIMS}\\codex.exe")
+    windows.files.add(f"{NATIVE}\\claude.exe")
     store, _config, repo = baton_on(zellij, tmp_path, "codex")
     target = zellij.start()
     windows.host_code = "import time; time.sleep(60)"
     windows.on_host = lambda: store.handoff_baton(
         name="ops", to_host="claude", launch_mode="zellij", trigger="manual", pending_prompt=PROMPT,
     )
-    code, _out, err, terminal = run_pane(zellij, tmp_path, repo)
+    code, _out, err, terminal = run_pane(zellij, tmp_path, repo, path=SHIMS)
     assert code == 1
     assert_refused(err)
     # The outgoing host was ended, the successor never started, and its prompt still waits.
-    assert [argv[0] for argv in windows.hosts] == [f"{NATIVE}\\codex.exe"]
+    assert [argv[0] for argv in windows.hosts] == [f"{SHIMS}\\codex.exe"]
     assert windows.started[0].returncode not in (None, 0)
     baton = store.get_baton("ops")
     assert (baton["host"], baton["generation"], baton["status"]) == ("claude", 2, "pending_launch")
@@ -238,8 +278,10 @@ def test_the_supervised_loop_refuses_a_successor_that_is_a_batch_file(
 
     windows.files.add(f"{NATIVE}\\claude.exe")
     windows.launched.clear()
-    windows.host_code, windows.on_host = "", lambda: None
-    code, _out, err, _terminal = run_pane(zellij, tmp_path, repo)
+    windows.host_code, windows.on_host = "", None
+    code, _out, err, _terminal = run_pane(
+        zellij, tmp_path, repo, path=f"{SHIMS};{NATIVE};{os.environ.get('PATH', '')}"
+    )
     assert code == 0, err
     ((exe, *args),) = windows.hosts
     assert exe == f"{NATIVE}\\claude.exe" and args[-1] == PROMPT
@@ -385,7 +427,7 @@ def test_a_batch_quota_command_runs_only_with_arguments_cmd_exe_leaves_alone(
 ) -> None:
     windows.files -= {f"{NATIVE}\\agr.exe"}
     windows.files |= {f"{SHIMS}\\agr.cmd"}
-    env = {"PATH": "unused"}
+    env = {"PATH": f"{SHIMS};{NATIVE}"}
     # The default arguments are fixed and hold nothing that cmd.exe acts on.
     assert quota.resolve_quota_cmd(CoordConfig(), env=env) == [f"{SHIMS}\\agr.cmd", "usage", "show", "--json"]
     plain = CoordConfig(quota_cmd=("agr", "usage", "show", "two words"))
@@ -411,17 +453,25 @@ def test_the_quota_probe_follows_the_same_rule(
     windows.usage = make_snapshot({"codex": make_agent_usage(session_used=None, weekly_used=None)})
     probes: list[list[str]] = []
     monkeypatch.setattr(quota, "_run_probe", lambda argv, **_options: probes.append(argv))
-    for folder, allowed in ((SHIMS, True), ("C:\\R&D", False)):
+    cases = ((SHIMS, "allowed"), ("C:\\R&D", "refused"), ("C:\\Missing", "missing"))
+    for folder, expected in cases:
         windows.launched.clear()
         probes.clear()
+        windows.files.discard(f"{SHIMS}\\agr.cmd")
+        windows.files.discard(f"{NATIVE}\\agr.exe")
         agr = f"{folder}\\agr.cmd"
-        monkeypatch.setattr(quota, "find_executable", lambda command, *, path, found=agr: found)
-        result = quota.refresh_usage_snapshot(CoordConfig(), env={"PATH": "unused"})
-        if allowed:
+        if expected != "missing":
+            windows.files.add(agr)
+        result = quota.refresh_usage_snapshot(CoordConfig(), env={"PATH": folder})
+        if expected == "allowed":
             assert probes == [[agr, "usage", "probe", "--json"]]
-        else:
+        elif expected == "refused":
+            assert result["refresh"]["reason"] == "agr_refused"
             assert result["snapshot"] is None and "cmd.exe" in result["refresh"]["detail"]
-            assert result["refresh"]["reason"] == "agr_refused"  # found, so not `agr_not_found`
+            assert probes == [] and windows.launched == []
+        else:
+            assert result["refresh"]["reason"] == "agr_not_found"
+            assert result["snapshot"] is None and "not found on PATH" in result["refresh"]["detail"]
             assert probes == [] and windows.launched == []
 
 
