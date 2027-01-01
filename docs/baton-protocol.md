@@ -301,9 +301,16 @@ exact membership counts and verifies assignment precedes resume. [Windows proces
 and launch origin](win32-process.md) documents the API boundary and its failure cases.
 
 The detached CLI launch template is POSIX-only today, so Windows does not yet have a
-detached CLI path that requests breakaway. Native Windows job assignment, thread resume,
-and termination were not run on Windows for this change; only the injected Win32 boundary
-was exercised. Linux and macOS continue to use the existing process-group behavior.
+detached CLI path that requests breakaway. GitHub Actions run `53099983797`, associated
+with PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24`, passed native jobs
+`164430588227` (Windows / Python 3.11) and `164430588193` (Windows / Python 3.15).
+Both checked out PR merge commit `df95ac82dffef99e64e14d69bf17f3088015b103` and
+passed `test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive`, which
+exercises normal job assignment, resume and termination with a detached stand-in. This
+run predates the cleanup-failure changes in this revision. It did not exercise nested-job
+assignment refusal, native `TerminateJobObject` failure, breakaway under an outer job's
+restrictions, or a Windows detached CLI launch. Linux and macOS continue to use the
+existing process-group behavior; macOS was not run for this fix.
 
 ## Failing over when the holder has no quota left
 
@@ -616,7 +623,7 @@ than 512 characters and no node ID of more than 576, so one node line is at most
 | The OS can end the host | A process that the kernel cannot end blocks the pane. | POSIX sends `SIGTERM` and then `SIGKILL`; Windows ends the job. If Windows rejects `TerminateJobObject`, the loop errors without starting a successor and job members may remain. If a successful termination still leaves the host, either platform waits at most 10 more seconds before failing. |
 | The store can be read again | While every read fails, a handoff is not noticed. | The host can still exit by itself, and the loop then follows the baton as before. |
 | The grace window is long enough | A host that needs more than 5 seconds loses the end of its answer. | `handoff_grace_seconds`, up to 60. The state is on the tickets, not in the answer. |
-| A Windows host stays in its job unless a child deliberately breaks away | A child with `CREATE_BREAKAWAY_FROM_JOB` survives this job's termination; an ordinary child is ended with the host. An outer job can still constrain a breakaway worker. | The host starts suspended and assignment failure stops startup. Breakaway requires `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; Windows job assignment and termination were tested through the injected boundary only, not on Windows. |
+| A Windows host stays in its job unless a child deliberately breaks away | A child with `CREATE_BREAKAWAY_FROM_JOB` survives this job's termination; an ordinary child is ended with the host. An outer job can still constrain a breakaway worker. | The host starts suspended. Startup cleanup reports the assignment exception and cleanup failures together, and says when process exit cannot be confirmed. Windows native jobs covered the normal detached-worker path at the recorded merge commit, not nested-job assignment refusal, `TerminateJobObject` failure, outer-job breakaway restrictions, or a Windows detached CLI launch. |
 
 | The snapshot is right about the holder | A snapshot that wrongly shows 100% ends a host that was working, in the middle of its turn. One that wrongly shows room, or nothing, leaves an exhausted host in the pane. | The first: one wrong move per minimum interval, 1800 seconds. The second: nothing automatic; `portula handoff --to HOST` from a plain terminal moves the baton. |
 | Approvals are recorded as `waiting` nodes | An approval that was only asked in the chat does not pause the failover, and the successor does not know of it. A node stays `waiting` until its coordinator sets it back, and an exhausted holder cannot do that: the pause then lasts until a person acts. | The prompt tells the successor to reconcile the tickets first, and an approval is asked again. Nothing ends the pause by itself. The status bar names the node; `portula org update NODE --status active` ends the pause, and `portula handoff --to HOST` from a plain terminal moves the baton at once. |

@@ -244,14 +244,44 @@ def run_host(
             try:
                 job.assign_process(proc.pid)
                 job.resume_process(proc.pid)
-            except BaseException:
-                with contextlib.suppress(Exception):
+            except BaseException as startup_error:
+                cleanup_errors: list[BaseException] = []
+                try:
                     job.terminate()
-                if proc.poll() is None:
-                    with contextlib.suppress(Exception):
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+
+                host_gone = False
+                try:
+                    host_gone = proc.poll() is not None
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+                if not host_gone:
+                    try:
                         proc.kill()
-                    with contextlib.suppress(Exception):
+                    except BaseException as exc:
+                        cleanup_errors.append(exc)
+                    try:
                         proc.wait(timeout=_KILL_WAIT_SECONDS)
+                    except BaseException as exc:
+                        cleanup_errors.append(exc)
+
+                try:
+                    host_gone = proc.poll() is not None
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+                if not host_gone:
+                    cleanup_errors.append(
+                        PortulaError(
+                            f"attach: Windows host process {proc.pid} is still running "
+                            "or its exit could not be confirmed after startup failed"
+                        )
+                    )
+                if cleanup_errors:
+                    raise BaseExceptionGroup(
+                        "attach: Windows host startup cleanup failed",
+                        [startup_error, *cleanup_errors],
+                    )
                 raise
         else:
             try:
@@ -291,7 +321,7 @@ def run_host(
             # ended a moment ago is not tried again: the failure is reported within the bound.
             if not ending and proc.poll() is None:
                 with contextlib.suppress(Exception):
-                    _end(proc, signal.SIGTERM, terminate_seconds)
+                    _end(proc, signal.SIGTERM, terminate_seconds, job=job)
             raise
         finally:
             if terminal is not None:

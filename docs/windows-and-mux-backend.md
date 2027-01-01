@@ -587,10 +587,17 @@ That walk could lose a detached worker when the worker's launcher remained alive
 does not depend on that live parent chain. A host that exits by itself does not call
 `TerminateJobObject`, so children can continue beside the successor as they do on POSIX.
 
-The Windows detached CLI launch template is not implemented yet. The host job now provides the
-Win32 breakaway contract for a deliberate detached child, and the Windows native test exercises
-it with a stand-in. This change's Win32 job assignment, thread-resume, and termination calls were
-not run on Windows here; the test is added to the Windows workflow for its next run.
+The Windows detached CLI launch template is not implemented yet. The host job provides the
+Win32 breakaway contract for a deliberate detached child. GitHub Actions run `53099983797`,
+associated with PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24`, passed native jobs
+`164430588227` (Windows / Python 3.11) and `164430588193` (Windows / Python 3.15). Both
+checked out PR merge commit `df95ac82dffef99e64e14d69bf17f3088015b103` and passed
+`test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive`; the test exercises
+normal job assignment, resume and termination while a detached stand-in survives. That run
+predates the cleanup-failure changes in this revision. Nested-job assignment refusal, a
+failing `TerminateJobObject`, breakaway under an outer job's restrictions, and a Windows
+detached CLI launch remain untested. The injected tests for the new cleanup failures are not
+native Windows runs.
 
 ## Scenarios
 
@@ -653,7 +660,7 @@ and derives origin from the live parent chain.
 | Area | Automated check on Windows | Desktop or release check still needed |
 | --- | --- | --- |
 | ConPTY and keys | An attached pseudo-console client detaches twice while the same coordinator stays alive. | Physical `Ctrl+]` delivery in Windows Terminal and in the older console. Screen layout, resizing, colors and the org chart split. |
-| Supervisor cleanup | A native stand-in keeps a child created with `CREATE_BREAKAWAY_FROM_JOB` alive while its launcher and an ordinary child are ended with the host job. | Native job-object behavior in the Windows workflow; this change was not run on Windows. |
+| Supervisor cleanup | Run `53099983797` passed the detached-worker test in Windows/Python 3.11 job `164430588227` and Windows/Python 3.15 job `164430588193`, associated with PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24` and checking out merge commit `df95ac82dffef99e64e14d69bf17f3088015b103`. A native stand-in escaped while its launcher and ordinary child ended with the job. | Nested-job assignment refusal, native `TerminateJobObject` failure, outer-job breakaway restrictions, a Windows detached CLI launch, and the cleanup-failure changes made after that run. |
 | Permissions | Inspect the state folder and an inheriting file for a single user ACE. A temporary second local user can read a control file and is denied access to the private folder and file. The [#105](https://github.com/xu-hao/portula/issues/105) check sets the token's default owner to Administrators and verifies that a SQLite file receives that owner. The [#107](https://github.com/xu-hao/portula/issues/107) check closes the last SQLite connection just before the write-ahead log's ACL is inspected, reproducing its disappearance at a known point. | Other file systems, account policies and profile layouts. |
 | Reparse points | Create a directory junction and confirm the installed CLI refuses state through it. | Reparse tags used by file-sync providers. |
 | Locks | One process holds a byte-range lock, a second process times out, and the second process acquires it after Windows terminates the first. | Long-running contention workloads. |

@@ -13,9 +13,17 @@ and macOS keep the existing `/proc` implementation, including its behavior when
 job object that bounds a supervised host and its children. [Native Windows](cli.md#native-windows)
 describes how `portula coord` runs there and its other known limits.
 
-The worked outcomes below have deterministic tests but remain unverified until
-the check listed at the end passes on this revision. Native Windows DLL execution
-also requires separate integration coverage.
+The process-inspection examples below have deterministic injected tests. Native
+Windows job behavior also has integration coverage: GitHub Actions run
+`53099983797`, associated with PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24`,
+passed native jobs `164430588227` (Windows / Python 3.11) and `164430588193`
+(Windows / Python 3.15). Those jobs checked out PR merge commit
+`df95ac82dffef99e64e14d69bf17f3088015b103` and each ran
+`test_supervisor_spares_a_detached_worker_while_its_launcher_is_alive`; each
+verified normal host-job assignment, termination, and survival of the detached
+stand-in. That run predates the cleanup-failure changes in this revision. It did
+not exercise nested-job assignment refusal, a failing `TerminateJobObject`,
+breakaway under an outer job's restrictions, or a Windows detached CLI launch.
 
 Assumptions:
 
@@ -165,6 +173,16 @@ assign-before-resume order. A host that exits by itself does not trigger job ter
 closing the supervisor's handle also does not kill job members because the job does not
 set `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 
+If assignment or resume fails after the suspended process was created, startup cleanup
+tries to terminate the job, then uses `Popen.kill()` if the host still appears live, waits,
+and checks the process status again. Cleanup exceptions are grouped with the startup
+exception. If the final status is still live or cannot be read, the group also says the
+host's exit could not be confirmed; `run_host` does not return a clean startup result. A
+later exception such as `should_stop` raising uses the active job to end the host before
+the original exception is re-raised. The injected boundary tests in
+`tests/test_coord_supervisor.py` cover both paths. The job termination failure itself has
+not been induced by the Windows integration jobs.
+
 The old `terminate_win32_tree(pid)` helper still verifies process identities before
 ending a PID tree, but supervised-host cleanup no longer calls it. A live parent walk
 cannot find a worker that detached while its launcher remains alive, which is the case
@@ -226,13 +244,15 @@ walks through the checks.
   there is no independent snapshot-size cap. Image buffers stop at 32,768 wide
   characters, and each remote read is bounded by 65,534 bytes.
 - Job assignment can fail when Windows or an enclosing job policy rejects nested
-  membership. Portula then ends the still-suspended host and reports the startup
-  error; it does not run an untracked host. A breakaway worker can remain in an
-  enclosing job after leaving portula's per-host job, so its lifetime may still be
-  limited by that outer job. The job does not use kill-on-close, so a supervisor
-  crash can leave its host running. If `TerminateJobObject` itself fails, the
-  supervisor reports an error and does not start a successor; job members may remain
-  because there is no parent-PID fallback.
+  membership. Portula reports the assignment and any cleanup failures together; if
+  the final process check cannot confirm that the suspended host is gone, it reports
+  that uncertainty instead of returning a clean startup. A breakaway worker can remain
+  in an enclosing job after leaving portula's per-host job, so that outer job can still
+  constrain its lifetime or refuse breakaway. The job does not use kill-on-close, so a
+  supervisor crash can leave its host running. If `TerminateJobObject` itself fails,
+  job members may remain because there is no parent-PID fallback. Nested-job assignment
+  refusal, native termination failure, and outer-job breakaway restrictions remain
+  untested on Windows.
 - The detached CLI launch template is POSIX-only today. No Windows launch path in
   this revision requests `CREATE_BREAKAWAY_FROM_JOB`; the injected test exercises
   the Win32 contract a future deliberate detached launch must use.
@@ -246,9 +266,10 @@ walks through the checks.
   directory with its ACL on the runner. npm installer shims, real hosts,
   additional profile layouts, substituted drives, and junctions on a real volume
   remain unverified; macOS was not run for this change. Linux tests also inject
-  lookup, filesystem security, and process startup. The job-object API and native
-  process/thread calls added here were not run on Windows; only their injected
-  boundary was exercised.
+  lookup, filesystem security, and process startup. The Windows native jobs listed
+  above exercised the normal job path and detached-worker regression at their
+  recorded merge commit; this revision's injected startup-cleanup failures were not
+  run on Windows.
 
 ## Reproduce the examples
 

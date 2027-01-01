@@ -8,8 +8,16 @@
   object before it can create children. Handoff and release end the job, so a detached
   worker can survive while its launcher remains active when it was created with
   `CREATE_BREAKAWAY_FROM_JOB`. The detached CLI launch remains POSIX-only; Linux and macOS
-  process-group behavior is unchanged. Native Windows job APIs were not run for this
-  change (#92).
+  process-group behavior is unchanged. Unexpected supervisor errors end the active job before
+  propagating, and startup cleanup failures are reported with the startup error; an unconfirmed
+  process exit is never reported as a clean startup. GitHub Actions run `53099983797`, associated with
+  PR head `9a48f4c723765c36a1169994fa6985d07a3f2d24`, passed native jobs
+  `164430588227` (Windows / Python 3.11) and `164430588193` (Windows / Python 3.15); both
+  checked out merge commit `df95ac82dffef99e64e14d69bf17f3088015b103` and passed the
+  detached-worker regression with a native stand-in. That run predates this revision's
+  cleanup-failure changes. Nested-job assignment refusal, native `TerminateJobObject`
+  failure, outer-job breakaway restrictions, and a Windows detached CLI launch remain
+  untested (#92).
 
 - Base the handoff on agroute's host limit (cutoff minus host reserve, or its dollar reserve
   when that is worth more) instead of portula's own percentages. The active host is left when
