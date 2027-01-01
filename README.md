@@ -33,6 +33,8 @@ when the active host runs low.
 
 ## Quick start
 
+Follow the [Linux install guide](docs/install-linux.md) or [Windows install guide](docs/install-windows.md) for complete setup.
+
 ```sh
 python3 -m pip install portula
 gardenia host setup                            # or install both CLIs and skills manually (see Quickstart)
@@ -118,6 +120,7 @@ automated checks and what still needs a real host or desktop session.
 
 ## Documentation
 
+- Install: [Linux](docs/install-linux.md) | [Windows](docs/install-windows.md)
 - [Quickstart](docs/quickstart.md)
 - [CLI, state, and hooks](docs/cli.md)
 - [How the baton protocol keeps one coordinator](docs/baton-protocol.md)

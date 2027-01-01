@@ -11,6 +11,9 @@
 
 ### Changed
 
+- Add matching standalone Linux and Windows install guides, linked from the quickstart,
+  with plugin installation commands for Codex, Claude Code, and Antigravity (#99).
+
 - Quota refresh keeps an unavailable default `agr` lookup's failure kind, so `agr_not_found`
   and `agr_refused` stay consistent with their details even when `PATH` changes immediately
   after the lookup. Failed resolution no longer searches a second time (#137).
