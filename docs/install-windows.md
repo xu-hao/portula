@@ -181,23 +181,36 @@ Complete the host’s sign-in prompts.
 
 ## Optional: choose how Claude Code receives messages from your sessions
 
-This is an optional Claude Code user preference. If you use Claude Code for
-the portfolio chat, setting `crossSessionInbound` to `accept` delivers messages
-from your other Claude Code sessions without asking you to review each one.
+Cross-session messaging requires Claude Code 2.1.234 or later on native
+Windows. This is an optional Claude Code user preference. If you use Claude Code
+for the portfolio chat, setting `crossSessionInbound` to `accept` delivers
+messages from your other Claude Code sessions without asking you to review
+each one.
 The user setting applies to every Claude Code session that reads it; it is not
 limited to portula. A delivered message is still not your approval of a
 permission request or an action. Portula never changes this setting.
 
 ### Commands
 
-In Claude Code 2.1.232 or later, open `/config`, choose **Messages from your
-other sessions**, and select **Accept**. Claude Code saves this choice to your
-user settings. Alternatively, add this key to
-`%USERPROFILE%\.claude\settings.json`, preserving any other settings already
-in the file:
+In Claude Code 2.1.234 or later on native Windows, open `/config`, choose
+**Messages from your other sessions**, and select **Accept**. Claude Code saves
+this choice to your user settings. The `/config` row is available from 2.1.232;
+cross-session messaging itself requires 2.1.234 on native Windows.
+Alternatively, merge this key into the JSON object in
+`%USERPROFILE%\.claude\settings.json`, preserving any other settings
+already in the file. For example, change an existing file from:
 
 ```json
 {
+  "theme": "dark"
+}
+```
+
+to:
+
+```json
+{
+  "theme": "dark",
   "crossSessionInbound": "accept"
 }
 ```
@@ -217,7 +230,10 @@ behavior.
 
 The setting described here is specific to Claude Code. We found no official
 Codex or Antigravity documentation for an equivalent inbound cross-session
-message review setting, so this guide makes no claim about their behavior.
+message review setting, so this guide makes no claim about their behavior. For
+Claude Code's platform requirements and setting precedence, see the
+[cross-session messaging guide](https://code.claude.com/docs/en/cross-session-messaging)
+and [settings reference](https://code.claude.com/docs/en/settings-reference).
 
 ## 9. First coordinator
 
@@ -324,7 +340,9 @@ Find the durable question on its owning ticket and check the project row with
 `portula org --json`; project coordinators record owner questions on both before
 they send an optional wake-up message. To receive messages without review,
 choose **Accept** in `/config` → **Messages from your other sessions** (Claude
-Code 2.1.232 or later) or set
+Code 2.1.234 or later on native Windows) or merge
 `"crossSessionInbound": "accept"` in your user settings. To retain review,
 keep the current inbound behavior and increase **Dialog expiry** in `/config`.
-Portula does not change either Claude Code setting.
+Portula does not change either Claude Code setting. See the official
+[cross-session messaging guide](https://code.claude.com/docs/en/cross-session-messaging)
+for the current delivery rules.
