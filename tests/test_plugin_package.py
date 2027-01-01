@@ -640,7 +640,8 @@ def test_python_build_metadata_contract():
     extras = data["project"]["optional-dependencies"]
     assert set(extras) == {"test", "docs"}
     assert set(extras["test"]) == {
-        "pytest>=8", "pytest-asyncio>=0.24", "PyYAML>=6", "markdown-it-py>=3", "build>=1.2", "flit_core>=3.12,<4",
+        "pytest>=8", "pytest-asyncio>=0.24", "pytest-probability>=0.3,<0.4", "PyYAML>=6",
+        "markdown-it-py>=3", "build>=1.2", "flit_core>=3.12,<4",
     }
     assert set(data["dependency-groups"]["dev"]) == set(extras["test"]) | set(extras["docs"])
     assert data["tool"]["pytest"]["ini_options"]["asyncio_mode"] == "strict"
