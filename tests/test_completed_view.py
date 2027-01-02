@@ -1,4 +1,4 @@
-"""How a project ended, recorded through `portula org`, and the completed projects in `portula tui`."""
+"""How a project ended, recorded through `portula org`, and the projects view in `portula tui`."""
 
 from __future__ import annotations
 
@@ -196,18 +196,18 @@ def test_the_org_text_output_does_not_show_outcomes(repo: Path, fmt: str) -> Non
 # The view.
 
 
-async def completed(pilot) -> None:
-    """Wait for the first read and switch to the completed projects."""
+async def projects(pilot) -> None:
+    """Wait for the first read and switch to the projects view."""
     await loaded(pilot)
     await press(pilot, "v", "v")
-    assert "PORTULA │ COMPLETED │" in text(pilot.app, "#subject")
+    assert "PORTULA │ PROJECTS │" in text(pilot.app, "#subject")
 
 
 def listing(app) -> list[tuple[str, str]]:
     """The state and project of every row, whichever of them are collapsed."""
     return [
         (state, cell.split(" ", 1)[1] if cell[0] in "▶▼" else cell)
-        for state, cell in zip(column(app, "completed", "STATE"), column(app, "completed", TREE_COLUMN))
+        for state, cell in zip(column(app, "projects", "STATE"), column(app, "projects", TREE_COLUMN))
     ]
 
 
@@ -233,60 +233,89 @@ async def test_a_store_of_the_previous_release_shows_its_finished_rows_apart(
     before = _snapshot_store_dir(history.roots.state_root)
     app = build(history, now=HISTORY_NOW)
     async with app.run_test(size=size) as pilot:
-        await completed(pilot)
-        assert "0 completed · 0 running (+1 untagged)" in text(app, "#subject")
+        await projects(pilot)
+        assert "0 running · 0 completed (+1 untagged)" in text(app, "#subject")
         assert listing(app) == [("—", UNTAGGED)], "no label is parsed into a project"
         # The finished rows, and what connects them: the baton, the running session, and its epic.
         assert 230 <= len(recorded) <= 250
-        hidden = int(column(app, "completed", TREE_COLUMN)[0].split()[0][1:])
+        hidden = int(column(app, "projects", TREE_COLUMN)[0].split()[0][1:])
         finished = sum(1 for n in recorded if n["finished_at"])
         assert finished < hidden <= finished + 3
         assert "org update" in text(app, "#detail")
         # Expanded, it is an overview of the coordinator sessions to tag, each one collapsed.
         await press(pilot, "space")
-        shown = keys(app, "completed")
+        shown = keys(app, "projects")
         assert shown[:2] == ["no project", "baton:portfolio"]
         assert set(shown[2:-2]) == {str(n["node_id"]) for n in recorded if n["role"] == "project-coordinator"}
         await press(pilot, "E")
-        assert len(keys(app, "completed")) == hidden + 1
+        assert len(keys(app, "projects")) == hidden + 1
     assert _snapshot_store_dir(history.roots.state_root) == before
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(120, 32), (80, 24), (55, 24)])
-async def test_each_completed_project_is_one_row_newest_first(
+async def test_projects_view_shows_all_projects_running_first_then_newest_first(
     corrected: BatonStore, size: tuple[int, int]
 ) -> None:
     app = build(corrected, now=HISTORY_NOW)
     async with app.run_test(size=size) as pilot:
-        await completed(pilot)
-        table = app.query_one("#completed", DataTable)
+        await projects(pilot)
+        table = app.query_one("#projects", DataTable)
         assert table.has_focus
-        assert text(app, "#subject").startswith("PORTULA │ COMPLETED │ 2 completed · 1 running · all batons")
+        assert text(app, "#subject").startswith("PORTULA │ PROJECTS │ 1 running · 2 completed · all batons")
         expected = [
+            ("active", "search-index"),
+            ("no outcome", "theme-tokens"),
+            ("restarted", "rate-limits"),
+            ("no outcome", "audit-log"),
+            ("failed", "invoice-pdf"),
+            ("paused", "cursor-pagination"),
+            ("stopped", "trace-export"),
             ("completed", "retry-headers"),
             ("completed", "usage-billing"),
-            ("no outcome", "theme-tokens"),
-            ("no outcome", "audit-log"),
             ("—", UNTAGGED),
         ]
         assert listing(app) == expected
-        # Five sessions, of which four have an epic with six workers and reviewers.
-        shown = rendered_table_column(app, "completed", TREE_COLUMN)
-        assert shown[:2] == ["▶33 retry-headers", "▶34 usage-billing"] if size[0] >= 80 else (
-            [cell[:12] for cell in shown[:2]] == ["▶33 retry-he", "▶34 usage-bi"]
-        )
-        assert rendered_table_column(app, "completed", "STATE") == [state for state, _name in expected]
-        finished = rendered_table_column(app, "completed", "FINISHED")
-        day = ["2026-11-06", "2026-11-03", "2026-11-26", "2026-11-17", "—"]
-        assert finished == (
-            [f"{d} {t}" for d, t in zip(day, ("00:30", "08:30", "08:30", "16:30"))] + ["—"]
-            if size[0] >= 80 else day
-        )
-        # From the first session's start to the finish of the one that ended the project.
-        assert rendered_table_column(app, "completed", "TOOK") == ["1d", "1d", "23h", "1d", "—"]
-        labels = column(app, "completed", "LABEL")
-        assert labels[:2] == [
+        shown = rendered_table_column(app, "projects", TREE_COLUMN)
+        all_tree = column(app, "projects", TREE_COLUMN)
+        assert all_tree[0] == "▶17 search-index"
+        assert all_tree[7:9] == ["▶33 retry-headers", "▶34 usage-billing"]
+        if size[0] >= 80:
+            assert shown[0] == "▶17 search-index"
+            assert shown[7:9] == ["▶33 retry-headers", "▶34 usage-billing"][: max(0, len(shown) - 7)]
+        else:
+            assert shown[0][:12] == "▶17 search-i"
+            assert shown[7][:12] == "▶33 retry-he"
+        expected_states = [state for state, _name in expected]
+        rendered_states = [cell for cell in rendered_table_column(app, "projects", "STATE") if cell]
+        assert column(app, "projects", "STATE") == expected_states
+        assert rendered_states == expected_states[: len(rendered_states)]
+        dates = [
+            ("—", None),
+            ("2026-11-26", "08:30"),
+            ("2026-11-23", "16:30"),
+            ("2026-11-17", "16:30"),
+            ("2026-11-15", "00:30"),
+            ("2026-11-11", "08:30"),
+            ("2026-11-08", "16:30"),
+            ("2026-11-06", "00:30"),
+            ("2026-11-03", "08:30"),
+            ("—", None),
+        ]
+        expected_finished = [
+            f"{d} {t}" if (size[0] >= 80 and t is not None) else d
+            for d, t in dates
+        ]
+        rendered_finished = [cell for cell in rendered_table_column(app, "projects", "FINISHED") if cell]
+        assert rendered_finished == expected_finished[: len(rendered_finished)]
+        # Active projects show in-progress age; finished ones show start-to-finish duration.
+        expected_took = ["31d", "23h", "1d", "1d", "1d", "23h", "1d", "1d", "1d", "—"]
+        assert column(app, "projects", "TOOK") == expected_took
+        rendered_took = [cell for cell in rendered_table_column(app, "projects", "TOOK") if cell]
+        assert rendered_took == expected_took[: len(rendered_took)]
+        labels = column(app, "projects", "LABEL")
+        assert labels[0] == "search-index: rebuild the search index online"
+        assert labels[7:9] == [
             "retry-headers: keep Retry-After on 429 retries", "usage-billing: ship usage-based invoices",
         ]
         # What the owner has to see fits; only ROLE may need a sideways scroll in a split pane.
@@ -295,20 +324,19 @@ async def test_each_completed_project_is_one_row_newest_first(
         if size[0] >= 80:
             assert table.max_scroll_x == 0
 
-        # Expanding shows all sessions of the project, and nothing of another one.
+        # Expanding the active project shows all of its sessions and workers.
         await press(pilot, "space")
-        project_keys = keys(app, "completed")[1:34]
-        sessions = [session_id("retry-headers", index) for index in range(5)]
-        assert [key for key in project_keys if key in sessions] == [sessions[0], sessions[1], sessions[2], sessions[3], sessions[4]]
-        assert all(any(key.startswith(s) for s in sessions) for key in project_keys)
+        project_keys = keys(app, "projects")[1:18]
+        search_sessions = [session_id("search-index", index) for index in range(3)]
+        assert [key for key in project_keys if key in search_sessions] == search_sessions
+        assert all(any(key.startswith(s) for s in search_sessions) for key in project_keys)
         await press(pilot, "E")
-        everything = set(keys(app, "completed"))
-        for project, _goal, count, ending in PROJECTS:
-            if ending in ("stopped", "paused", "failed", "running", "restarted"):
-                assert not everything & {session_id(project, index) for index in range(count)}, project
+        everything = set(keys(app, "projects"))
+        for project, _goal, count, _ending in PROJECTS:
+            assert {session_id(project, index) for index in range(count)} <= everything, project
 
 
-SCENARIOS: dict[str, tuple[list[tuple[str, ...]], str | None]] = {
+SCENARIOS: dict[str, tuple[list[tuple[str, ...]], str]] = {
     "completed": ([("start", "a", "9"), ("done", "a", "10", "completed")], "completed"),
     "successor completed": (
         [("start", "a", "9"), ("done", "a", "10", "handed-over"), ("start", "b", "10"),
@@ -326,10 +354,15 @@ SCENARIOS: dict[str, tuple[list[tuple[str, ...]], str | None]] = {
         "completed",
     ),
     "a straggler still runs": (
-        [("start", "a", "9"), ("worker", "w", "10", "a"), ("done", "a", "11", "completed")], None,
+        [("start", "a", "9"), ("worker", "w", "10", "a"), ("done", "a", "11", "completed")], "active",
     ),
-    "stopped": ([("start", "a", "9"), ("done", "a", "10", "stopped")], None),
-    "paused": ([("start", "a", "9"), ("done", "a", "10", "paused")], None),
+    "a straggler waits": (
+        [("start", "a", "9"), ("worker", "w", "10", "a"), ("older", "w", "10", "waiting"),
+         ("done", "a", "11", "completed")],
+        "waiting",
+    ),
+    "stopped": ([("start", "a", "9"), ("done", "a", "10", "stopped")], "stopped"),
+    "paused": ([("start", "a", "9"), ("done", "a", "10", "paused")], "paused"),
     "paused, then completed": (
         [("start", "a", "9"), ("done", "a", "10", "paused"), ("start", "b", "11"),
          ("done", "b", "12", "completed")],
@@ -338,18 +371,18 @@ SCENARIOS: dict[str, tuple[list[tuple[str, ...]], str | None]] = {
     "completed, then stopped": (
         [("start", "a", "9"), ("start", "b", "9"), ("done", "a", "10", "completed"),
          ("done", "b", "11", "stopped")],
-        None,
+        "stopped",
     ),
     "completed and stopped at the same time": (
         [("start", "a", "9"), ("start", "b", "9"), ("done", "a", "10", "completed"),
          ("done", "b", "10", "stopped")],
-        None,
+        "stopped",
     ),
-    "failed": ([("start", "a", "9"), ("done", "a", "10", "failed")], None),
+    "failed": ([("start", "a", "9"), ("done", "a", "10", "failed")], "failed"),
     "failed after completion": (
         [("start", "a", "9"), ("start", "b", "9"), ("done", "a", "10", "completed"),
          ("done", "b", "11", "failed")],
-        None,
+        "failed",
     ),
     "a failed worker does not fail the project": (
         [("start", "a", "9"), ("worker", "w", "10", "a"), ("done", "w", "11", "failed"),
@@ -363,43 +396,43 @@ SCENARIOS: dict[str, tuple[list[tuple[str, ...]], str | None]] = {
          ("done", "a", "12", "handed-over")],
         "no outcome",
     ),
-    "running": ([("start", "a", "9")], None),
-    "waiting": ([("start", "a", "9"), ("older", "a", "10", "waiting")], None),
+    "running": ([("start", "a", "9")], "active"),
+    "waiting": ([("start", "a", "9"), ("older", "a", "10", "waiting")], "waiting"),
     "started again": (
-        [("start", "a", "9"), ("done", "a", "10", "completed"), ("start", "b", "11")], None,
+        [("start", "a", "9"), ("done", "a", "10", "completed"), ("start", "b", "11")], "active",
     ),
     "started again and handed over": (
         [("start", "a", "9"), ("done", "a", "10", "completed"), ("start", "b", "11"),
          ("done", "b", "12", "handed-over")],
-        None,
+        "restarted",
     ),
     "started again and finished without an outcome": (
         [("start", "a", "9"), ("done", "a", "10", "completed"), ("start", "b", "11"), ("done", "b", "12")],
-        None,
+        "restarted",
     ),
     "the same row started again and finished by an older release": (
         [("start", "a", "9"), ("done", "a", "10", "completed"), ("older", "a", "11", "active"),
          ("older", "a", "12", "done")],
-        None,
+        "restarted",
     ),
     "a stopped row ran again after another one completed": (
         [("start", "a", "9"), ("start", "b", "9"), ("done", "a", "10", "completed"),
          ("done", "b", "11", "stopped"), ("older", "b", "12", "active"), ("older", "b", "13", "done")],
-        None,
+        "restarted",
     ),
     "an earlier session that had handed over ran again": (
         [("start", "a", "9"), ("done", "a", "10", "handed-over"), ("start", "b", "10"),
          ("done", "b", "11", "completed"), ("older", "a", "12", "active"), ("done", "a", "13")],
-        None,
+        "restarted",
     ),
     "an earlier session that never had an outcome ran again": (
         [("start", "a", "9"), ("done", "a", "10"), ("start", "b", "10"),
          ("done", "b", "11", "completed"), ("older", "a", "12", "active"), ("older", "a", "13", "done")],
-        None,
+        "restarted",
     ),
     "a session open at the completion was closed later without an outcome": (
         [("start", "a", "9"), ("start", "b", "10"), ("done", "b", "11", "completed"), ("done", "a", "12")],
-        None,
+        "restarted",
     ),
     "a session without an outcome finished at the same time": (
         [("start", "a", "9"), ("start", "b", "10"), ("done", "b", "11", "completed"), ("done", "a", "11")],
@@ -421,8 +454,8 @@ SCENARIOS: dict[str, tuple[list[tuple[str, ...]], str | None]] = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", SCENARIOS)
-async def test_only_a_project_that_ended_completed_is_listed_as_completed(repo: Path, name: str) -> None:
-    steps, state = SCENARIOS[name]
+async def test_every_project_scenario_shows_its_state_in_projects_view(repo: Path, name: str) -> None:
+    steps, badge = SCENARIOS[name]
     for step, node_id, hour, *rest in steps:
         if step == "start":
             register(repo, node_id, int(hour), "--project", "alpha")
@@ -435,12 +468,57 @@ async def test_only_a_project_that_ended_completed_is_listed_as_completed(repo: 
             done(repo, node_id, int(hour), *how)
     app = build(store_for(repo))
     async with app.run_test(size=(100, 32)) as pilot:
-        await completed(pilot)
-        assert listing(app) == ([(state, "alpha")] if state else [])
-        running = any(n["status"] in ("active", "waiting") for n in nodes(repo).values())
+        await projects(pilot)
+        assert listing(app) == [(badge, "alpha")]
+        running = badge in ("active", "waiting")
+        finished = column(app, "projects", "FINISHED")
+        assert (finished == ["—"]) if running else (finished[0].startswith("2026-12-20 "))
         assert (
-            f"{int(state == 'completed')} completed · {int(running)} running · " in text(app, "#subject")
+            f"{int(running)} running · {int(badge == 'completed')} completed · " in text(app, "#subject")
         )
+
+
+@pytest.mark.asyncio
+async def test_projects_view_shows_all_six_primary_states_ordered_and_clean_at_80_cols(repo: Path) -> None:
+    specs = (
+        ("proj-active", 9, None, "active"),
+        ("proj-waiting", 10, None, "waiting"),
+        ("proj-paused", 8, "paused", "done"),
+        ("proj-stopped", 9, "stopped", "done"),
+        ("proj-completed", 10, "completed", "done"),
+        ("proj-unrecorded", 11, None, "done"),
+    )
+    for name, hour, outcome, status in specs:
+        register(repo, f"pj:{name}", hour, "--project", name, "--label", f"{name} label")
+        if status == "waiting":
+            older_cli(repo, f"pj:{name}", "waiting", hour)
+        elif status == "done":
+            done(repo, f"pj:{name}", hour + 1, *(("--outcome", outcome) if outcome else ()))
+    app = build(store_for(repo), now=at(15))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await projects(pilot)
+        table = app.query_one("#projects", DataTable)
+        assert table.max_scroll_x == 0
+        assert listing(app) == [
+            ("waiting", "proj-waiting"),
+            ("active", "proj-active"),
+            ("no outcome", "proj-unrecorded"),
+            ("completed", "proj-completed"),
+            ("stopped", "proj-stopped"),
+            ("paused", "proj-paused"),
+        ]
+        assert rendered_table_column(app, "projects", "FINISHED") == [
+            "—",
+            "—",
+            "2026-12-20 12:00",
+            "2026-12-20 11:00",
+            "2026-12-20 10:00",
+            "2026-12-20 09:00",
+        ]
+        assert rendered_table_column(app, "projects", "TOOK") == [
+            "5h", "6h", "1h", "1h", "1h", "1h",
+        ]
+        assert "2 running · 1 completed · all batons · all projects" in text(app, "#subject")
 
 
 @pytest.mark.asyncio
@@ -457,19 +535,19 @@ async def test_a_row_without_a_project_belongs_to_its_nearest_ancestors(repo: Pa
     org(repo, "update", "a", "--project", "alpha", "--outcome", "completed")
     app = build(store_for(repo))
     async with app.run_test(size=(120, 32)) as pilot:
-        await completed(pilot)
+        await projects(pilot)
         # `top` and `idle` run and have no project; nothing of them has finished.
-        assert column(app, "completed", TREE_COLUMN) == ["▶4 alpha", "▶1 beta"]
+        assert column(app, "projects", TREE_COLUMN) == ["▶4 alpha", "▶1 beta"]
         await press(pilot, "E")
-        assert column(app, "completed", TREE_COLUMN) == [
+        assert column(app, "projects", TREE_COLUMN) == [
             "▼ alpha", "└─ ▼ a", "   └─ ▼ epic", "      ├─ leaf", "      └─ back", "▼ beta", "└─ guest",
         ]
-        assert "0 running (+1 untagged)" in text(app, "#subject")
+        assert "0 running · 2 completed (+1 untagged)" in text(app, "#subject")
 
         done(repo, "idle", 13)
         await refresh(pilot)
         await press(pilot, "E")
-        assert list(zip(column(app, "completed", "STATE"), column(app, "completed", TREE_COLUMN)))[-3:] == [
+        assert list(zip(column(app, "projects", "STATE"), column(app, "projects", TREE_COLUMN)))[-3:] == [
             ("—", f"▼ {UNTAGGED}"), ("active", "└─ ▼ top"), ("done", "   └─ idle"),
         ]
 
@@ -497,11 +575,11 @@ async def test_the_tree_keys_work_as_in_the_org_chart_and_keep_their_own_state(t
         await loaded(pilot)
         chart = keys(app, "org")
         await press(pilot, "v")
-        assert "v completed" in text(app, "#subject")
+        assert "v projects" in text(app, "#subject")
         await press(pilot, "tab")
         assert text(app, "#subject").endswith("v org")
-        top = keys(app, "completed")
-        assert len(top) == 2 and column(app, "completed", TREE_COLUMN) == ["▶4 beta", "▶4 alpha"]
+        top = keys(app, "projects")
+        assert len(top) == 2 and column(app, "projects", TREE_COLUMN) == ["▶4 beta", "▶4 alpha"]
         for number, (key, count, cell) in enumerate((
             ("left", 2, "▶4 beta"),  # collapsed, and without a parent
             ("right", 6, "▼ beta"),
@@ -515,69 +593,79 @@ async def test_the_tree_keys_work_as_in_the_org_chart_and_keep_their_own_state(t
             ("C", 2, "▶4 beta"),
         )):
             await press(pilot, key)
-            row = app.query_one("#completed", DataTable).cursor_row
-            assert (len(keys(app, "completed")), column(app, "completed", TREE_COLUMN)[row]) == (count, cell), (number, key)
+            row = app.query_one("#projects", DataTable).cursor_row
+            assert (len(keys(app, "projects")), column(app, "projects", TREE_COLUMN)[row]) == (count, cell), (number, key)
 
         # The state and the selection survive reads, filters, a resize, and the other views.
         await press(pilot, "right", "right", "right", "right")
-        assert selected(app, "completed") == "leaf:beta"
+        assert selected(app, "projects") == "leaf:beta"
         await refresh(pilot)
         await pick(pilot, "f", "leaf")
-        assert column(app, "completed", TREE_COLUMN)[:2] == ["▼ beta", "└─ ▼ pj:beta"]
-        assert "rev:beta" not in keys(app, "completed")
+        assert column(app, "projects", TREE_COLUMN)[:2] == ["▼ beta", "└─ ▼ pj:beta"]
+        assert "rev:beta" not in keys(app, "projects")
         await pick(pilot, "f", "all")
         await pilot.resize_terminal(80, 24)
         await press(pilot, "v")
         assert keys(app, "org") == chart, "expanding a project here expands nothing there"
         await press(pilot, "E", "C", "v", "v")
-        assert selected(app, "completed") == "leaf:beta" and len(keys(app, "completed")) == 6
+        assert selected(app, "projects") == "leaf:beta" and len(keys(app, "projects")) == 6
 
-        # The project starts again: its row goes, and comes back expanded when it completes.
+        # The project starts again: it stays visible at the top as active, still expanded.
         register(repo, "pj:beta-2", 13, "--project", "beta")
         await refresh(pilot)
-        assert column(app, "completed", TREE_COLUMN) == ["▶4 alpha"]
-        assert "1 completed · 1 running" in text(app, "#subject")
+        assert column(app, "projects", TREE_COLUMN)[0] == "▼ beta"
+        assert column(app, "projects", "STATE")[0] == "active"
+        assert column(app, "projects", "FINISHED")[0] == "—"
+        assert "1 running · 1 completed" in text(app, "#subject")
         done(repo, "pj:beta-2", 14, "--outcome", "completed", "--label", "beta: shipped again")
         await refresh(pilot)
-        assert column(app, "completed", TREE_COLUMN)[0] == "▼ beta"
-        assert column(app, "completed", "LABEL")[0] == "beta: shipped again"
-        assert column(app, "completed", "TOOK")[0] == "4h"
+        assert column(app, "projects", TREE_COLUMN)[0] == "▼ beta"
+        assert column(app, "projects", "STATE")[0] == "completed"
+        assert column(app, "projects", "LABEL")[0] == "beta: shipped again"
+        assert column(app, "projects", "TOOK")[0] == "4h"
 
 
 @pytest.mark.asyncio
 async def test_the_filters_apply_as_in_the_org_chart(two: BatonStore, repo: Path) -> None:
     app = build(two)
     async with app.run_test(size=(120, 32)) as pilot:
-        await completed(pilot)
+        await projects(pilot)
         await pick(pilot, "p", "alpha")
-        assert column(app, "completed", TREE_COLUMN) == ["▶4 alpha"]
-        assert "1 completed · 0 running · all batons · alpha · all roles" in text(app, "#subject")
+        assert column(app, "projects", TREE_COLUMN) == ["▶4 alpha"]
+        assert "0 running · 1 completed · all batons · alpha · all roles" in text(app, "#subject")
         await pick(pilot, "p", "all")
         await pick(pilot, "f", "review")
-        assert column(app, "completed", TREE_COLUMN) == ["▶3 beta", "▶3 alpha"], "matches and what connects them"
+        assert column(app, "projects", TREE_COLUMN) == ["▶3 beta", "▶3 alpha"], "matches and what connects them"
         await pick(pilot, "f", "all")
         await pick(pilot, "o", "codex")
-        assert column(app, "completed", TREE_COLUMN) == ["▶3 beta"]
+        assert column(app, "projects", TREE_COLUMN) == ["▶3 beta"]
         await pick(pilot, "o", "all")
         await pick(pilot, "b", "b-alpha")
-        assert column(app, "completed", TREE_COLUMN) == ["▶4 alpha"]
+        assert column(app, "projects", TREE_COLUMN) == ["▶4 alpha"]
 
-        # A filter hides rows; it does not change how a project ended.
+        # A filter hides rows; it does not change a project's state.
         register(repo, "pj:elsewhere", 13, "--project", "alpha", "--parent", "baton:b-beta")
         await refresh(pilot)
-        assert keys(app, "completed") == []
-        assert "0 completed · 1 running" in text(app, "#subject")
+        assert listing(app) == [("active", "alpha")]
+        assert "1 running · 0 completed" in text(app, "#subject")
         await pick(pilot, "b", "all")
-        assert "1 completed · 1 running" in text(app, "#subject")
+        assert "1 running · 1 completed" in text(app, "#subject")
 
 
 @pytest.mark.asyncio
 async def test_the_detail_pane_and_enter_describe_the_project_and_its_nodes(two: BatonStore, repo: Path) -> None:
     register(repo, "pj:gamma", 9, "--project", "gamma")
     done(repo, "pj:gamma", 10)
-    app = build(two)
+    register(repo, "pj:delta", 11, "--project", "delta", "--label", "delta: in flight")
+    app = build(two, now=at(15))
     async with app.run_test(size=(100, 32)) as pilot:
-        await completed(pilot)
+        await projects(pilot)
+        # Running project is selected first.
+        assert text(app, "#rule") == "── project delta"
+        active_detail = text(app, "#detail")
+        assert "project delta · active · elapsed 4h" in active_detail
+        assert "last session pj:delta · project-coordinator" in active_detail
+        await press(pilot, "down")
         assert text(app, "#rule") == "── project beta"
         detail = text(app, "#detail")
         assert "project beta · completed 2026-12-20T12:00:00Z · took 2h" in detail
@@ -589,9 +677,9 @@ async def test_the_detail_pane_and_enter_describe_the_project_and_its_nodes(two:
         assert "pj:beta · project-coordinator · done · completed · beta: shipped" in text(app, "#show-body")
         org(repo, "update", "pj:beta", "--outcome", "stopped")
         app.action_refresh()
-        await until(pilot, lambda: "not completed" in text(app, "#show-body"), what="the open project to change")
-        await press(pilot, "escape", "home", "right", "right")
-        assert selected(app, "completed") == "pj:alpha"
+        await until(pilot, lambda: "stopped" in text(app, "#show-body"), what="the open project to change")
+        await press(pilot, "escape", "down", "right", "right")
+        assert selected(app, "projects") == "pj:alpha"
         assert "status done · finished 2026-12-20T11:00:00Z · outcome completed" in text(app, "#detail")
         await press(pilot, "enter")
         assert text(app, "#show-title") == "project-coordinator · pj:alpha"

@@ -1,9 +1,10 @@
-"""An interactive, read-only terminal view of the org chart, the batons, and the completed projects."""
+"""An interactive, read-only terminal view of the org chart, the batons, and the projects."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 import math
 from pathlib import Path
 import re
@@ -53,15 +54,14 @@ _ORG_NODE_COL = 6
 _ORG_FLEXIBLE = 7
 _BATON_FLEXIBLE = 7
 _DETAIL_LINES = 8
-_DONE_NODE_COL = 1
-_DONE_FINISHED_COL = 2
-_DONE_FLEXIBLE = 4
-_DONE_ROLE_COL = 5
+_PROJECT_NODE_COL = 1
+_PROJECT_FINISHED_COL = 2
+_PROJECT_FLEXIBLE = 4
+_PROJECT_ROLE_COL = 5
 # The nodes directly under a root of the org chart, which are the top-level projects, start collapsed.
 _COLLAPSED_DEPTH = 1
-_VIEWS = ("org", "batons", "completed")
+_VIEWS = ("org", "batons", "projects")
 _NO_PROJECT = "(no project)"
-_ENDINGS = {"completed": "completed", "unrecorded": "no outcome"}
 
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -94,7 +94,7 @@ _BATON_COLUMNS = (
     ("AGE", 3, False),
 )
 # FINISHED holds a date and time, or only the date where it is narrower.
-_DONE_COLUMNS = (
+_PROJECT_COLUMNS = (
     ("STATE", 10, False),
     ("PROJECT / NODE", 18, False),
     ("FINISHED", 16, False),
@@ -128,7 +128,7 @@ _ORG_GROWTH = (
 _BATON_GROWTH = (
     (4, 6), (9, 4), (6, 6), (2, 15), (0, 14), (1, 16), (3, 12), (7, 30), (2, 22), (1, 24), (3, 16),
 )
-_DONE_GROWTH = ((1, 24), (4, 28), (5, 11), (1, 30), (4, 44), (5, 22), (1, 36))
+_PROJECT_GROWTH = ((1, 24), (4, 28), (5, 11), (1, 30), (4, 44), (5, 22), (1, 36))
 # Below 80 columns (e.g. a right-hand split pane), shrink these columns in turn to these floors
 # so core columns (STATE..NODE) remain visible and unclipped.
 _ORG_SHRINK = (
@@ -145,7 +145,7 @@ _BATON_SHRINK = (
     (1, 6),
     (3, 5),
 )
-_DONE_SHRINK = ((2, 10), (4, 7), (1, 14))
+_PROJECT_SHRINK = ((2, 10), (4, 7), (1, 14))
 _FULL_ROLE_WIDTH = max(map(len, ROLES))
 
 _STATE_STYLES = {
@@ -156,6 +156,9 @@ _STATE_STYLES = {
     "failed": "bold red",
     "damaged": "bold red",
     "completed": "bold green",
+    "stopped": "cyan",
+    "paused": "bold yellow",
+    "restarted": "bold yellow",
     "no outcome": "bold yellow",
     "released": "#777777",
 }
@@ -542,6 +545,52 @@ def _project_key(group: Mapping[str, object]) -> str:
     return "no project" if group["project"] is None else f"project {group['project']}"
 
 
+def _project_badge(group: Mapping[str, object]) -> str:
+    """Display badge for one project group returned by ``build_project_view``."""
+    state = str(group["state"])
+    if state == "unrecorded":
+        return "no outcome"
+    if state != "running":
+        return state
+    session = group["session"]
+    assert isinstance(session, Mapping)
+    if session["status"] in ("active", "waiting"):
+        return str(session["status"])
+    nodes = group["nodes"]
+    assert isinstance(nodes, list)
+    live = {str(node["status"]) for node in nodes if node["status"] in ("active", "waiting")}
+    if live:
+        return "active" if "active" in live else "waiting"
+    return "active"
+
+
+def _sort_project_groups(groups: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Order running projects first, then other projects, then untagged rows; newest first."""
+
+    def latest_activity(group: Mapping[str, object]) -> datetime:
+        if group["project"] is None:
+            return datetime.min.replace(tzinfo=timezone.utc)
+        if group["state"] == "running":
+            nodes = group["nodes"]
+            assert isinstance(nodes, list)
+            if nodes:
+                return max(
+                    _parse_stored_timestamp(node.get("finished_at") or node["updated_at"])
+                    for node in nodes
+                )
+        session = group["session"]
+        assert isinstance(session, Mapping)
+        return _parse_stored_timestamp(session.get("finished_at") or session["updated_at"])
+
+    ordered = [dict(group) for group in groups]
+    ordered.sort(key=lambda group: str(group["project"] or ""))
+    ordered.sort(key=latest_activity, reverse=True)
+    ordered.sort(
+        key=lambda group: 2 if group["project"] is None else 0 if group["state"] == "running" else 1
+    )
+    return ordered
+
+
 class _Tree:
     """The rows of one tree table, and which of its nodes are expanded.
 
@@ -757,7 +806,7 @@ def node_detail(
     return "\n".join(lines)
 
 
-def project_detail(group: Mapping[str, object]) -> str:
+def project_detail(group: Mapping[str, object], *, captured_at: str | None = None) -> str:
     """The detail pane's lines for the row of one project, or of the nodes without one."""
     nodes = group["nodes"]
     assert isinstance(nodes, list)
@@ -769,16 +818,23 @@ def project_detail(group: Mapping[str, object]) -> str:
         )
     session, sessions, state = group["session"], group["sessions"], str(group["state"])
     assert isinstance(session, Mapping) and isinstance(sessions, list)
-    ending = {"completed": "completed", "unrecorded": "no recorded outcome, finished"}.get(state)
+    if state == "running":
+        badge = _project_badge(group)
+        elapsed = _age(group["created_at"], captured_at) if captured_at is not None else group["took"]
+        summary = f"{badge} · elapsed {elapsed}"
+        session_label = "last session"
+    elif state == "unrecorded":
+        summary = f"no recorded outcome, finished {_when(group['finished_at'])} · took {group['took']}"
+        session_label = "last session"
+    elif state == "restarted":
+        summary = f"restarted {_when(group['finished_at'])} · took {group['took']}"
+        session_label = "last session"
+    else:
+        summary = f"{state} {_when(group['finished_at'])} · took {group['took']}"
+        session_label = "recorded on"
     lines = [
-        f"project {group['project']} · "
-        + (
-            f"{ending} {_when(group['finished_at'])} · took {group['took']}"
-            if ending is not None
-            else f"not completed: {state}"
-        ),
-        f"{'last session' if state in ('unrecorded', 'running') else 'recorded on'}"
-        f" {session['node_id']} · {session['role']} · {_shown(session.get('host'))}",
+        f"project {group['project']} · {summary}",
+        f"{session_label} {session['node_id']} · {session['role']} · {_shown(session.get('host'))}",
         f"label {_shown(session.get('label'))}",
         f"{len(sessions)} coordinator {'session' if len(sessions) == 1 else 'sessions'}"
         f" · {len(nodes)} nodes · first created {_when(group['created_at'])}",
@@ -791,12 +847,12 @@ def project_detail(group: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
-def project_modal(group: Mapping[str, object]) -> str:
+def project_modal(group: Mapping[str, object], *, captured_at: str | None = None) -> str:
     """The project's detail and all of its coordinator sessions, or all rows without a project."""
     sessions = group["nodes"] if group["project"] is None else group["sessions"]
     assert isinstance(sessions, list)
     heading = "Nodes" if group["project"] is None else "Coordinator sessions, oldest first"
-    lines = [project_detail(group), "", f"{heading} ({len(sessions)})"]
+    lines = [project_detail(group, captured_at=captured_at), "", f"{heading} ({len(sessions)})"]
     for node in sessions:
         bits = [str(node["node_id"]), str(node["role"]), str(node["status"])]
         bits += [str(node["outcome"])] if node.get("outcome") else []
@@ -1181,7 +1237,7 @@ def build_app(
         TITLE = "portula"
         CSS = frame.CSS + f"""
         #org {{ height: 1fr; }}
-        #batons, #completed {{ height: 1fr; display: none; }}
+        #batons, #projects {{ height: 1fr; display: none; }}
         #detail-scroll {{ height: {_DETAIL_LINES}; min-height: {_DETAIL_LINES};
                           max-height: {_DETAIL_LINES}; overflow-y: auto;
                           background: #ffffff; color: #111111; }}
@@ -1219,7 +1275,7 @@ def build_app(
             self._org_view: dict[str, object] | None = None
             self._trees = {
                 "org": _Tree(lambda node: int(node["depth"]) == _COLLAPSED_DEPTH),
-                "completed": _Tree(lambda node: bool(node["folded"])),
+                "projects": _Tree(lambda node: bool(node["folded"])),
             }
             self._projects: dict[str, dict[str, object]] = {}
             self._baton_rows: dict[str, dict[str, object]] = {}
@@ -1236,7 +1292,7 @@ def build_app(
                 yield Static(self._subjects["org"], markup=False, classes="subject", id="subject")
                 yield OrgTable(id="org", cursor_type="row")
                 yield RunTable(id="batons", cursor_type="row")
-                yield OrgTable(id="completed", cursor_type="row")
+                yield OrgTable(id="projects", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="rule")
                 with VerticalScroll(id="detail-scroll", can_focus=False):
                     yield Static("reading the store …", markup=False, classes="detail", id="detail")
@@ -1247,7 +1303,7 @@ def build_app(
             for name, columns, growth, flexible, shrink in (
                 ("org", _ORG_COLUMNS, _ORG_GROWTH, _ORG_FLEXIBLE, _ORG_SHRINK),
                 ("batons", _baton_columns(), _BATON_GROWTH, _BATON_FLEXIBLE, _BATON_SHRINK),
-                ("completed", _DONE_COLUMNS, _DONE_GROWTH, _DONE_FLEXIBLE, _DONE_SHRINK),
+                ("projects", _PROJECT_COLUMNS, _PROJECT_GROWTH, _PROJECT_FLEXIBLE, _PROJECT_SHRINK),
             ):
                 table = self.query_one(f"#{name}", RunTable)
                 table.resize_callback = self._render_resized_table
@@ -1475,8 +1531,8 @@ def build_app(
                 reveal,
             )
 
-            if self._view == "completed":  # it goes through the whole history, so only when shown
-                problem = self._render_completed(snap, recorded, state_cell, reveal) or problem
+            if self._view == "projects":  # it goes through the whole history, so only when shown
+                problem = self._render_projects(snap, recorded, state_cell, reveal) or problem
 
             batons = baton_rows(
                 snapshot,
@@ -1528,7 +1584,7 @@ def build_app(
             self._subjects["batons"] = (
                 f"PORTULA │ BATONS │ {opened} open · {total} total · {baton_text} · "
                 f"{self._role_filter or 'all roles'} · {host_text} · "
-                f"history {'shown' if self._show_history else 'hidden'} · v completed"
+                f"history {'shown' if self._show_history else 'hidden'} · v projects"
             )
             damaged = len(snap.damaged_batons)
             warning = (
@@ -1544,22 +1600,24 @@ def build_app(
             self._update_subject()
             self._update_detail()
 
-        def _render_completed(
+        def _render_projects(
             self,
             snap: BatonSnapshot,
             recorded: set[tuple[str, object]],
             state_cell: Callable[[Mapping[str, object]], Text],
             reveal: bool,
         ) -> str:
-            """Show the completed projects, and return what stopped it, if anything did."""
+            """Show all projects, and return what stopped it, if anything did."""
             assert self._snapshot is not None
             captured_at, problem = str(self._snapshot["captured_at"]), ""
             try:
-                groups = build_project_view(
-                    store, baton=self._baton_filter, now=captured_at, snapshot=snap
+                groups = _sort_project_groups(
+                    build_project_view(
+                        store, baton=self._baton_filter, now=captured_at, snapshot=snap
+                    )
                 )
             except PortulaError as exc:
-                groups, problem = [], f"completed projects unavailable · {exc} · "
+                groups, problem = [], f"projects unavailable · {exc} · "
             self._projects = {_project_key(group): group for group in groups}
 
             def filtered(chosen: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
@@ -1567,13 +1625,18 @@ def build_app(
                     chosen, project=self._project_filter, role=self._role_filter, host=self._host_filter
                 )
 
-            passing = [row["group"]["state"] for row in filtered(groups) if "group" in row]
-            listed = filtered([g for g in groups if g["state"] is None or g["state"] in _ENDINGS])
-            tree = self._trees["completed"]
+            listed = filtered(groups)
+            passing = [row["group"]["state"] for row in listed if "group" in row]
+            tree = self._trees["projects"]
             hidden_under = tree.fold(listed, recorded | {(key, None) for key in self._projects})
-            table = self.query_one("#completed", DataTable)
+            table = self.query_one("#projects", DataTable)
             widths = _fitted_widths(
-                table, _DONE_COLUMNS, _DONE_GROWTH, len(tree.rows), _DONE_FLEXIBLE, shrink=_DONE_SHRINK
+                table,
+                _PROJECT_COLUMNS,
+                _PROJECT_GROWTH,
+                len(tree.rows),
+                _PROJECT_FLEXIBLE,
+                shrink=_PROJECT_SHRINK,
             )
 
             def cells(row: Mapping[str, object]) -> tuple[Text, ...]:
@@ -1581,29 +1644,38 @@ def build_app(
                 if group is None:
                     state, label = state_cell(row), row.get("label")
                     finished = row.get("finished_at")
-                    took = _age(row["created_at"], str(finished)) if finished else _NONE
+                    took = (
+                        _age(row["created_at"], str(finished))
+                        if finished
+                        else _age(row["created_at"], captured_at)
+                    )
                 elif group["project"] is None:
                     state, label, finished, took = _cell(_NONE), None, None, _NONE
                 else:
-                    ending = _ENDINGS[str(group["state"])]
-                    state, label = _cell(ending, _STATE_STYLES[ending]), group["session"].get("label")
-                    finished, took = group["finished_at"], group["took"]
+                    badge = _project_badge(group)
+                    state = _cell(badge, _STATE_STYLES.get(badge))
+                    label = group["session"].get("label")
+                    if group["state"] == "running":
+                        finished = None
+                        took = _age(group["created_at"], captured_at)
+                    else:
+                        finished, took = group["finished_at"], group["took"]
                 # The date alone, where the time of day would not fit whole.
-                shown = _shown(finished)[:16 if widths[_DONE_FINISHED_COL] >= 16 else 10]
+                shown = _shown(finished)[:16 if widths[_PROJECT_FINISHED_COL] >= 16 else 10]
                 return (
                     state,
-                    _cell(_node_cell_text(row, widths[_DONE_NODE_COL])),
+                    _cell(_node_cell_text(row, widths[_PROJECT_NODE_COL])),
                     _cell(shown.replace("T", " ")),
                     _cell(took),
                     _cell(_shown(label)),
-                    _role_cell(row["role"], full=widths[_DONE_ROLE_COL] >= _FULL_ROLE_WIDTH),
+                    _role_cell(row["role"], full=widths[_PROJECT_ROLE_COL] >= _FULL_ROLE_WIDTH),
                 )
 
             self._reconcile(
                 table,
                 widths,
                 {key: cells(row) for key, row in tree.rows.items()},
-                _DONE_FLEXIBLE,
+                _PROJECT_FLEXIBLE,
                 hidden_under,
                 reveal,
             )
@@ -1615,9 +1687,9 @@ def build_app(
                 for node in group.get("live", ())
                 if self._host_filter in (None, node["host"])
             )
-            self._subjects["completed"] = (
-                f"PORTULA │ COMPLETED │ {passing.count('completed')} completed · "
-                f"{passing.count('running')} running{f' (+{untagged} untagged)' if untagged else ''} · "
+            self._subjects["projects"] = (
+                f"PORTULA │ PROJECTS │ {passing.count('running')} running · "
+                f"{passing.count('completed')} completed{f' (+{untagged} untagged)' if untagged else ''} · "
                 f"{self._baton_filter or 'all batons'} · {self._project_filter or 'all projects'} · "
                 f"{self._role_filter or 'all roles'} · {self._host_filter or 'all hosts'} · v org"
             )
@@ -1648,14 +1720,15 @@ def build_app(
                     self._view,
                     str(node["node_id"]) if node is not None else None,
                 )
+                captured_at = str(snapshot["captured_at"])
                 if node is not None and "group" in node:
                     rule = f"── {_project_title(node['group'])}"
-                    detail = project_detail(node["group"])
-                elif node is None and self._view == "completed":
+                    detail = project_detail(node["group"], captured_at=captured_at)
+                elif node is None and self._view == "projects":
                     rule = "── no project selected"
                     detail = (
-                        "no completed project\n"
-                        "close one with: portula org done NODE --recursive --outcome completed"
+                        "no project recorded\n"
+                        "tag a coordinator with: portula org update NODE --project PROJECT"
                     )
                 else:
                     rule = f"── {node['role']} · {node['node_id']}" if node else "── no org node selected"
@@ -1674,7 +1747,11 @@ def build_app(
                 kind, key = self.screen.live
                 if kind == "project":
                     group = self._projects.get(key)
-                    body = project_modal(group) if group else f"{key} is no longer recorded"
+                    body = (
+                        project_modal(group, captured_at=str(snapshot["captured_at"]))
+                        if group
+                        else f"{key} is no longer recorded"
+                    )
                 else:
                     body = node_modal(key, snapshot) if kind == "node" else baton_modal(key, snapshot)
                 self.screen.update_body(body)
@@ -1700,7 +1777,7 @@ def build_app(
                     self.push_screen(
                         Show(
                             _project_title(node["group"]),
-                            project_modal(node["group"]),
+                            project_modal(node["group"], captured_at=str(snapshot["captured_at"])),
                             wide=True,
                             live=("project", str(node["node_id"])),
                         )
@@ -1732,7 +1809,7 @@ def build_app(
 
         def action_view(self) -> None:
             self._view = _VIEWS[(_VIEWS.index(self._view) + 1) % len(_VIEWS)]
-            if self._view == "completed" and self._snapshot is not None:
+            if self._view == "projects" and self._snapshot is not None:
                 self._render_snapshot()
             for name in _VIEWS:
                 table = self.query_one(f"#{name}", RunTable)
@@ -1850,7 +1927,7 @@ def build_app(
                     "\n".join(
                         f"{key:<7}{meaning}"
                         for key, meaning in (
-                            ("v, tab", "switch between the org chart, the batons, and the completed projects"),
+                            ("v, tab", "switch between the org chart, the batons, and the projects"),
                             ("enter", "everything about the selected row"),
                             ("space", "expand or collapse the selected org node"),
                             ("right", "expand the org node, or go to its first child"),
@@ -1872,7 +1949,7 @@ def build_app(
                     )
                     + "\n\nLeft and Right scroll a narrow batons table sideways;"
                     + "\nShift+Left and Shift+Right scroll a narrow org chart."
-                    + "\n\nThe tree keys work on the completed projects too. That list always has"
+                    + "\n\nThe tree keys work on the projects view too. That list always has"
                     + "\nthe history and the probes, so `h` and `P` do not change it."
                     + "\n\nThe view only reads. Change the org chart with `portula org`,"
                     + "\nand batons with `portula coord` and `portula handoff`.",
