@@ -33,16 +33,15 @@ of generation 1 while `claude:claude-existing` is the destination of generation 
 The transfer computes its source host and ID inside the SQLite write transaction that
 increments the generation and appends the handoff row. It chooses in this order:
 
-1. If the authenticated, launched holder supplies a current caller ID, use it. This
-   covers a new conversation after `/clear` whose session-start hook has not yet
-   updated the saved baton ID. For example, a baton saving `agy-before-clear` and a
-   launched caller reporting `agy-after-clear` transfers from `agy-after-clear`.
-2. Otherwise use the ID saved on the outgoing baton. For example, generation 2 held
-   by `claude:claude-now` transfers from that session at generation 3, even if
-   generation 1 was held by `agy:agy-now`.
-3. If the baton has no ID, use a same-host caller ID only when no other open baton
-   holds it. Otherwise leave the source ID absent. An absent ID never causes a
-   recent-chat search or a destination-session fallback.
+1. Use the ID saved on the outgoing baton when present. The session-start hook may
+   have adopted a new conversation after `/clear` or `/new` while the pane still
+   inherits its first ID. For example, if the hook adopts `agy-after-clear`, a pane
+   still reporting `agy-before-clear` transfers from `agy-after-clear`.
+2. If the baton has no ID, use an authorized same-host caller ID only when no
+   other open baton holds it. This covers a new conversation whose session-start
+   hook has not yet recorded its ID.
+3. Otherwise leave the source ID absent. An absent ID never causes a recent-chat
+   search or a destination-session fallback.
 
 The successor prompt presents the host and ID as JSON **reference data** and says to
 consult only that exact conversation through permitted read-only access. History is

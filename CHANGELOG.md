@@ -11,6 +11,8 @@
   recorded state. Supplied prompts and destination resumes remain explicit (#150).
   A queued automatic request now refuses an explicit destination resume until a
   target host is available, rather than silently losing the resume ID.
+  When a managed pane retains its original session ID after `/clear` or `/new`,
+  handoff uses the newer conversation recorded by session-start.
 
 ## 0.6.0 (2027-01-02)
 

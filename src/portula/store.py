@@ -3253,12 +3253,9 @@ class BatonStore:
             caller_source = (
                 norm_caller_sid if norm_caller_host in (None, from_host) and caller_is_free else None
             )
-            # The launched holder can have started a new conversation after /clear before its hook
-            # updates the baton. Its caller ID is then newer than the saved one.
-            from_sid = (
-                caller_source if caller_launched and caller_source is not None
-                else existing["session_id"] or caller_source
-            )
+            # The hook's adopted conversation is authoritative. A launched pane can
+            # still carry the ID it inherited when it first started.
+            from_sid = existing["session_id"] or caller_source
             if continue_without_prompt and norm_prompt is None:
                 norm_prompt = continuation_prompt(from_host, str(from_sid) if from_sid else None)
 

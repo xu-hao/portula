@@ -2,12 +2,14 @@
 
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
 from portula import coord
 from portula.config import load_config
 from portula.store import BatonStore
+from coordinator_pane import Pane
 from test_agroute_host_limit import limited
 from test_coord_handoff import (  # noqa: F401 (autouse stub-host fixture)
     fake_tmux_bin,
@@ -17,6 +19,8 @@ from test_coord_handoff import (  # noqa: F401 (autouse stub-host fixture)
     run_cli,
 )
 from test_quota_refresh import raw_snapshot
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="uses the POSIX tmux fixture")
 
 
 def start(repo: Path, host: str) -> None:
@@ -90,8 +94,8 @@ def test_missing_source_id_is_reported_without_guessing(tmp_path: Path) -> None:
     assert "recorded project state" in prompt
 
 
-def test_launched_holder_uses_its_newer_caller_id_after_a_clear(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_launched_holder_uses_recorded_id_after_session_start_even_with_stale_env(
+    tmp_path: Path,
 ) -> None:
     repo = init_git_repo(tmp_path / "repo")
     start(repo, "agy")
@@ -100,10 +104,22 @@ def test_launched_holder_uses_its_newer_caller_id_after_a_clear(
     baton = store.get_baton("portfolio")
     assert baton is not None
     caller_env = coord.build_baton_env_vars(baton, state_root=store.roots.state_root)
-    caller_env["PORTULA_SESSION_ID"] = "agy-after-clear"
-    monkeypatch.setattr(coord, "_caller_origin", lambda *_, **__: "launched")
-
-    moved = transfer(repo, "--to", "claude", env=caller_env)
+    assert caller_env["PORTULA_SESSION_ID"] == "agy-before-clear"
+    pane = Pane(tmp_path)
+    first, second, handoff = pane.run(
+        caller_env,
+        Pane.portula("hook", "session-start", "--host", "agy", stdin={
+            "conversationId": "agy-before-clear", "rootConversationId": "agy-before-clear", "cwd": str(repo),
+        }),
+        Pane.portula("hook", "session-start", "--host", "agy", stdin={
+            "conversationId": "agy-after-clear", "rootConversationId": "agy-after-clear", "cwd": str(repo),
+        }),
+        Pane.portula("handoff", "--to", "claude", "--json"),
+        cwd=repo,
+    )
+    assert first[0] == second[0] == 0, (first, second)
+    assert handoff[0] == 0, handoff
+    moved = json.loads(handoff[1])
 
     assert moved["handoff"]["from_session_id"] == "agy-after-clear"
     assert json.dumps({"host": "agy", "session_id": "agy-after-clear"}) in (
