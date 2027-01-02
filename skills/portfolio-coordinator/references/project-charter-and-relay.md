@@ -565,25 +565,34 @@ while `org done --recursive` follows the node subtree.
 
 ### Owner question & approval lifecycle
 
-1. **Child pauses on a question:**
+1. **Record the question durably:** the project coordinator puts the complete
+   question and its choices on the owning ticket, then marks its project row
+   `waiting`. A direct message to the portfolio is only an extra wake-up; it
+   does not replace either record. This preserves the question if a host holds
+   or expires the message, the portfolio chat is away, or a handoff occurs.
+   The portfolio checks project rows for `waiting` regularly while projects
+   run, including when it has received no direct message.
+2. **Child pauses on a question:**
    ```sh
    portula org update <node_id> \
      --status waiting \
      --label "<project>: awaiting owner ruling on <topic>"
    ```
-2. **Batch concisely in chat:** if both `usage-billing` and `retry-headers` have
+3. **Batch concisely in chat:** if both `usage-billing` and `retry-headers` have
    pending questions, present one grouped turn:
    - **`usage-billing`** — *Prorate mid-cycle plan upgrades immediately or on the
      next invoice? (Recommended: next invoice, matching existing downgrade behavior.)*
    - **`retry-headers`** — *Ready to tag `v1.4.2` after PR #88 landed; approve release tag?*
-3. **Resume immediately after owner reply:**
+4. **Resume immediately after owner reply:** record the ruling on the ticket,
+   update the row to `active`, and relay the ruling to the project coordinator.
    ```sh
    portula org update <node_id> \
      --status active \
      --label "<project>: <goal>"
    ```
    Forward each ruling to its `project-coordinator` in the background and end
-   the turn.
+   the turn. Never change a host's message-delivery or approval settings unless
+   the owner explicitly asks; delivery of a message is not the owner's approval.
 
 ### Cross-project dependency relay (`usage-billing` -> `retry-headers`)
 

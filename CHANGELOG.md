@@ -11,6 +11,13 @@
 
 ### Changed
 
+- The portfolio coordinator now checks waiting project rows while work runs and
+  requires owner questions to be recorded on their ticket and org row; direct
+  messages are supplementary. The Linux and Windows install guides explain the
+  optional Claude Code `crossSessionInbound` choice, review-expiry behavior,
+  and recovery when a held message expires. Portula never changes host settings,
+  and message delivery does not approve actions (#110).
+
 - Add matching standalone Linux and Windows install guides, linked from the quickstart,
   with plugin installation commands for Codex, Claude Code, and Antigravity (#99).
 

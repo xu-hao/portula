@@ -173,6 +173,62 @@ codex login
 
 Complete the host’s sign-in prompts.
 
+**Optional: choose how Claude Code receives messages from your sessions**
+
+Cross-session messaging requires Claude Code 2.1.224 or later on Linux and
+macOS. This is an optional Claude Code user preference. If you use Claude Code
+for the portfolio chat, setting `crossSessionInbound` to `accept` delivers
+messages from your other Claude Code sessions without asking you to review
+each one.
+The user setting applies to every Claude Code session that reads it; it is not
+limited to portula. A delivered message is still not your approval of a
+permission request or an action. Portula never changes this setting.
+
+**Setup**
+
+In Claude Code 2.1.232 or later, open `/config`, choose **Messages from your
+other sessions**, and select **Accept**. Claude Code saves this choice to your
+user settings. This `/config` row is available from 2.1.232; cross-session
+messaging itself requires 2.1.224 on Linux and macOS. Alternatively, merge
+this key into the JSON object in `~/.claude/settings.json`, preserving any
+other settings already in the file. For example, change an existing file
+from:
+
+```json
+{
+  "theme": "dark"
+}
+```
+
+to:
+
+```json
+{
+  "theme": "dark",
+  "crossSessionInbound": "accept"
+}
+```
+
+To check it, reopen `/config` and confirm **Messages from your other sessions**
+shows **Accept**, or inspect the `crossSessionInbound` value in your user
+settings. Project settings cannot make this choice less restrictive than a
+higher-precedence user or managed setting.
+
+If you prefer to review held messages, keep the existing review behavior and
+use `/config` → **Dialog expiry** (Claude Code 2.1.232 or later) to choose a
+longer deadline, such as **10m** or **Never**. The default is five minutes. The
+deadline applies to the approval dialog for a message held by Claude Code's
+permission-mode rules. A message explicitly set to `hold` remains undelivered
+until an `accept` value later applies. This changes only Claude Code's
+behavior.
+
+The setting described here is specific to Claude Code. We found no official
+Codex or Antigravity documentation for an equivalent inbound cross-session
+message review setting, so this guide makes no claim about their behavior. For
+Claude Code's platform requirements and setting precedence, see the
+[cross-session messaging guide](https://code.claude.com/docs/en/cross-session-messaging)
+and [settings reference](https://code.claude.com/docs/en/settings-reference).
+
 ## 9. First coordinator
 
 ### Purpose
@@ -257,3 +313,29 @@ portula coord --host codex
 ### Expected result
 
 If you see `coord: tmux is required but was not found on PATH`, install tmux. If `state: <path> belongs to another user` appears, use the owning account and inspect the state path’s ownership; do not delete state without a backup. See [CLI reference](cli.md).
+
+**A Claude Code coordinator message was held or expired**
+
+Claude Code 2.1.358 showed these notices for a message from a detached
+coordinator running with bypassed permission prompts:
+
+> Held peer message — … not delivered to Claude (1 held). The sending session's permission mode class doesn't match this session's. Review it below, or set "crossSessionInbound" to "accept".
+>
+> A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.
+
+These exact notice lines are an owner observation from Claude Code 2.1.358;
+other versions may word them differently. The first says Claude Code held the
+message for review rather than delivering it. The second says its approval
+deadline passed and Claude Code dropped it. A cross-session message never
+counts as your consent or approves a permission request.
+
+Find the durable question on its owning ticket and check the project row with
+`portula org --json`; project coordinators record owner questions on both before
+they send an optional wake-up message. To receive messages without review,
+choose **Accept** in `/config` → **Messages from your other sessions** (Claude
+Code 2.1.232 or later) or merge
+`"crossSessionInbound": "accept"` in your user settings. To retain review,
+keep the current inbound behavior and increase **Dialog expiry** in `/config`.
+Portula does not change either Claude Code setting. See the official
+[cross-session messaging guide](https://code.claude.com/docs/en/cross-session-messaging)
+for the current delivery rules.
