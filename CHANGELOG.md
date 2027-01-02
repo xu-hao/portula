@@ -19,6 +19,13 @@
 
 ### Changed
 
+- Replace the `completed` third view in `portula tui` with a `projects` view (`#projects`,
+  cycling `org -> batons -> projects` on `v` / `Tab`) showing all projects by default without
+  requiring `h`. Running (`active` / `waiting`) projects appear first sorted by latest activity
+  with elapsed age and `—` for `FINISHED`, followed by `paused`, `stopped`, `failed`, `restarted`,
+  `completed`, and `no outcome` projects sorted by most recent finish, and untagged rows last.
+  Folding, filters (`b`, `p`, `f`, `o`), detail inspection (`Enter`), and 80-column layout are
+  preserved (#152).
 - Promptless manual and automatic handoffs now tell the successor to consult the
   immediately outgoing holder's exact host conversation using permitted read-only
   access. Queued requests use the source at transfer time; hard-quota recovery

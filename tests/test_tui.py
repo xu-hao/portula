@@ -538,7 +538,7 @@ async def test_history_and_the_baton_role_and_host_filters(
         await pilot.press("v")
         await pilot.pause()
         assert keys(app, "batons") == ["ops-api"]
-        assert "ops-api · all roles · all hosts · history hidden · v completed" in text(app, "#subject")
+        assert "ops-api · all roles · all hosts · history hidden · v projects" in text(app, "#subject")
         await pick(pilot, "b", "all")
         assert keys(app, "batons") == ["ops", "ops-api"]
         await pick(pilot, "f", "project")
@@ -548,7 +548,7 @@ async def test_history_and_the_baton_role_and_host_filters(
         await pilot.press("h")
         await pilot.pause()
         assert keys(app, "batons") == ["old", "ops", "ops-api"]
-        assert "history shown · v completed" in text(app, "#subject")
+        assert "history shown · v projects" in text(app, "#subject")
         await pick(pilot, "o", "codex")
         assert keys(app, "batons") == ["ops", "ops-api"]
 
@@ -622,7 +622,7 @@ async def test_batons_view_lists_every_baton_with_its_tmux_session_and_handoffs(
         folder = column(app, "batons", "FOLDER")[2]
         assert folder == str(repo) or (folder.startswith("…") and str(repo).endswith(folder[1:]))
         assert batons.virtual_size.width <= batons.size.width
-        assert "PORTULA │ BATONS │ 4 open · 5 total · all batons · all roles · all hosts · history hidden · v completed" == text(app, "#subject")
+        assert "PORTULA │ BATONS │ 4 open · 5 total · all batons · all roles · all hosts · history hidden · v projects" == text(app, "#subject")
         assert "batons 4/5 open · 1 damaged baton · read" in text(app, "#status")
 
         assert "baton broken · state damaged" in text(app, "#detail")
@@ -661,7 +661,7 @@ async def test_batons_view_lists_every_baton_with_its_tmux_session_and_handoffs(
         # Tab switches as `v` does, and comes back to the row that was selected there.
         await pilot.press("tab")
         await pilot.pause()
-        assert app.query_one("#completed").has_focus and not batons.display and not org.display
+        assert app.query_one("#projects").has_focus and not batons.display and not org.display
         await pilot.press("tab")
         await pilot.pause()
         assert org.display and org.has_focus and not batons.display
@@ -767,7 +767,7 @@ async def test_m_previews_the_chat_renderings_and_question_mark_lists_the_keys(
         assert text(app, "#show-title") == "Keys"
         listed = text(app, "#show-body")
         assert listed.splitlines()[:18] == [
-            "v, tab switch between the org chart, the batons, and the completed projects",
+            "v, tab switch between the org chart, the batons, and the projects",
             "enter  everything about the selected row",
             "space  expand or collapse the selected org node",
             "right  expand the org node, or go to its first child",
