@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 (2027-01-02)
+
 ### Added
 
 - Linux detached assignments can now register a recovery watcher that survives
