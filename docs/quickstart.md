@@ -112,7 +112,7 @@ portula org --format mermaid       # Mermaid flowchart TD diagram
 Browse the same hierarchy and every baton in a live terminal view:
 
 ```sh
-portula tui                        # org chart; v or Tab: batons, completed projects
+portula tui                        # org chart; v or Tab: batons, projects
 portula tui --baton billing        # start scoped to one baton's subtree
 ```
 
@@ -122,8 +122,9 @@ selected row, `h` shows finished and released
 history, `b`, `f`, and `o` filter by baton, role, and host, `m` previews the
 mobile and Mermaid renderings, and `?` lists the keys. The view only reads.
 
-Press `v` twice for the completed projects, one row each with its finish, duration, and
-final label. A project is listed as completed only if its coordinator recorded that:
+Press `v` twice for the projects view, which shows every project across all states without
+requiring `h` (running projects first, then paused, stopped, failed, restarted, completed, and
+unrecorded projects newest first). Record a project's ending on its coordinator with:
 
 ```sh
 portula org done <node_id> --recursive --outcome completed   # or stopped, paused, handed-over

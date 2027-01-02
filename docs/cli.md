@@ -718,24 +718,25 @@ columns up.
   else; the column is named `ZELLIJ` on Windows), `FOLDER` (the start folder), `SWAPS` (handoffs since the baton started),
   and `AGE`. The detail pane has the baton's state, role, start folder, tmux socket and
   session, attach command, and latest handoff.
-- **Completed projects**: one row per project, whatever the number of coordinator sessions it
-  had, newest completion first. See [completed projects](#completed-projects).
+- **Projects**: one row per project across all states (running projects first, then paused,
+  stopped, failed, restarted, completed, and unrecorded projects newest first), whatever the
+  number of coordinator sessions it had. See [projects view](#projects-view).
 
 | Key | Action |
 | --- | --- |
-| `v`, `Tab` | Switch between the org chart, the batons, and the completed projects. |
+| `v`, `Tab` | Switch between the org chart, the batons, and the projects. |
 | `Enter` | Everything about the selected row, kept current while open: a node with its full ID, project, PID (and dead-PID warning when stale), ancestors, direct children, baton, and chronological fiber timeline (`seq`, timestamp, transition, `/proc` vs `env` provenance, conformance/anomaly, `step_wall_seconds`); a baton with its whole handoff log, oldest first; a project with all its coordinator sessions and their outcomes. |
-| `Space` | Trees (the org chart and the completed projects): expand or collapse the selected node. |
+| `Space` | Trees (the org chart and the projects view): expand or collapse the selected node. |
 | `Right` | Trees: expand a collapsed node, or go to the first child of an expanded one. |
 | `Left` | Trees: collapse an expanded node, or go to the parent of a collapsed node or a leaf. |
 | `E` | Trees: expand every node. |
 | `C` | Trees: collapse back to the projects, as at startup. |
 | `Shift+Left`, `Shift+Right` | Trees: scroll sideways when the terminal is too narrow for every column. In the batons table, `Left` and `Right` do that. |
 | `[`, `]` | Scroll the detail pane up or down. |
-| `h` | Show or hide history: `done`, `failed`, and `released` nodes (plus `probe` fibers), and released batons. The completed projects always include it. |
+| `h` | Show or hide history: `done`, `failed`, and `released` nodes (plus `probe` fibers), and released batons. The projects view always includes it. |
 | `P` | Show or hide stateless `probe` fibers (`[probes]` appears in the header while enabled). |
 | `b` | Filter by baton (its subtree, as `portula org --baton`). |
-| `p` | Filter the org chart and the completed projects by project (choices rebuilt from the current store snapshot; keeps matching nodes and their connecting ancestors, as `portula org --project`). |
+| `p` | Filter the org chart and the projects view by project (choices rebuilt from the current store snapshot; keeps matching nodes and their connecting ancestors, as `portula org --project`). |
 | `f` | Filter by role; matching nodes of the org chart keep the ancestors that connect them. |
 | `o` | Filter by host. |
 | `m` | Preview the org chart as `portula org --format mobile` and `--format mermaid` print it for the current baton, project, and history filters, to read or copy into a chat. |
@@ -790,40 +791,45 @@ whole chart. A `!` in `STATE` belongs to its own row, so a collapsed node does n
 show that a node inside it has one; press `E` to look for them, or use
 `portula org events --violations` and `portula org audit`.
 
-### Completed projects
+### Projects view
 
-The third view answers which projects are completed. It opens collapsed, with one row per
-project, whose columns are `STATE`, `PROJECT / NODE`, `FINISHED` (UTC), `TOOK` (from the
-project's first node to that finish), `LABEL` (of the session that decided it), and `ROLE`:
+The third view shows every project across all states without requiring `h`. It opens collapsed,
+with one row per project, whose columns are `STATE`, `PROJECT / NODE`, `FINISHED` (UTC, or `—`
+while running), `TOOK` (elapsed time while running, or from the project's first node to its
+finish), `LABEL` (of the session that decided it), and `ROLE`:
 
 ```text
 STATE      PROJECT / NODE     FINISHED         TOOK LABEL
+active     ▶17 search-index   —                31d  search-index: rebuild the search …
+no outcome ▶17 theme-tokens   2026-11-26 08:30 23h  theme-tokens: one source for the…
+restarted  ▶42 rate-limits    2026-11-23 16:30 1d   rate-limits: per-tenant rate lim…
+no outcome ▶25 audit-log      2026-11-17 16:30 1d   audit-log: append-only audit log
+failed     ▶33 invoice-pdf    2026-11-15 00:30 1d   invoice-pdf: render invoices as …
+paused     ▶17 cursor-pagina… 2026-11-11 08:30 23h  cursor-pagination: cursor pagina…
+stopped    ▶25 trace-export   2026-11-08 16:30 1d   trace-export: export request tra…
 completed  ▶33 retry-headers  2026-11-06 00:30 1d   retry-headers: keep Retry-After …
 completed  ▶34 usage-billing  2026-11-03 08:30 1d   usage-billing: ship usage-based …
-no outcome ▶17 theme-tokens   2026-11-26 08:30 23h  theme-tokens: one source for the…
-no outcome ▶25 audit-log      2026-11-17 16:30 1d   audit-log: append-only audit log
 —          ▶3 (no project)    —                —    —
 ```
 
-- **What is listed:** first the completed projects, newest first. Then the finished ones
-  whose ending nobody recorded, marked `no outcome`, newest first. Last, in one group, the
-  finished nodes without a project, with the ancestors that connect them, which may still run.
-  Projects that are running, stopped, paused, failed, or restarted are not listed; the org
-  chart has them, with `h` for finished ones.
-  [How a project's ending is recorded](#how-a-projects-ending-is-recorded) has the rules.
+- **What is listed:** first the running projects (`active` or `waiting`), sorted by most recent
+  activity. Next all non-running projects (`paused`, `stopped`, `failed`, `restarted`,
+  `completed`, and `no outcome`), sorted by most recent finish. Last, in one group, the
+  finished nodes without a project and the ancestors that connect them.
+  [How a project's ending is recorded](#how-a-projects-ending-is-recorded) has the state rules.
 - **Folding** works as [above](#expanding-and-collapsing-the-tree), with one difference: here
   each project is a root, and the projects are what starts collapsed, and so do the
   coordinator sessions in the group without a project. `▶33` counts every
   coordinator, epic, worker, and reviewer of the project. The two trees keep their expanded
   nodes and their selected row separately.
-- **Header:** the number of completed projects and of running ones, among those that have a
+- **Header:** the number of running projects and of completed ones, among those that have a
   node that passes the filters. `(+2 untagged)` after it counts running project coordinators
   without a project, whose projects cannot be told apart.
 - **Filters** by baton, project, role, and host choose rows as in the org chart. They never
-  change a state: with a baton filter, a project that runs under another baton is still not
-  completed.
-- The detail pane of a project names the session that decided it, and for a project without an
-  outcome, the command that records one.
+  change a state: with a baton filter, a project that runs under another baton is still shown
+  as running.
+- The detail pane of a project names the session that decided it (with elapsed time for running
+  projects), and for a project without an outcome, the command that records one.
 - In a terminal narrower than 80 columns, `FINISHED` has the date alone, and `ROLE` may need
   `Shift+Right`.
 

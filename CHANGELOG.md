@@ -17,6 +17,16 @@
   on Linux tmux and via injected config/layout tests for Zellij; native Windows Zellij
   runtime verification remains for Windows CI (#151).
 
+### Changed
+
+- Replace the `completed` third view in `portula tui` with a `projects` view (`#projects`,
+  cycling `org -> batons -> projects` on `v` / `Tab`) showing all projects by default without
+  requiring `h`. Running (`active` / `waiting`) projects appear first sorted by latest activity
+  with elapsed age and `—` for `FINISHED`, followed by `paused`, `stopped`, `failed`, `restarted`,
+  `completed`, and `no outcome` projects sorted by most recent finish, and untagged rows last.
+  Folding, filters (`b`, `p`, `f`, `o`), detail inspection (`Enter`), and 80-column layout are
+  preserved (#152).
+
 ## 0.6.0 (2027-01-02)
 
 ### Added
