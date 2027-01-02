@@ -424,9 +424,10 @@ it off itself, and without ever recording a second holder.
 
 **What it gives up:**
 
-- The old conversation. The successor starts a new one from a **recovery prompt** that
-  portula writes from its store. Nothing of what the old host knew and had not yet
-  written to a ticket reaches it.
+- The old conversation is not copied by portula. The successor's **recovery prompt**
+  names the exact outgoing session for its own permitted read-only lookup and also
+  carries recorded project state. If that history cannot be read, unrecorded details
+  remain unavailable. See the [continuation protocol](handoff-continuity.md).
 - Speed of detection. Quota is asked once per **check interval**, 60 seconds by default,
   so an exhausted host sits in the pane for about that long before anything happens.
 - A second switch. After one failover the next waits for the **minimum interval**, 1800
@@ -440,7 +441,8 @@ it off itself, and without ever recording a second holder.
    [How portula decides that a host has nothing left](quota-exhaustion.md) lists what
    that takes.
 9. A pending owner approval is recorded as an org node in `waiting` status under the baton.
-10. The tickets, with the org chart and the ledger in the store, are enough to go on.
+10. The tickets, with the org chart and the ledger in the store, provide a fallback
+    when the exact host history is unavailable, though they may omit discussion.
 11. A host with quota whose program is on `PATH` can take the work.
 
 ### Terms
@@ -472,9 +474,9 @@ conditions is there because that rule goes wrong without it.
    to a host that stops within minutes. The targets are tried in `host_priority` order,
    and one whose program is not on `PATH`, or is only a batch file on Windows, is passed
    over, because a successor that cannot start would close the pane.
-3. **No waiting node.** If a node under the baton waits for the owner's approval, the
-   question and its context are in the old conversation. A successor would start without
-   them, so the failover pauses until no node waits. The status bar names the node.
+3. **No waiting node.** If a node under the baton waits for the owner's approval,
+   the failover pauses until the gate is resolved. A successor's access to history
+   never grants that approval. The status bar names the node.
 4. **The generation the host was attached under.** The supervisor writes with
    compare-and-swap, as every caller does. If the holder's own handoff, or a release,
    reached the store first, the supervisor's write expects generation 1, finds 2, and is
@@ -557,7 +559,7 @@ At each check the supervisor does the first of these that applies:
 | No request, or no host allowed | The baton stays; the status bar says what portula waits for, or which host can take over |
 | An org node under the baton is `waiting` | The handoff is paused, and the status bar names the node |
 | Less than `cooldown_seconds` (1800) since the last handoff | The handoff waits for that; a holder at 100% does not |
-| Otherwise | The baton moves with trigger `low-credit` and the coordinator's own prompt |
+| Otherwise | The baton moves with trigger `low-credit` and the coordinator's own prompt, or with source-history instructions when no prompt was given |
 
 For example, Codex is at 95% with a host limit of 90%, Claude and Antigravity are at 99%, and
 Claude's week resets at 10:00. The request is made at 08:00. The checks from 08:00 to 10:00

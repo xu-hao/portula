@@ -142,6 +142,10 @@ Inside the coordinator, hand the baton to another host:
 portula handoff --to codex --prompt "Continue from the latest ticket comment."
 ```
 
+Omit `--prompt` to have the successor consult the immediately outgoing holder's
+exact conversation through its permitted read-only history access. If that
+history is unavailable, it reports the gap and checks recorded project state.
+
 Nobody has to type `/exit`: within a few seconds the pane closes the outgoing TUI
 (after a short grace window for its last output) and launches the successor in
 place, even while detached. Background workers that were started detached keep

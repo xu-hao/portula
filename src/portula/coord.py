@@ -1752,6 +1752,11 @@ def handoff_execute(
                 check_result["rule"] == RULE_HOST_LIMIT and check_result["active_low_credit"]
             )
             if keep_request:
+                if norm_resume is not None:
+                    raise PortulaError(
+                        "handoff --auto: cannot queue --resume-session-id before a target host "
+                        "is selected; retry when a handoff is available"
+                    )
                 failover.save_request(
                     config.roots.state_root, baton, prompt=norm_prompt, reason=norm_reason,
                     reset_at=failover.request_reset_at(snapshot, str(baton["host"])),
@@ -1879,6 +1884,7 @@ def handoff_execute(
         to_session_id=to_session_id,
         launch_mode=launch_mode,
         pending_prompt=pending_prompt,
+        continue_without_prompt=norm_prompt is None and norm_resume is None,
         trigger=trigger,
         reason=norm_reason,
         expected_generation=cas_generation,

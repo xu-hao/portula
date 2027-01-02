@@ -1193,6 +1193,16 @@ Antigravity sends `rootConversationId` only from CLI 1.5.22 on. An older one get
 but its conversation is not recorded on the baton, so `portula attach` starts a new
 conversation.
 
+For a handoff without `--prompt`, `--prompt-file`, or `--resume-session-id`, the
+successor receives the immediately outgoing holder's host and exact session ID as
+reference data. It uses its own permitted read-only history access to consult that
+conversation, checks current project state, and keeps pending approvals pending.
+Portula never reads host history. If the source ID or history is unavailable, the
+successor says so and continues from recorded state without guessing a chat. The
+same rule applies to manual, automatic, queued, and hard-quota transfers; an
+explicit prompt or destination resume keeps its original behavior. See the
+[continuation protocol](handoff-continuity.md).
+
 ### Quota evaluation
 
 The quota override changes only how portula fetches snapshots. Setting
@@ -1250,8 +1260,9 @@ waiting: agroute allows neither codex nor another host now; portula keeps the ba
 ```
 
 `handoff --check` is read-only; it does not keep a request. When `waiting` is set and
-`handoff_requested` is `false`, run `handoff --auto --prompt-file PATH --reason TEXT` to
-register one. It keeps the prompt and reason in `handoff-request-<hash>.json` in the state
+`handoff_requested` is `false`, run `handoff --auto --reason TEXT` (adding
+`--prompt-file PATH` when you have an explicit successor prompt) to register one.
+It keeps the optional prompt and reason in `handoff-request-<hash>.json` in the state
 folder (`handoff_requested` is then `true`, there and in `--check`). If agroute refuses the
 active host and `--auto` cannot hand off because the cooldown is active, it also keeps or
 replaces the request and reports `handoff_requested: true`.
@@ -1265,8 +1276,10 @@ key on first read after upgrade because its age is unknown.
 A running pane loop checks again every `quota_check_seconds` and makes the handoff, with
 trigger `low-credit`, as soon as agroute allows a host, the cooldown has passed and no org
 node under the baton is `waiting`. A closed pane looks again after
-`portula attach`; an attachment started with `--no-loop` does not. `--pre-create` and
-`--resume-session-id` are not kept. If the active host becomes hard-exhausted while a pending
+`portula attach`; an attachment started with `--no-loop` does not. `--pre-create`
+is not kept. An explicit `--resume-session-id` cannot be queued before a target
+is selected: `--auto` returns an error and leaves the request unchanged; retry
+when a target is available. If the active host becomes hard-exhausted while a pending
 request has no prompt, the pane uses the normal failover path and sends its recovery prompt.
 
 A later `--auto` replaces the request. It is dropped when the active host is under its limit

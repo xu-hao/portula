@@ -154,6 +154,9 @@ def test_an_exhausted_host_is_replaced_without_its_help(
     code, out, err = run_cli(["coord", "--host", "agy", "--no-attach", "--json"], cwd=hosts.repo, env=hosts.env)
     assert code == 0, err
     tmux = json.loads(out)["tmux"]
+    store_of(hosts).activate_baton(
+        name="portfolio", expected_generation=1, session_id="agy-exhausted-current"
+    )
 
     started = time.monotonic()
     result, log = run_loop(hosts, "--tmux-socket", tmux["socket"], "--tmux-session", tmux["session"])
@@ -173,6 +176,8 @@ def test_an_exhausted_host_is_replaced_without_its_help(
         "You now hold portula baton portfolio (role portfolio-coordinator, generation 2) on codex."
     )
     assert "ran out of quota" in prompt and "reconcile live tracker state" in prompt
+    assert json.dumps({"host": "agy", "session_id": "agy-exhausted-current"}) in prompt
+    assert "read-only history access" in prompt and "pending questions and approvals" in prompt
     assert hosts.note("codex.env")["PORTULA_BATON_GENERATION"] == "2"
     status = [c[-1].split("#[default] ")[1].strip() for c in tmux_calls(fake_tmux_bin) if "status-left" in c]
     assert [s.split(" · ", 3)[3] for s in status] == ["gen:1 · agy", "gen:2 · codex"]
@@ -377,7 +382,7 @@ def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Pat
     assert "Nodes under this baton that are active or waiting (0):\n- none recorded\n" in empty
 
     # A start folder that leaves room for neither of two long lines.
-    store = recorded(tmp_path, "/srv/" + "d" * 6500)
+    store = recorded(tmp_path, "/srv/" + "d" * 5900)
     store.upsert_org_node(
         node_id="billing-" + "n" * 560, role="project-coordinator", parent_node_id="baton:portfolio",
         status="waiting", label="l" * 500,
@@ -385,7 +390,7 @@ def test_the_prompt_names_both_statuses_and_says_when_nothing_fits(tmp_path: Pat
 
     prompt = failover.build_recovery_prompt(store, name="portfolio", to_host="codex")
 
-    folder = (Path("/srv") / ("d" * 6500)).resolve()
+    folder = (Path("/srv") / ("d" * 5900)).resolve()
     assert len(prompt) <= failover.RECOVERY_PROMPT_MAX_CHARS and str(folder) in prompt
     assert "Nodes under this baton that are active or waiting (1, none shown for lack of room):\n\n" in prompt
     assert "Latest ledger events of this baton (2, none shown for lack of room):\n\n" in prompt
