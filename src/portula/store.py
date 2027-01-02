@@ -16,6 +16,7 @@ import tempfile
 from typing import TYPE_CHECKING
 
 from . import __version__
+from .continuity import continuation_prompt
 from .files import refuse_symlink
 from .ledger import (
     TERMINAL_ORG_STATUSES,
@@ -3174,6 +3175,7 @@ class BatonStore:
         to_session_id: str | None = None,
         launch_mode: str = "tmux",
         pending_prompt: str | None = None,
+        continue_without_prompt: bool = False,
         trigger: str = "manual",
         reason: str | None = None,
         expected_generation: int | None = None,
@@ -3248,9 +3250,14 @@ class BatonStore:
             caller_is_free = norm_caller_sid is not None and _other_baton_holding_in_tx(
                 conn, name=norm_name, host=from_host, session_id=norm_caller_sid
             ) is None
-            from_sid = existing["session_id"] or (
+            caller_source = (
                 norm_caller_sid if norm_caller_host in (None, from_host) and caller_is_free else None
             )
+            # The hook's adopted conversation is authoritative. A launched pane can
+            # still carry the ID it inherited when it first started.
+            from_sid = existing["session_id"] or caller_source
+            if continue_without_prompt and norm_prompt is None:
+                norm_prompt = continuation_prompt(from_host, str(from_sid) if from_sid else None)
 
             cur = conn.execute(
                 """

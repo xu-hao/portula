@@ -454,6 +454,35 @@ def test_the_pane_waits_and_hands_off_as_requested_once_a_window_resets(
     assert len(log_lines(log, wait)) == 1
 
 
+def test_a_queued_promptless_request_uses_the_current_outgoing_session(
+    hosts: Hosts, agr: Agr, fake_tmux_bin: Path  # noqa: F811
+) -> None:
+    configure(grace=0)
+    agr.show(raw_snapshot(codex=limited(95.0), **FULL))
+    hosts.write("codex", STAY)
+    hosts.write("claude", "note('claude.argv', sys.argv[1:])\n")
+    pane = started(hosts)
+    store_of(hosts).activate_baton(
+        name="portfolio", expected_generation=1, session_id="codex-queued-current"
+    )
+    code, out, err = run_cli(
+        ["handoff", "--auto", "--json", "--now", NOW], cwd=hosts.repo, env=hosts.env
+    )
+    assert code == 0, err
+    assert json.loads(out)["handoff_requested"] is True
+    assert handoffs(hosts) == [(1, "start", None, "codex")]
+    changed = show_later(agr, 2, raw_snapshot(codex=limited(95.0), agy=limited(99.0), claude=limited(0.0)))
+
+    result, _ = run_loop(hosts, *pane)
+    changed.join()
+
+    assert ends(result) == [("codex", "supervisor-terminated"), ("claude", "self-exit")]
+    assert handoffs(hosts)[-1] == (2, "low-credit", "codex", "claude")
+    prompt = hosts.note("claude.argv")[-1]
+    assert json.dumps({"host": "codex", "session_id": "codex-queued-current"}) in prompt
+    assert "read-only history access" in prompt
+
+
 def test_a_host_at_its_limit_is_not_ended_unless_its_coordinator_asked(
     hosts: Hosts, agr: Agr, fake_tmux_bin: Path  # noqa: F811
 ) -> None:

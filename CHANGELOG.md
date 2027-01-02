@@ -26,6 +26,15 @@
   `completed`, and `no outcome` projects sorted by most recent finish, and untagged rows last.
   Folding, filters (`b`, `p`, `f`, `o`), detail inspection (`Enter`), and 80-column layout are
   preserved (#152).
+- Promptless manual and automatic handoffs now tell the successor to consult the
+  immediately outgoing holder's exact host conversation using permitted read-only
+  access. Queued requests use the source at transfer time; hard-quota recovery
+  includes the same reference. Missing history is reported and work resumes from
+  recorded state. Supplied prompts and destination resumes remain explicit (#150).
+  A queued automatic request now refuses an explicit destination resume until a
+  target host is available, rather than silently losing the resume ID.
+  When a managed pane retains its original session ID after `/clear` or `/new`,
+  handoff uses the newer conversation recorded by session-start.
 
 ## 0.6.0 (2027-01-02)
 

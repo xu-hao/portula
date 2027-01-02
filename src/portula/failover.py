@@ -20,6 +20,7 @@ import time
 from typing import TextIO
 
 from .config import Config
+from .continuity import source_history_instructions
 from .files import atomic_write
 from .process import find_executable
 from .quota import RULE_HOST_LIMIT, evaluate_handoff, evaluate_hard_exhaustion, refresh_usage_snapshot
@@ -188,6 +189,10 @@ def render_recovery_prompt(
         f"The holder before you, {baton['host']} (generation {old}), ran out of quota and could not hand "
         "off, so portula coord moved the baton itself (trigger quota-exhausted). It left no handoff "
         "notes for this switch.",
+        "",
+        source_history_instructions(
+            str(baton["host"]), str(baton["session_id"]) if baton["session_id"] else None
+        ),
         "",
         "First reconcile live tracker state: read the owning tickets and their latest comments, and "
         "check every node below against its own ticket or run folder, before you start, repeat or stop "
@@ -601,6 +606,7 @@ class FailoverWatch:
             moved, _, _ = self._store.handoff_baton(
                 name=self._name, to_host=target, launch_mode=self._launch_mode,
                 pending_prompt=prompt, trigger=trigger, reason=reason,
+                continue_without_prompt=prompt is None,
                 expected_generation=int(baton["generation"]), now=self._now,
             )
         except PortulaError as exc:

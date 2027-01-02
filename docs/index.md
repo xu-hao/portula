@@ -26,6 +26,7 @@ install-windows
 quickstart
 cli
 baton-protocol
+handoff-continuity
 detached-coordinators
 coordinator-work-tree
 quota-exhaustion
