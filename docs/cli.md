@@ -887,10 +887,13 @@ tmux server, never your own:
 - **Keys**. The prefix table contains only `Ctrl+] d` to detach, `Ctrl+] Ctrl+]`
   to send a literal `Ctrl+]`, `Ctrl+] o` to toggle
   [`portula tui`](#interactive-view-portula-tui) in a right-hand split pane (~45%
-  width, never floating) while keeping focus in the coordinator chat pane, and `Ctrl+] Left`,
+  width, never floating) while keeping focus in the coordinator chat pane, `Ctrl+] Space`
+  to toggle an open org-chart split between side-by-side and top/bottom without
+  moving focus (a safe no-op when only one pane or no org pane is open), and `Ctrl+] Left`,
   `Ctrl+] Right`, and `Ctrl+] ;` to move focus between the panes (mouse clicks
-  also work). Press `q` inside the org pane (or `Ctrl+] o` from either pane) to
-  close it. Without Textual the split pane shows `portula org` until you press
+  also work, and `Ctrl+] ;` switches panes in either orientation). Press `q` inside
+  the org pane (or `Ctrl+] o` from either pane) to close it; reopening with `Ctrl+] o`
+  starts side-by-side by default. Without Textual the split pane shows `portula org` until you press
   Enter. The org pane stays open across `portula handoff` generation switches and
   closes together with the session on permanent exit or release. Pane mouse
   support stays enabled. Status-bar right-click and wheel bindings are disabled.
@@ -905,7 +908,7 @@ tmux server, never your own:
 - **Status bar:** a top bar shows
   `[portula coord] baton:<name> · <role> · <folder> · gen:<N> · <host>` (the role is
   shortened, as in `portfolio-coord`, and the folder is the start folder's repository or
-  worktree) and `org: Ctrl+] o · detach: Ctrl+] d`, updated each time the pane launches a host. `#` and `%`
+  worktree) and `org: Ctrl+] o · layout: Ctrl+] Space · detach: Ctrl+] d`, updated each time the pane launches a host. `#` and `%`
   in repository or baton names are escaped, so they render literally
   instead of expanding as tmux formats or dates.
 - **Environment:** the pane receives the environment of the `portula coord` or
@@ -1042,9 +1045,10 @@ is never a floating pane, and a second one never stays open.
 
 | Keys | Action |
 | --- | --- |
-| `Ctrl+] o` | Open the org chart; press it again from either pane to close it. The focus stays in, or returns to, the coordinator. |
+| `Ctrl+] o` | Open the org chart side-by-side; press it again from either pane to close it. The focus stays in, or returns to, the coordinator. |
+| `Ctrl+] Space` | Toggle an open org-chart split between side-by-side and top/bottom (safe no-op when only the coordinator pane is open). |
 | `Ctrl+] Left`, `Ctrl+] Right` | Move the focus to the pane on that side. |
-| `Ctrl+] ;` | Move the focus to the other pane. |
+| `Ctrl+] ;` | Move the focus to the other pane (in either split orientation). |
 | `q` | In the org chart: close it. |
 | `Ctrl+] d` | Detach; the coordinator and an open org chart keep running. |
 | `Ctrl+] Ctrl+]` | Send `Ctrl+]` to the host. |
@@ -1065,6 +1069,9 @@ Without Textual the pane prints `portula org` and closes when you press Enter.
 - Zellij releases newer than 0.46.2 are accepted without having been tried.
 - If Zellij refuses to resize the new pane, the org chart keeps half the width. Pressing
   `Ctrl+] o` several times within a moment can leave no chart or a very narrow one.
+  A Zellij session started by an earlier release before `layout.kdl` defined swap layouts
+  gets the `Ctrl+] Space` binding on `portula attach`, while the custom side-by-side /
+  top-bottom swap layouts apply when the session is recreated.
 - After `Ctrl+]`, a key that portula does not bind, such as a capital letter or punctuation,
   is swallowed, and portula keeps waiting for one of its keys. Press `Esc` to get out.
 - portula refuses to attach from inside the same session, but it does not detect a longer

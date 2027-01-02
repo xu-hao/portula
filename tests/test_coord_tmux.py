@@ -1230,6 +1230,7 @@ def test_only_documented_prefix_keys_are_bound(harness: TmuxHarness) -> None:
         "C-]": "send-prefix",
         "d": "detach-client",
         "o": "run-shell",
+        "Space": "run-shell",
         "Left": "select-pane",
         "Right": "select-pane",
         ";": "last-pane",
@@ -1297,23 +1298,26 @@ def use_state_folder(h: TmuxHarness, name: str) -> None:
 
 
 def list_window_panes(h: TmuxHarness, session: str) -> list[dict[str, str]]:
-    """Return pane metadata (id, active, left, width, org tag) for *session*."""
+    """Return pane metadata (id, active, left, top, width, height, org tag) for *session*."""
     proc = h.tmux(
         "list-panes", "-t", f"={session}:",
-        "-F", "#{pane_id}\t#{pane_active}\t#{pane_left}\t#{pane_width}\t#{@portula-org}",
+        "-F",
+        "#{pane_id}\t#{pane_active}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{@portula-org}",
     )
     if proc.returncode != 0:
         return []
     panes: list[dict[str, str]] = []
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) == 5:
+        if len(parts) == 7:
             panes.append({
                 "id": parts[0],
                 "active": parts[1],
                 "left": parts[2],
-                "width": parts[3],
-                "org": parts[4],
+                "top": parts[3],
+                "width": parts[4],
+                "height": parts[5],
+                "org": parts[6],
             })
     return panes
 
@@ -1350,7 +1354,7 @@ def test_the_org_chart_opens_in_a_right_split_pane_and_toggles_cleanly(
         bound = h.tmux("list-keys", "-T", "prefix", "o").stdout
         assert "run-shell" in bound and "display-popup" not in bound
         assert "org: Ctrl+] o" in h.tmux("show-options", "-gv", "status-right").stdout
-        client.wait_for_output("org: Ctrl+] o · detach: Ctrl+] d".encode())
+        client.wait_for_output("org: Ctrl+] o · layout: Ctrl+] Space · detach: Ctrl+] d".encode())
 
         initial = list_window_panes(h, session)
         assert len(initial) == 1
@@ -1502,30 +1506,168 @@ def test_org_split_pane_closes_on_release_exit(harness: TmuxHarness) -> None:
 
 
 @requires_tmux
+def test_org_split_toggles_between_side_by_side_and_top_bottom_with_prefix_space(
+    harness: TmuxHarness,
+) -> None:
+    h = harness
+    session = tmux_session_name("billing")
+    client = PtyClient(h, "coord", "--name", "billing", "--host", "codex")
+    try:
+        client.wait_for_output(b"FAKE-HOST codex gen=1 ready")
+        h.record_server_pid()
+        assert "run-shell" in h.tmux("list-keys", "-T", "prefix", "Space").stdout
+        status_right = h.tmux("show-options", "-gv", "status-right").stdout.strip()
+        assert "layout: Ctrl+] Space" in status_right
+        right_len = int(h.tmux("show-options", "-gv", "status-right-length").stdout.strip())
+        assert right_len >= len(" org: Ctrl+] o · layout: Ctrl+] Space · detach: Ctrl+] d ")
+        client.wait_for_output("org: Ctrl+] o · layout: Ctrl+] Space · detach: Ctrl+] d".encode())
+
+        # Single-pane case: Ctrl+] Space is a safe no-op.
+        initial = list_window_panes(h, session)
+        assert len(initial) == 1
+        coord_pane_id = initial[0]["id"]
+        full_width = int(initial[0]["width"])
+        full_height = int(initial[0]["height"])
+
+        client.send(b"\x1d ")
+        wait_for(
+            lambda: h.tmux("list-clients", "-F", "#{client_key_table}").stdout.strip() == "root",
+            what="single-pane Ctrl+] Space to return to root key table",
+        )
+        time.sleep(0.25)
+        assert list_window_panes(h, session) == initial
+
+        # Multi-pane window without a tagged @portula-org pane: Ctrl+] Space is a safe no-op.
+        extra = h.tmux(
+            "split-window", "-h", "-d", "-t", f"={session}:", "-P", "-F", "#{pane_id}", "--", "sleep", "600"
+        )
+        assert extra.returncode == 0, extra.stderr
+        extra_id = extra.stdout.strip()
+        non_org_before = list_window_panes(h, session)
+        assert len(non_org_before) == 2 and all(p["org"] != "1" for p in non_org_before)
+        client.send(b"\x1d ")
+        wait_for(
+            lambda: h.tmux("list-clients", "-F", "#{client_key_table}").stdout.strip() == "root",
+            what="non-org Ctrl+] Space to return to root key table",
+        )
+        time.sleep(0.25)
+        assert list_window_panes(h, session) == non_org_before
+        assert h.tmux("kill-pane", "-t", extra_id).returncode == 0
+        wait_for(lambda: len(list_window_panes(h, session)) == 1, what="extra pane to close")
+
+        # Ctrl+] o opens the org pane side-by-side by default with focus in the coordinator pane.
+        client.send(b"\x1do")
+        org_pane = wait_for_org_pane(h, session)
+        panes = list_window_panes(h, session)
+        assert len(panes) == 2
+        coord_pane = next(p for p in panes if p["id"] == coord_pane_id)
+        assert int(coord_pane["left"]) == 0 and int(org_pane["left"]) > 0
+        assert int(coord_pane["top"]) == 0 and int(org_pane["top"]) == 0
+        assert int(org_pane["width"]) < full_width
+        assert coord_pane["active"] == "1" and org_pane["active"] == "0"
+
+        def pane_pair() -> tuple[dict[str, str], dict[str, str]]:
+            current = list_window_panes(h, session)
+            assert len(current) == 2
+            return (
+                next(p for p in current if p["id"] == coord_pane_id),
+                next(p for p in current if p["id"] == org_pane["id"]),
+            )
+
+        # Ctrl+] Space flips side-by-side -> top/bottom without moving focus off the coordinator pane.
+        client.send(b"\x1d ")
+        wait_for(
+            lambda: int(pane_pair()[1]["top"]) > int(pane_pair()[0]["top"]),
+            what="Ctrl+] Space to flip side-by-side to top/bottom",
+        )
+        coord_pane, org_pane = pane_pair()
+        assert int(coord_pane["left"]) == 0 and int(org_pane["left"]) == 0
+        assert int(coord_pane["top"]) == 0 and int(org_pane["top"]) > 0
+        assert int(coord_pane["width"]) == full_width and int(org_pane["width"]) == full_width
+        assert int(coord_pane["height"]) < full_height and int(org_pane["height"]) < full_height
+        assert coord_pane["active"] == "1" and org_pane["active"] == "0"
+
+        # Focus the org pane, then flip top/bottom -> side-by-side; focus stays on the org pane.
+        client.send(b"\x1d;")
+        wait_for(lambda: pane_pair()[1]["active"] == "1", what="Ctrl+] ; to focus org pane")
+        client.send(b"\x1d ")
+        wait_for(
+            lambda: int(pane_pair()[1]["left"]) > int(pane_pair()[0]["left"]),
+            what="Ctrl+] Space to flip top/bottom back to side-by-side",
+        )
+        coord_pane, org_pane = pane_pair()
+        assert int(coord_pane["left"]) == 0 and int(org_pane["left"]) > 0
+        assert int(coord_pane["top"]) == 0 and int(org_pane["top"]) == 0
+        assert int(coord_pane["height"]) == full_height and int(org_pane["height"]) == full_height
+        assert int(coord_pane["width"]) < full_width and int(org_pane["width"]) < full_width
+        assert coord_pane["active"] == "0" and org_pane["active"] == "1"
+
+        # Flip to top/bottom again, close with Ctrl+] o, and reopen: Ctrl+] o still opens side-by-side.
+        client.send(b"\x1d ")
+        wait_for(
+            lambda: int(pane_pair()[1]["top"]) > int(pane_pair()[0]["top"]),
+            what="second Ctrl+] Space flip to top/bottom",
+        )
+        client.send(b"\x1do")
+        wait_for_no_org_pane(h, session)
+        client.send(b"\x1do")
+        reopened = wait_for_org_pane(h, session)
+        reopened_panes = list_window_panes(h, session)
+        coord_pane = next(p for p in reopened_panes if p["id"] == coord_pane_id)
+        assert int(reopened["left"]) > int(coord_pane["left"])
+        assert int(reopened["top"]) == int(coord_pane["top"]) == 0
+        assert coord_pane["active"] == "1" and reopened["active"] == "0"
+
+        h.release("codex")
+        assert client.wait() == 0
+    finally:
+        client.kill()
+
+
+@requires_tmux
 def test_attaching_gives_a_server_that_already_runs_the_org_key(harness: TmuxHarness) -> None:
     h = harness
+    session = tmux_session_name("billing")
     code, _, err = h.cli("coord", "--name", "billing", "--host", "codex", "--no-attach")
     assert code == 0, err
     h.wait_for_launch("codex")
     # As an older release configured it.
     h.tmux("unbind-key", "-T", "prefix", "o")
+    h.tmux("unbind-key", "-T", "prefix", "Space")
     h.tmux("unbind-key", "-T", "prefix", "Left")
     h.tmux("unbind-key", "-T", "prefix", "Right")
     h.tmux("unbind-key", "-T", "prefix", ";")
+    h.tmux("set-option", "-g", "status-right-length", "50")
     h.tmux("set-option", "-g", "status-right", " detach: Ctrl+] d ")
     added = h.tmux("bind-key", "-T", "prefix", "c", "new-window")
     assert added.returncode == 0, added.stderr
     features = h.tmux("show-options", "-s", "terminal-features").stdout
     client = PtyClient(h, "attach", "--name", "billing")
     try:
-        client.wait_for_output("org: Ctrl+] o · detach: Ctrl+] d".encode())
+        client.wait_for_output("org: Ctrl+] o · layout: Ctrl+] Space · detach: Ctrl+] d".encode())
         bound_o = h.tmux("list-keys", "-T", "prefix", "o").stdout
         assert "run-shell" in bound_o and "display-popup" not in bound_o
+        assert "run-shell" in h.tmux("list-keys", "-T", "prefix", "Space").stdout
         assert "select-pane" in h.tmux("list-keys", "-T", "prefix", "Left").stdout
         assert "select-pane" in h.tmux("list-keys", "-T", "prefix", "Right").stdout
         assert "last-pane" in h.tmux("list-keys", "-T", "prefix", ";").stdout
         assert h.tmux("list-keys", "-T", "prefix", "c").stdout == ""
         assert h.tmux("show-options", "-s", "terminal-features").stdout == features
+
+        # The refreshed Space binding works live on the already-running server.
+        client.send(b"\x1do")
+        org_pane = wait_for_org_pane(h, session)
+        assert int(org_pane["left"]) > 0 and int(org_pane["top"]) == 0
+        client.send(b"\x1d ")
+        wait_for(
+            lambda: any(
+                p["id"] == org_pane["id"] and int(p["top"]) > 0 and int(p["left"]) == 0
+                for p in list_window_panes(h, session)
+            ),
+            what="refreshed Ctrl+] Space binding to toggle layout live",
+        )
+        client.send(b"\x1do")
+        wait_for_no_org_pane(h, session)
         client.send(b"\x1dd")
         assert client.wait() == 0
     finally:

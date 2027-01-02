@@ -518,6 +518,7 @@ def test_config_has_no_saved_sessions_and_only_portulas_keys(zellij: Zellij) -> 
         "Left": 'MoveFocus "Left"; SwitchToMode "locked";',
         "Right": 'MoveFocus "Right"; SwitchToMode "locked";',
         ";": 'FocusPreviousPane; SwitchToMode "locked";',
+        "Space": 'NextSwapLayout; SwitchToMode "locked";',
     }
     assert (
         'locked {\n        bind "Ctrl ]" { SwitchToMode "tmux"; }\n'
@@ -525,8 +526,8 @@ def test_config_has_no_saved_sessions_and_only_portulas_keys(zellij: Zellij) -> 
     ) in config
     # A key with no meaning after the prefix leaves the key mode, as in tmux; it is not kept on.
     unbound = re.search(r'bind ((?:"[^"]+" )+)\{ SwitchToMode "locked"; \}\n', config)[1].split()
-    assert {'"a"', '"z"', '"0"', '"9"', '"Enter"', '"Space"'} <= set(unbound)
-    assert not {'"d"', '"o"', '";"', '"Left"', '"Right"', '"Esc"'} & set(unbound)
+    assert {'"a"', '"z"', '"0"', '"9"', '"Enter"', '"Tab"'} <= set(unbound)
+    assert not {'"d"', '"o"', '";"', '"Space"', '"Left"', '"Right"', '"Esc"'} & set(unbound)
     # Ctrl+o is not bound, so it reaches Claude Code and Antigravity; `o` works after the prefix.
     assert "Ctrl o" not in config
     org = re.search(r'bind "o" \{\n(.*?)\n        \}\n', config, re.DOTALL)[1]
@@ -543,7 +544,9 @@ def test_layout_runs_the_coordinator_under_a_tab_bar_with_windows_paths_escaped(
     layout = mux.zellij_layout_text(
         target, command=[PYTHON, "-m", "portula", 'say "hi"', r"C:\Users\A B\repo"], cwd=Path("/work dir")
     )
-    assert 'plugin location="zellij:tab-bar"' in layout
+    assert "default_tab_template {" in layout
+    assert 'pane size=1 borderless=true {\n            plugin location="zellij:tab-bar"\n        }' in layout
+    assert "children" in layout
     assert (
         f'pane command="C:\\\\Python\\\\python.exe" name="portula-coord:{target.session}" '
         + f'cwd={mux._kdl(str(Path("/work dir")))} focus=true close_on_exit=true {{'
@@ -554,6 +557,78 @@ def test_layout_runs_the_coordinator_under_a_tab_bar_with_windows_paths_escaped(
     with pytest.raises(PortulaError, match="needs a command"):
         mux.zellij_layout_text(target, command=[], cwd=Path("/w"))
     assert mux._kdl("a\tb\x07") == '"a\\tb\\u{7}"'
+
+
+def test_space_toggles_zellij_swap_layouts_and_keeps_single_pane_safe(zellij: Zellij) -> None:
+    target = zellij.start()
+    config = target.config_path.read_text(encoding="utf-8")
+    layout = target.layout_path.read_text(encoding="utf-8")
+
+    # Space is removed from unbound keys and bound in tmux mode to cycle swap layouts then lock.
+    assert "Space" not in mux._ZELLIJ_UNBOUND_KEYS
+    tmux_block = re.search(r"    tmux \{\n(.*?)\n    \}\n", config, re.DOTALL)[1]
+    assert 'bind "Space" { NextSwapLayout; SwitchToMode "locked"; }' in tmux_block
+    unbound = re.search(r'bind ((?:"[^"]+" )+)\{ SwitchToMode "locked"; \}\n', tmux_block)[1].split()
+    assert '"Space"' not in unbound
+    # Ctrl+] o still opens the org pane side-by-side by default with close_on_exit.
+    org = re.search(r'bind "o" \{\n(.*?)\n        \}', tmux_block, re.DOTALL)[1]
+    assert 'direction "Right"' in org and "close_on_exit true" in org
+
+    # default_tab_template preserves the 1-line borderless tab-bar across both initial and swap layouts.
+    template = re.search(r"    default_tab_template \{\n(.*?)\n    \}\n", layout, re.DOTALL)
+    assert template is not None
+    assert "pane size=1 borderless=true {" in template[1]
+    assert 'plugin location="zellij:tab-bar"' in template[1]
+    assert "\n        children" in template[1]
+    assert f'name="portula-coord:{target.session}"' in layout
+    assert "focus=true close_on_exit=true" in layout
+
+    # Swap layouts are ordered top-bottom then side-by-side so the first Ctrl+] Space flips immediately,
+    # and every swap layout is constrained to exact_panes=3 (tab-bar + coord + org) so 1-pane is a no-op.
+    swaps = re.findall(
+        r'    swap_tiled_layout name="([^"]+)" \{\n(.*?)\n    \}\n', layout, re.DOTALL
+    )
+    assert [name for name, _ in swaps] == ["top-bottom", "side-by-side"]
+    parsed_swaps: list[tuple[str, int, str]] = []
+    for name, body in swaps:
+        constraint = re.search(r"tab exact_panes=(\d+) \{", body)
+        assert constraint is not None, body
+        assert "max_panes" not in body and "min_panes" not in body
+        direction = re.search(r'pane split_direction="(horizontal|vertical)" \{', body)
+        assert direction is not None, body
+        assert body.count("pane size=") == 2
+        parsed_swaps.append((name, int(constraint[1]), direction[1]))
+    assert parsed_swaps == [
+        ("top-bottom", 3, "horizontal"),
+        ("side-by-side", 3, "vertical"),
+    ]
+
+    # Simulate Zellij's SwapLayouts matching against visible pane count (plugin + terminals).
+    def next_swap(pane_count: int, current: int, *, damaged: bool) -> tuple[str | None, int]:
+        candidates: list[tuple[str, int]] = [("BASE", 2), *((n, c) for n, c, _ in parsed_swaps)]
+        pos = current
+        if not damaged:
+            pos = (pos + 1) % len(candidates)
+        for _ in range(len(candidates)):
+            name, exact = candidates[pos]
+            if pane_count == exact:
+                return (None if name == "BASE" else name), pos
+            pos = (pos + 1) % len(candidates)
+        return None, current
+
+    # Only coordinator + tab-bar (2 panes): Ctrl+] Space never switches into a split swap layout.
+    chosen, pos = next_swap(len(zellij.fake.sessions[target.session]["panes"]), 0, damaged=False)
+    assert chosen is None and pos == 0
+
+    # Open org pane (3 panes: tab-bar + coord + org, damaged by explicit Right split + resize).
+    zellij.keep_open = True
+    zellij.press_org_key(target)
+    pane_count = len(zellij.fake.sessions[target.session]["panes"])
+    assert pane_count == 3
+    first, pos = next_swap(pane_count, pos, damaged=True)
+    second, pos = next_swap(pane_count, pos, damaged=False)
+    third, pos = next_swap(pane_count, pos, damaged=False)
+    assert [first, second, third] == ["top-bottom", "side-by-side", "top-bottom"]
 
 
 def test_start_writes_private_files_atomically_and_refuses_links(zellij: Zellij, tmp_path: Path) -> None:
@@ -760,12 +835,13 @@ def test_status_renames_the_coordinator_tab(zellij: Zellij) -> None:
     (rename,) = zellij.fake.commands("action", "rename-tab")
     assert rename.argv[:6] == [EXE, "--session", target.session, "action", "rename-tab", "--tab-id"]
     assert zellij.fake.sessions[target.session]["tab"] == (
-        "[portula coord] baton:ops · portfolio-coord · repo · gen:3 · claude · org: Ctrl+] o · detach: Ctrl+] d"
+        "[portula coord] baton:ops · portfolio-coord · repo · gen:3 · claude"
+        " · org: Ctrl+] o · layout: Ctrl+] Space · detach: Ctrl+] d"
     )
     coord.tmux_set_status(target, repo="re\x1bpo #{x}", baton=baton, env=zellij.env, note=coord.NOT_REOPENED_NOTE)
     assert zellij.fake.sessions[target.session]["tab"] == (
         "[portula coord] baton:ops · portfolio-coord · re?po #{x} · gen:3 · claude · saved chat not reopened"
-        " · org: Ctrl+] o · detach: Ctrl+] d"
+        " · org: Ctrl+] o · layout: Ctrl+] Space · detach: Ctrl+] d"
     )
     zellij.fake.failing.add("rename-tab")
     with pytest.raises(PortulaError, match="zellij action rename-tab failed"):
