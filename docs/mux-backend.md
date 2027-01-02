@@ -68,7 +68,10 @@ pane. The backend's attach plan keeps a bare `tmux` executable name for display;
 actual execution uses the resolved executable and strips inherited `TMUX` and
 `TMUX_PANE`. Cyclic attaches are refused as described in
 [the attachment report](tmux-attachment.md). The `@portula-org` right-hand
-pane binding remains in the generated tmux configuration.
+pane binding (`Ctrl+] o`) and split-orientation toggle (`Ctrl+] Space`, flipping
+between `even-vertical` and `even-horizontal` at ~45% for `@portula-org` while
+preserving active pane focus and acting as a no-op with one pane or no org pane)
+remain in the generated tmux configuration and refresh on `portula attach`.
 
 ## The Zellij backend on native Windows
 
@@ -133,8 +136,9 @@ and other reparse points in every path prefix:
 - `config.kdl` sets `session_serialization false`, so Zellij saves nothing to
   resurrect, sets `show_setup_screen false`, and replaces every default key
   binding.
-- `layout.kdl` holds a one-line tab bar and the coordinator's pane with its
-  command.
+- `layout.kdl` defines a `default_tab_template` with the one-line borderless
+  `zellij:tab-bar`, the coordinator's pane with its command, and two
+  `exact_panes=3` `swap_tiled_layout` blocks (`top-bottom` and `side-by-side`).
 - `launch.json` is the launch record: the baton name in hex, the session name,
   the resolved state root, and a SHA-256 binding of the three.
 
@@ -261,17 +265,29 @@ them returns to `locked`. `Ctrl+]` is bound twice, as `"Ctrl ]"` and as the byte
 `"\u{1d}"`: a terminal with the kitty keyboard protocol reports the first, and
 every other terminal sends the second, which `"Ctrl ]"` alone does not match.
 Zellij has no binding for "any other key", so the letters, digits, `Enter`,
-`Space`, `Tab`, `Backspace`, `Up`, and `Down` are bound to leave the mode without
+`Tab`, `Backspace`, `Up`, and `Down` are bound to leave the mode without
 doing anything, as an unbound key after the tmux prefix does:
 
 | Keys | Action |
 | --- | --- |
 | `Ctrl+] d` | `Detach`: the session, the coordinator, and an open org chart keep running |
 | `Ctrl+] o` | Toggle the org chart in a tiled pane on the right |
+| `Ctrl+] Space` | `NextSwapLayout`: toggle an open org-chart split between side-by-side and top/bottom (safe no-op when only the coordinator pane is open) |
 | `Ctrl+] Left`, `Ctrl+] Right` | Move the focus to the pane on that side |
 | `Ctrl+] ;` | Move the focus to the other pane |
 | `Ctrl+] Ctrl+]` | Send `Ctrl+]` to the pane |
 | `Ctrl+] Esc` | Cancel |
+
+In Zellij, `layout.kdl` wraps the tab in `default_tab_template` (preserving the
+one-line `borderless=true` `zellij:tab-bar` plugin pane across layout swaps) and
+defines two `swap_tiled_layout` blocks constrained to `exact_panes=3` (the
+`tab-bar` plugin pane plus the coordinator and org panes): `top-bottom`
+(`split_direction="horizontal"`, 55%/45%) first, then `side-by-side`
+(`split_direction="vertical"`, 55%/45%). With only the coordinator pane open
+(2 total panes including `tab-bar`), neither swap layout matches, so
+`Ctrl+] Space` is a safe no-op and returns to `locked` mode. With the org pane
+open side-by-side, the first `Ctrl+] Space` switches immediately to `top-bottom`
+and the next switches back to `side-by-side`.
 
 Zellij 0.44 can neither run a key's command without opening a pane nor open a
 tiled pane without focusing it, and only floating panes take a width. So
@@ -428,7 +444,14 @@ within that moment race: two can close each other's panes, leaving none, and
 three about 0.1 seconds apart have left one chart far narrower than 45%.
 Punctuation, capitals, and `Ctrl` combinations other than `Ctrl+]` are not bound
 after the prefix: such a key is swallowed and the key mode stays on until `Esc`
-or a bound key, and nothing on screen shows the mode. Ownership rests on the
+or a bound key, and nothing on screen shows the mode. Because Zellij loads
+`layout.kdl` only when a session is created, sessions started before
+`swap_tiled_layout` was added pick up the `Ctrl+] Space` binding on `portula attach`
+but only gain the custom `top-bottom` / `side-by-side` swap layouts when
+recreated; closing an org pane while in the `side-by-side` swap layout and
+reopening it with `Ctrl+] o` can also take one extra `Ctrl+] Space` before
+flipping to `top-bottom` because Zellij marks a resized layout damaged.
+Ownership rests on the
 launch record, which any process running as the same user can write; the socket
 folder and hashed name bound accidents, not a same-user adversary. Zellij kills a
 session by name, and the launch record is the same for every start of a baton, so

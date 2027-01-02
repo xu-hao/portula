@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- Bind `Ctrl+] Space` in managed coordinator sessions (tmux and Zellij) to toggle an open
+  org-chart split between side-by-side and top/bottom while keeping `Ctrl+] o` opening
+  side-by-side by default. In tmux, `Ctrl+] Space` switches an open `@portula-org` split
+  between `even-vertical` and `even-horizontal` (~45% for the org pane) without stealing
+  focus, acts as a safe no-op with a single pane or no org pane, widens
+  `status-right-length` to `80` for the updated `layout: Ctrl+] Space` hint, and refreshes
+  on `portula attach`. In Zellij, `"Space"` leaves `_ZELLIJ_UNBOUND_KEYS` and runs
+  `NextSwapLayout; SwitchToMode "locked";` over `exact_panes=3` `top-bottom` /
+  `side-by-side` `swap_tiled_layout` definitions under a `default_tab_template` that
+  preserves `zellij:tab-bar` and keeps the single-pane case a safe no-op. Verified live
+  on Linux tmux and via injected config/layout tests for Zellij; native Windows Zellij
+  runtime verification remains for Windows CI (#151).
+
 ### Changed
 
 - Promptless manual and automatic handoffs now tell the successor to consult the

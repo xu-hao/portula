@@ -67,7 +67,8 @@ omitted, or taking an explicit `--host` and optional `--prompt` such as
   (`portula org done <node_id> --recursive`).
 
 A top status bar shows `[portula coord] baton:<name> · <role> · <folder> · gen:<N> · <host>`.
-Press `Ctrl+] o` to toggle the live org chart in a right-hand split pane, never a floating one
+Press `Ctrl+] o` to toggle the live org chart in a right-hand split pane, never a floating one,
+and `Ctrl+] Space` to flip an open split between side-by-side and top/bottom
 (`Ctrl+] Left` / `Ctrl+] Right` / `Ctrl+] ;` or mouse clicks switch focus; `q`
 closes it), and `Ctrl+] d` to detach. The chart stays open across handoffs and closes with
 the session. Run `portula attach` in any folder to return. `/exit` without a
