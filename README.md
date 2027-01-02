@@ -15,7 +15,8 @@ when the active host runs low.
   terminals and mobile/web chat clients (including Claude Mobile).
 - **`portula tui`**, an interactive, read-only terminal view of that org chart and of
   every baton, refreshed as they change. `Ctrl+] o` toggles it in a right-hand
-  split pane, never a floating one, beside a running coordinator. It is the one command that uses
+  split pane, never a floating one, beside a running coordinator, and `Ctrl+] Space`
+  flips an open split between side-by-side and top/bottom. It is the one command that uses
   [Textual](https://textual.textualize.io/), which is installed with portula.
 - **Plugin** for all three hosts with a `session-start` hook (plus Antigravity
   `pre-invocation`) that tells a session its role and baton state while recording
@@ -84,7 +85,8 @@ portula coord --name billing --parent portfolio --host codex      # a project-co
 portula coord --name billing-api --parent billing --host claude   # an epic-coordinator
 ```
 
-Open or close the live org chart in a right-hand split pane with `Ctrl+] o`
+Open or close the live org chart in a right-hand split pane with `Ctrl+] o`, flip an open
+split between side-by-side and top/bottom with `Ctrl+] Space`
 (`Ctrl+] Left` / `Ctrl+] Right` / `Ctrl+] ;` or mouse clicks move focus; `q` closes it), detach with
 `Ctrl+] d`, return with `portula attach [--name NAME]`, inspect every baton with
 `portula status`, and view or close the coordinator and worker hierarchy with `portula org`
